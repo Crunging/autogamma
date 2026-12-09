@@ -74,13 +74,53 @@ pub fn service_availability() -> windows_service::Result<ServiceAvailability> {
     })
 }
 
-/// Installs (or repairs/upgrades) from the directory holding the running executable. Returns the
-/// installed tray executable. Needs elevation.
+/// Binaries to put in the install directory, held in memory so that what was checked is what lands.
+#[derive(Debug, Default)]
+pub struct Payload {
+    files: Vec<(&'static str, Vec<u8>)>,
+}
+
+impl Payload {
+    /// The binaries in `dir` (`autogamma.exe` is required; the rest are optional).
+    pub fn from_dir(dir: &Path) -> anyhow::Result<Self> {
+        let mut payload = Self::default();
+        for &name in BINARIES {
+            let path = dir.join(name);
+            match std::fs::read(&path) {
+                Ok(bytes) => payload.add(name, bytes),
+                Err(e) if e.kind() == io::ErrorKind::NotFound && name != "autogamma.exe" => {}
+                Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+            }
+        }
+        Ok(payload)
+    }
+
+    pub fn add(&mut self, name: &'static str, bytes: Vec<u8>) {
+        debug_assert!(BINARIES.contains(&name));
+        self.files.push((name, bytes));
+    }
+
+    pub fn files(&self) -> impl Iterator<Item = (&'static str, &[u8])> {
+        self.files.iter().map(|(name, bytes)| (*name, bytes.as_slice()))
+    }
+}
+
+/// Installs (or repairs) from the directory holding the running executable. Returns the installed
+/// tray executable. Needs elevation.
 pub fn install() -> anyhow::Result<PathBuf> {
+    let source = std::env::current_exe()?.parent().context("executable has no directory")?.to_owned();
+    let target = install_dir()?;
+    // Repairing from the installed copy itself leaves the files alone.
+    let payload = if same_dir(&source, &target) { None } else { Some(Payload::from_dir(&source)?) };
+    deploy(payload.as_ref())
+}
+
+/// Stops the service, writes `payload` (if any) into the install directory, then (re)registers and
+/// starts the service. Returns the installed tray executable. Needs elevation.
+pub fn deploy(payload: Option<&Payload>) -> anyhow::Result<PathBuf> {
     if !is_elevated() {
         bail!("installing the service needs administrator rights");
     }
-    let source = std::env::current_exe()?.parent().context("executable has no directory")?.to_owned();
     let target = install_dir()?;
     let manager = ServiceManager::local_computer(
         None::<&str>,
@@ -96,15 +136,10 @@ pub fn install() -> anyhow::Result<PathBuf> {
     if let Some(service) = &existing {
         stop_and_wait(service)?;
     }
-    if !same_dir(&source, &target) {
+    if let Some(payload) = payload {
         std::fs::create_dir_all(&target).with_context(|| format!("creating {}", target.display()))?;
-        for name in BINARIES {
-            let from = source.join(name);
-            if from.exists() {
-                replace_file(&from, &target.join(name))?;
-            } else if *name == "autogamma.exe" {
-                bail!("{} is missing", from.display());
-            }
+        for (name, bytes) in &payload.files {
+            replace_file(bytes, &target.join(name))?;
         }
     }
 
@@ -229,15 +264,20 @@ fn same_dir(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// Copies `from` over `to`. A running executable cannot be overwritten but can be renamed, so a
-/// locked target is moved aside and deleted at the next reboot.
-fn replace_file(from: &Path, to: &Path) -> anyhow::Result<()> {
+/// Writes `bytes` over `to`. The new file is written beside it first, so a failure never leaves a
+/// half-written executable. A running executable cannot be overwritten but can be renamed, so a locked
+/// target is moved aside and deleted at the next reboot.
+fn replace_file(bytes: &[u8], to: &Path) -> anyhow::Result<()> {
+    let mut staged = to.as_os_str().to_owned();
+    staged.push(".new");
+    let staged = PathBuf::from(staged);
+    std::fs::write(&staged, bytes).with_context(|| format!("writing {}", staged.display()))?;
     if to.exists() && std::fs::remove_file(to).is_err() {
         let aside = to.with_extension(format!("old-{}", std::process::id()));
         std::fs::rename(to, &aside).with_context(|| format!("moving {} aside", to.display()))?;
         delete_at_reboot(&aside);
     }
-    std::fs::copy(from, to).with_context(|| format!("copying {} to {}", from.display(), to.display()))?;
+    std::fs::rename(&staged, to).with_context(|| format!("moving {} into place", staged.display()))?;
     Ok(())
 }
 

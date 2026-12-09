@@ -25,6 +25,7 @@ anyhow.workspace = true
 autogamma-core.workspace = true
 autogamma-display.workspace = true
 autogamma-etw.workspace = true
+autogamma-release.workspace = true
 clap.workspace = true
 serde.workspace = true
 toml.workspace = true
@@ -37,6 +38,7 @@ windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
+    "Win32_Networking_WinHttp",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
@@ -58,6 +60,9 @@ windows = { workspace = true, features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[dev-dependencies]
+minisign.workspace = true
 
 [lints]
 workspace = true

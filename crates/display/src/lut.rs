@@ -72,13 +72,14 @@ impl fmt::Display for GammaTarget {
 /// shadows instead of correcting them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum RampDomain {
-    /// The ramp reshapes the final PQ (HDR10) signal: [`hdr_correction_lut`]. This is how NVIDIA
-    /// drivers behave, and what Gloam assumes.
+    /// The ramp reshapes the final PQ (HDR10) signal: [`hdr_correction_lut`]. This is what Gloam
+    /// assumes, and how both NVIDIA and AMD drivers behave (measured with a flicker-matching test on
+    /// an RTX 50-series card and a Radeon, December 2026).
     #[default]
     PqSignal,
     /// The ramp reshapes SDR values (sRGB-encoded, relative to SDR white) before the driver
-    /// encodes PQ: [`sdr_signal_correction_lut`]. Reported for AMD drivers, and consistent with
-    /// AMD's ADLX documentation, but not measured.
+    /// encodes PQ: [`sdr_signal_correction_lut`]. Once reported for AMD drivers, but AMD measures
+    /// as [`Self::PqSignal`]; no driver is known to do this. Kept so tests can model it.
     SdrSignal,
 }
 

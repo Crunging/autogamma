@@ -33,16 +33,30 @@ impl From<Gamma> for GammaTarget {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     /// `"2.2"` (most SDR content) or `"2.4"` (dark-room video mastering).
     pub gamma: Gamma,
     /// Stop correcting entirely (every display back to identity) until resumed.
     pub paused: bool,
+    /// Look for a new signed release once a day.
+    pub check_for_updates: bool,
     /// Displays never touched, by device path or friendly name.
     pub exclude_displays: Vec<String>,
     pub policy: Policy,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            gamma: Gamma::default(),
+            paused: false,
+            check_for_updates: true,
+            exclude_displays: Vec::new(),
+            policy: Policy::default(),
+        }
+    }
 }
 
 impl Config {
@@ -174,6 +188,7 @@ mod tests {
     fn partial_files_fill_in_defaults_and_typos_are_rejected() {
         let config: Config = toml::from_str("[policy.apps]\n\"game.exe\" = \"off\"\n").unwrap();
         assert_eq!(config.gamma, Gamma::G22);
+        assert!(config.check_for_updates, "update checks default on");
         assert_eq!(config.policy.app_override("GAME.EXE"), Some(Correction::Off));
         assert!(toml::from_str::<Config>("gama = \"2.4\"").is_err());
         assert!(toml::from_str::<Config>("gamma = \"2.3\"").is_err());

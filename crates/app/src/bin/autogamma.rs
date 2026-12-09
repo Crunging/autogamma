@@ -1,28 +1,34 @@
 //! The tray app, and the same binary's non-interactive roles: the Windows service (started by the
-//! SCM with `service`) and the elevated setup helper (`install` / `uninstall`, started by the tray).
+//! SCM with `service`) and the elevated setup helper (`install` / `uninstall` / `update <folder>`,
+//! started by the tray).
 #![windows_subsystem = "windows"]
 
+use std::path::Path;
 use std::process::ExitCode;
 
 use autogamma::config::{service_log_dir, user_log_dir};
-use autogamma::{install, logging, service, tray};
+use autogamma::{install, logging, service, tray, update};
 
 fn main() -> ExitCode {
-    let role = std::env::args().nth(1);
-    match role.as_deref() {
-        None => run_tray(),
-        Some("service") => run_service(),
-        Some(verb @ ("install" | "uninstall")) => run_helper(verb),
-        Some(other) => {
-            eprintln!("unknown argument {other:?}; use autogamma-cli for command-line use");
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        [] => run_tray(false),
+        // Started by the previous version once it installed this one.
+        ["--updated"] => run_tray(true),
+        ["service"] => run_service(),
+        ["install"] => run_helper("install", || install::install().map(|_| ())),
+        ["uninstall"] => run_helper("uninstall", install::uninstall),
+        ["update", dir] => run_helper("update", || update::install_staged(Path::new(dir)).map(|_| ())),
+        other => {
+            eprintln!("unknown arguments {other:?}; use autogamma-cli for command-line use");
             ExitCode::FAILURE
         }
     }
 }
 
-fn run_tray() -> ExitCode {
+fn run_tray(after_update: bool) -> ExitCode {
     let _log = user_log_dir().ok().and_then(|dir| logging::to_files(&dir, "tray").ok());
-    match tray::run() {
+    match tray::run(after_update) {
         Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(1)),
         Err(e) => {
             tracing::error!("tray failed: {e:#}");
@@ -43,10 +49,10 @@ fn run_service() -> ExitCode {
     }
 }
 
-fn run_helper(verb: &str) -> ExitCode {
+fn run_helper(verb: &str, task: impl FnOnce() -> anyhow::Result<()>) -> ExitCode {
     let _log = service_log_dir().ok().and_then(|dir| logging::to_files(&dir, "setup").ok());
     tracing::info!(verb, version = autogamma::VERSION, "setup helper");
-    let result = if verb == "install" { install::install().map(|_| ()) } else { install::uninstall() };
+    let result = task();
     if let Err(e) = &result {
         tracing::error!("{verb} failed: {e:#}");
     }

@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.100"
 publish = false
@@ -12,11 +12,15 @@ publish = false
 autogamma-core = { path = "crates/core" }
 autogamma-display = { path = "crates/display" }
 autogamma-etw = { path = "crates/etw" }
+autogamma-release = { path = "crates/release" }
 
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
+minisign = "0.10"
+minisign-verify = "0.3"
 postcard = { version = "1", default-features = false, features = ["use-std"] }
 serde = { version = "1", features = ["derive"] }
+sha2 = "0.11"
 thiserror = "2"
 toml = "1"
 tracing = "0.1"
