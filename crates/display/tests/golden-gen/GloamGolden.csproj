@@ -1,0 +1,38 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    Golden-fixture generator for autogamma-display. It compiles Gloam's own, unmodified
+    Gloam.Core + Gloam.Interop sources (linked from a Gloam checkout, never copied) into a tiny
+    console app that dumps the LUTs and ramps Gloam computes. See README.md.
+  -->
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <!-- Same framework, language defaults and unsafe setting as Gloam.Core / Gloam.Interop. -->
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <Configuration Condition="'$(Configuration)' == ''">Release</Configuration>
+    <RootNamespace>AutogammaGolden</RootNamespace>
+    <!-- Gloam's code is compiled as-is; its warnings are not ours to fix. -->
+    <NoWarn>$(NoWarn);CS1591;CS8600;CS8601;CS8602;CS8603;CS8604;CS8618;CS8625</NoWarn>
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+    <InvariantGlobalization>true</InvariantGlobalization>
+  </PropertyGroup>
+
+  <ItemGroup Condition="'$(GloamSrc)' != ''">
+    <Compile Include="$(GloamSrc)\src\Gloam.Core\**\*.cs"
+             Exclude="$(GloamSrc)\src\Gloam.Core\bin\**;$(GloamSrc)\src\Gloam.Core\obj\**"
+             Link="Gloam\Core\%(RecursiveDir)%(Filename)%(Extension)" />
+    <Compile Include="$(GloamSrc)\src\Gloam.Interop\**\*.cs"
+             Exclude="$(GloamSrc)\src\Gloam.Interop\bin\**;$(GloamSrc)\src\Gloam.Interop\obj\**"
+             Link="Gloam\Interop\%(RecursiveDir)%(Filename)%(Extension)" />
+  </ItemGroup>
+
+  <Target Name="RequireGloamSrc" BeforeTargets="CoreCompile">
+    <Error Condition="!Exists('$(GloamSrc)\src\Gloam.Core\LutGenerator.cs')"
+           Text="Pass the root of a Gloam checkout: dotnet run -p:GloamSrc=C:\path\to\gloam -- ..." />
+  </Target>
+
+</Project>

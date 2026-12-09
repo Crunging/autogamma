@@ -1,0 +1,31 @@
+autogamma includes code derived from the following third-party software.
+
+--------------------------------------------------------------------------------
+Gloam (https://github.com/halideworks/gloam), commit 264b7e67146523e9a3cbced0916f8cfcdac8a5b4
+
+The HDR SDR-gamma correction LUT, the transfer functions and the 1024-to-256 hardware
+ramp construction in crates/display/src/lut* are a port of Gloam's LutGenerator.cs,
+TransferFunctions.cs and NativeGammaRamp.cs. The golden-test generator in
+crates/display/tests/golden-gen compiles Gloam's sources unmodified.
+
+MIT License
+
+Copyright (c) 2026
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

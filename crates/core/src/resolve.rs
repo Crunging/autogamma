@@ -1,0 +1,607 @@
+//! Answering "what is this window presenting right now?".
+//!
+//! Evidence, strongest first:
+//!
+//! 1. **DXGI, definitive**: a swapchain bound to the window (or its process, or a child GPU process)
+//!    whose color space we know: `SetColorSpace1` seen, or created while watching (DXGI default).
+//! 2. **DWM**: the format and color space DWM composes for the window's last flip surface. Covers
+//!    swapchains created before we started; cannot see browsers' composition swapchains.
+//! 3. **DXGI, tentative**: format of a pre-session swapchain (FP16 = scRGB, 8-bit = SDR).
+//!
+//! HDR presented by a child process of the window's owner is a browser compositor's output encoding,
+//! not evidence of HDR content, and resolves to [`PresentationMode::BrowserHdr`].
+
+use std::fmt;
+use std::time::Duration;
+
+use crate::state::{DwmSurface, DwmWindowLink, SwapChain};
+use crate::{Format, Hwnd, MonoTime, Pid, PresentationMode, PresentationState};
+
+/// The window-manager queries resolution needs. Implemented over Win32 by the app, and by fakes in tests.
+pub trait Desktop {
+    /// The root (`GA_ROOT`) window of `hwnd`, or `None` if it no longer exists.
+    fn root_of(&self, hwnd: Hwnd) -> Option<Hwnd>;
+    /// The process that currently owns `hwnd`.
+    fn owner_of(&self, hwnd: Hwnd) -> Option<Pid>;
+    /// Direct child processes of `pid` (browsers present from a GPU child process).
+    fn children_of(&self, pid: Pid) -> Vec<Pid>;
+}
+
+/// The top-level window being asked about, and its owning process.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Target {
+    pub window: Hwnd,
+    pub pid: Pid,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ResolveConfig {
+    /// How recent a present must be to count as "on screen now". Stream compaction delivers presents
+    /// about once a second, so keep this comfortably above that.
+    pub activity_window: Duration,
+    /// Swapchains smaller than `1 / aux_area_divisor` of the largest candidate are auxiliary
+    /// (Chromium tooltips and URL bubbles) and cannot outvote the main surface.
+    pub aux_area_divisor: u64,
+}
+
+impl Default for ResolveConfig {
+    fn default() -> Self {
+        Self { activity_window: Duration::from_secs(3), aux_area_divisor: 4 }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Source {
+    None,
+    Dxgi,
+    Dwm,
+    DxgiRundownFormat,
+}
+
+/// How DXGI candidates were tied to the target.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MatchedBy {
+    /// Output window is the target or one of its child windows (any process).
+    Window,
+    /// Owned by the target's process.
+    Process,
+    /// A composition swapchain owned by a child process of the target's process.
+    ChildProcess,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Evidence {
+    None,
+    Dxgi { matched_by: MatchedBy, presenting: bool, candidates: usize, swapchain: SwapChain },
+    Dwm { link: DwmWindowLink, surface: DwmSurface, app_format: Option<Format>, age: Duration },
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Verdict {
+    pub mode: PresentationMode,
+    pub source: Source,
+    pub evidence: Evidence,
+    /// Weaker sources that also had an opinion, for diagnostics.
+    pub others: Vec<(Source, PresentationMode)>,
+}
+
+impl Verdict {
+    #[must_use]
+    pub const fn unknown() -> Self {
+        Self {
+            mode: PresentationMode::Unknown,
+            source: Source::None,
+            evidence: Evidence::None,
+            others: Vec::new(),
+        }
+    }
+
+    pub fn conflicts(&self) -> impl Iterator<Item = &(Source, PresentationMode)> {
+        self.others.iter().filter(|(_, m)| *m != self.mode)
+    }
+}
+
+/// Resolves what `target` presents at `now`.
+pub fn resolve(
+    state: &PresentationState,
+    target: Target,
+    now: MonoTime,
+    desktop: &impl Desktop,
+    cfg: &ResolveConfig,
+) -> Verdict {
+    let in_tree = |hwnd: Hwnd| hwnd == target.window || desktop.root_of(hwnd) == Some(target.window);
+
+    // 1) Candidates: bound to the window tree, else owned by the process, else a child's composition swapchains.
+    let mut matched_by = MatchedBy::Window;
+    let mut candidates: Vec<&SwapChain> =
+        state.swapchains().filter(|s| s.desc.hwnd.is_some_and(in_tree)).collect();
+    if candidates.is_empty() {
+        matched_by = MatchedBy::Process;
+        candidates = state.swapchains().filter(|s| s.key.pid == target.pid).collect();
+    }
+    if candidates.is_empty() {
+        let children = desktop.children_of(target.pid);
+        if !children.is_empty() {
+            matched_by = MatchedBy::ChildProcess;
+            candidates = state
+                .swapchains()
+                .filter(|s| s.desc.hwnd.is_none() && children.contains(&s.key.pid))
+                .collect();
+        }
+    }
+
+    // 2) Auxiliary swapchains cannot outvote the main surface. Unknown sizes (placeholders) stay.
+    let max_area = candidates.iter().map(|s| s.area()).max().unwrap_or(0);
+    candidates.retain(|s| s.area() == 0 || s.area() * cfg.aux_area_divisor >= max_area);
+
+    // 3) Prefer what is presenting now.
+    let active: Vec<&SwapChain> =
+        candidates.iter().copied().filter(|s| s.presented_within(now, cfg.activity_window)).collect();
+    let presenting = !active.is_empty();
+    let pool = if presenting { active } else { candidates };
+
+    // Anything HDR on screen makes the app HDR (an HDR video swapchain inside an SDR UI); then the most
+    // recently presenting, then the newest. The key makes ties deterministic.
+    let rank = |s: &SwapChain, hdr: bool| (hdr, s.last_present, s.first_seen, s.key);
+    // A child process presenting for the window is a browser-style compositor (Chromium's GPU process).
+    // UWP games present into a frame window owned by an unrelated process, so they stay native.
+    let compositor =
+        |s: &SwapChain| s.key.pid != target.pid && desktop.children_of(target.pid).contains(&s.key.pid);
+    let dxgi_verdict = |swapchain: &SwapChain, mode: PresentationMode, source| Verdict {
+        mode: if mode.is_native_hdr() && compositor(swapchain) { PresentationMode::BrowserHdr } else { mode },
+        source,
+        evidence: Evidence::Dxgi {
+            matched_by,
+            presenting,
+            candidates: pool.len(),
+            swapchain: swapchain.clone(),
+        },
+        others: Vec::new(),
+    };
+    let definitive = pool
+        .iter()
+        .filter_map(|s| Some((*s, s.definitive_mode()?)))
+        .max_by_key(|(s, mode)| rank(s, mode.is_hdr()))
+        .map(|(s, mode)| dxgi_verdict(s, mode, Source::Dxgi));
+    let tentative = if definitive.is_none() {
+        pool.iter()
+            .max_by_key(|s| rank(s, s.tentative_mode().is_hdr()))
+            .map(|s| dxgi_verdict(s, s.tentative_mode(), Source::DxgiRundownFormat))
+    } else {
+        None
+    };
+
+    // 4) DWM: the surface last consumed for a window in the tree. Not age-limited (DWM is quiet while a
+    //    game is independently flipped). DWM sees the upgraded FP16 buffer under Auto HDR, so the app's
+    //    own swapchain format tells Auto HDR from native scRGB.
+    let app_format = pool
+        .iter()
+        .filter(|s| s.desc.format != Format::UNKNOWN)
+        .max_by_key(|s| (s.area(), s.last_present, s.key))
+        .map(|s| s.desc.format);
+    let mut links: Vec<&DwmWindowLink> = state
+        .window_links()
+        .filter(|l| in_tree(l.hwnd) && l.owner.is_none_or(|p| desktop.owner_of(l.hwnd) == Some(p)))
+        .collect();
+    links.sort_unstable_by_key(|l| std::cmp::Reverse((l.last_seen, l.hwnd)));
+    let dwm = links.into_iter().find_map(|link| {
+        let surface = *state.surface(link.surface)?;
+        let mode = match (surface.color_space.mode(), app_format) {
+            (mode, Some(format)) => mode.refine(format),
+            (mode, None) => mode,
+        };
+        let age = now.saturating_since(surface.last_seen);
+        Some(Verdict {
+            mode,
+            source: Source::Dwm,
+            evidence: Evidence::Dwm { link: *link, surface, app_format, age },
+            others: Vec::new(),
+        })
+    });
+
+    // 5) Combine in priority order and keep the runners-up for diagnostics.
+    let mut ranked: Vec<Verdict> = [definitive, dwm, tentative].into_iter().flatten().collect();
+    if ranked.is_empty() {
+        return Verdict::unknown();
+    }
+    let mut chosen = ranked.remove(0);
+    chosen.others = ranked
+        .iter()
+        .filter(|v| v.source != Source::DxgiRundownFormat && v.mode != PresentationMode::Unknown)
+        .map(|v| (v.source, v.mode))
+        .collect();
+    chosen
+}
+
+impl fmt::Display for MatchedBy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Window => "window",
+            Self::Process => "process",
+            Self::ChildProcess => "child-process",
+        })
+    }
+}
+
+impl fmt::Display for Source {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::None => "none",
+            Self::Dxgi => "DXGI",
+            Self::Dwm => "DWM",
+            Self::DxgiRundownFormat => "DXGI format",
+        })
+    }
+}
+
+impl fmt::Display for Verdict {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.evidence {
+            Evidence::None => f.write_str("no swapchain or DWM surface seen for this window")?,
+            Evidence::Dxgi { matched_by, presenting, candidates, swapchain } => {
+                let activity = if *presenting { "presenting" } else { "idle" };
+                write!(f, "dxgi[{matched_by}, {activity}, {candidates} sc] ")?;
+                match (self.source, swapchain.color_space, swapchain.history) {
+                    (Source::DxgiRundownFormat, ..) => {
+                        f.write_str("format only (color space set before we started)")?;
+                    }
+                    (_, Some(cs), _) => write!(f, "SetColorSpace1={cs}")?,
+                    (_, None, _) => f.write_str("default color space")?,
+                }
+                write!(f, "; {swapchain}")?;
+            }
+            Evidence::Dwm { link, surface, app_format, age } => {
+                write!(
+                    f,
+                    "dwm hwnd={} surface={} fmt={} cs={} age={}s",
+                    link.hwnd,
+                    surface.luid,
+                    surface.format,
+                    surface.color_space,
+                    age.as_secs()
+                )?;
+                if let Some(format) = app_format {
+                    write!(f, " app fmt={format}")?;
+                }
+            }
+        }
+        for (source, mode) in &self.others {
+            if *mode == self.mode {
+                write!(f, " | {source} agrees")?;
+            } else {
+                write!(f, " | CONFLICT {source}={mode}")?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+    use crate::PresentationMode::{AutoHdr, BrowserHdr, Hdr10, ScRgb, Sdr, Unknown};
+    use crate::{ColorSpace, Observation, Stamped, SurfaceLuid, SwapChainDesc, SwapChainKey};
+
+    const T0: MonoTime = MonoTime::from_ticks(1_000_000_000);
+    const B8G8R8A8: Format = Format::B8G8R8A8_UNORM;
+    const R10G10B10A2: Format = Format::R10G10B10A2_UNORM;
+    const FP16: Format = Format::R16G16B16A16_FLOAT;
+
+    fn at(secs: f64) -> MonoTime {
+        T0 + Duration::from_secs_f64(secs)
+    }
+
+    #[derive(Default)]
+    struct FakeDesktop {
+        roots: HashMap<Hwnd, Hwnd>,
+        owners: HashMap<Hwnd, Pid>,
+        children: HashMap<Pid, Vec<Pid>>,
+    }
+
+    impl Desktop for FakeDesktop {
+        fn root_of(&self, hwnd: Hwnd) -> Option<Hwnd> {
+            Some(self.roots.get(&hwnd).copied().unwrap_or(hwnd))
+        }
+        fn owner_of(&self, hwnd: Hwnd) -> Option<Pid> {
+            self.owners.get(&hwnd).copied()
+        }
+        fn children_of(&self, pid: Pid) -> Vec<Pid> {
+            self.children.get(&pid).cloned().unwrap_or_default()
+        }
+    }
+
+    struct World {
+        state: PresentationState,
+        desktop: FakeDesktop,
+    }
+
+    impl World {
+        fn new() -> Self {
+            Self { state: PresentationState::new(), desktop: FakeDesktop::default() }
+        }
+
+        fn at(&mut self, t: MonoTime, o: Observation) -> &mut Self {
+            self.state.apply(&Stamped::new(t, o));
+            self
+        }
+
+        fn create(
+            &mut self,
+            pid: u32,
+            ptr: u64,
+            format: Format,
+            rundown: bool,
+            hwnd: u64,
+            t: MonoTime,
+        ) -> &mut Self {
+            self.create_sized(pid, ptr, format, rundown, hwnd, (3440, 1440), t)
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn create_sized(
+            &mut self,
+            pid: u32,
+            ptr: u64,
+            format: Format,
+            rundown: bool,
+            hwnd: u64,
+            (width, height): (u32, u32),
+            t: MonoTime,
+        ) -> &mut Self {
+            let desc = SwapChainDesc {
+                hwnd: (hwnd != 0).then_some(Hwnd(hwnd)),
+                format,
+                width,
+                height,
+                swap_effect: 4,
+                flags: 0,
+            };
+            self.at(t, Observation::SwapChainCreated { key: SwapChainKey::new(pid, ptr), desc, rundown })
+        }
+
+        fn color_space(&mut self, pid: u32, ptr: u64, cs: u32, t: MonoTime) -> &mut Self {
+            self.at(
+                t,
+                Observation::ColorSpaceSet { key: SwapChainKey::new(pid, ptr), color_space: ColorSpace(cs) },
+            )
+        }
+
+        fn present(&mut self, pid: u32, ptr: u64, t: MonoTime) -> &mut Self {
+            self.at(t, Observation::Presented { key: SwapChainKey::new(pid, ptr) })
+        }
+
+        fn dwm(&mut self, hwnd: u64, luid: u64, format: Format, cs: u32, t: MonoTime) -> &mut Self {
+            self.at(t, Observation::DwmWindowFlip { hwnd: Hwnd(hwnd), surface: SurfaceLuid(luid) }).at(
+                t,
+                Observation::DwmSurface { surface: SurfaceLuid(luid), format, color_space: ColorSpace(cs) },
+            )
+        }
+
+        fn resolve(&self, window: u64, pid: u32, now: MonoTime) -> Verdict {
+            let target = Target { window: Hwnd(window), pid: Pid(pid) };
+            resolve(&self.state, target, now, &self.desktop, &ResolveConfig::default())
+        }
+    }
+
+    #[test]
+    fn created_while_watching_without_set_color_space_is_sdr() {
+        let mut w = World::new();
+        w.create(100, 0xA, R10G10B10A2, false, 0, T0);
+        let v = w.resolve(1, 100, T0);
+        assert_eq!((v.mode, v.source), (Sdr, Source::Dxgi));
+    }
+
+    #[test]
+    fn set_color_space_pq_is_hdr10() {
+        let mut w = World::new();
+        w.create(100, 0xA, R10G10B10A2, false, 0, T0).color_space(100, 0xA, 12, T0);
+        assert_eq!(w.resolve(1, 100, T0).mode, Hdr10);
+    }
+
+    #[test]
+    fn fp16_defaults_to_scrgb() {
+        let mut w = World::new();
+        w.create(100, 0xA, FP16, false, 0, T0);
+        assert_eq!(w.resolve(1, 100, T0).mode, ScRgb);
+    }
+
+    #[test]
+    fn rundown_ten_bit_is_unknown_without_other_evidence() {
+        let mut w = World::new();
+        w.create(100, 0xA, R10G10B10A2, true, 0, T0);
+        let v = w.resolve(1, 100, T0);
+        assert_eq!((v.mode, v.source), (Unknown, Source::DxgiRundownFormat));
+    }
+
+    #[test]
+    fn rundown_eight_bit_is_tentative_sdr() {
+        let mut w = World::new();
+        w.create(100, 0xA, B8G8R8A8, true, 0, T0);
+        let v = w.resolve(1, 100, T0);
+        assert_eq!((v.mode, v.source), (Sdr, Source::DxgiRundownFormat));
+    }
+
+    #[test]
+    fn swapchain_from_another_process_in_the_window_tree_wins() {
+        // Top-level 0x100 owned by pid 1; child window 0x200 presented into by pid 2.
+        let mut w = World::new();
+        w.desktop.roots.insert(Hwnd(0x200), Hwnd(0x100));
+        w.create(2, 0xB, R10G10B10A2, false, 0x200, T0).color_space(2, 0xB, 12, T0);
+        let v = w.resolve(0x100, 1, T0);
+        assert_eq!(v.mode, Hdr10);
+        assert!(matches!(v.evidence, Evidence::Dxgi { matched_by: MatchedBy::Window, .. }));
+    }
+
+    #[test]
+    fn browser_gpu_process_composition_swapchain_via_child_pid() {
+        let mut w = World::new();
+        w.desktop.children.insert(Pid(10), vec![Pid(20)]);
+        w.create(20, 0xC, FP16, false, 0, T0);
+        let v = w.resolve(0x100, 10, T0);
+        assert_eq!(v.mode, BrowserHdr, "Chromium's FP16 output may be wide-gamut SDR");
+        assert!(matches!(v.evidence, Evidence::Dxgi { matched_by: MatchedBy::ChildProcess, .. }));
+    }
+
+    #[test]
+    fn browser_video_in_hdr10_is_browser_hdr_and_sdr_stays_sdr() {
+        // Chromium on NVIDIA wraps SDR video in HDR10 ("VP auto HDR"); real HDR video looks the same.
+        let mut w = World::new();
+        w.desktop.children.insert(Pid(10), vec![Pid(20)]);
+        w.create_sized(20, 0xA, R10G10B10A2, false, 0, (1328, 748), T0).color_space(20, 0xA, 12, T0);
+        w.create_sized(20, 0xB, B8G8R8A8, false, 0, (345, 23), T0);
+        w.present(20, 0xA, T0).present(20, 0xB, T0);
+        assert_eq!(w.resolve(0x100, 10, T0).mode, BrowserHdr);
+
+        w.at(at(1.0), Observation::SwapChainDestroyed { key: SwapChainKey::new(20, 0xA) });
+        w.create_sized(20, 0xA, Format::NV12, false, 0, (1328, 748), at(1.0)).color_space(
+            20,
+            0xA,
+            8,
+            at(1.0),
+        );
+        w.present(20, 0xA, at(1.0));
+        assert_eq!(w.resolve(0x100, 10, at(1.0)).mode, Sdr);
+    }
+
+    #[test]
+    fn child_process_presenting_into_the_window_is_a_compositor_too() {
+        // Chromium without DirectComposition: the GPU process presents into a child HWND.
+        let mut w = World::new();
+        w.desktop.roots.insert(Hwnd(0x200), Hwnd(0x100));
+        w.desktop.children.insert(Pid(1), vec![Pid(2)]);
+        w.create(2, 0xB, FP16, false, 0x200, T0);
+        assert_eq!(w.resolve(0x100, 1, T0).mode, BrowserHdr);
+        // The app's own HDR swapchain is native.
+        w.create(1, 0xC, R10G10B10A2, false, 0x100, at(1.0)).color_space(1, 0xC, 12, at(1.0));
+        w.present(1, 0xC, at(1.0));
+        assert_eq!(w.resolve(0x100, 1, at(1.0)).mode, Hdr10);
+    }
+
+    #[test]
+    fn presenting_swapchain_beats_idle_one() {
+        let mut w = World::new();
+        w.create(100, 0xA, R10G10B10A2, false, 0, T0).color_space(100, 0xA, 12, T0);
+        w.create(100, 0xB, B8G8R8A8, false, 0, at(5.0)).present(100, 0xB, at(9.0));
+        assert_eq!(w.resolve(1, 100, at(10.0)).mode, Sdr);
+    }
+
+    #[test]
+    fn any_presenting_hdr_swapchain_makes_the_app_hdr() {
+        let mut w = World::new();
+        w.create(100, 0xA, B8G8R8A8, false, 0, T0);
+        w.create(100, 0xB, Format::P010, false, 0, T0).color_space(100, 0xB, 13, T0);
+        w.present(100, 0xA, T0).present(100, 0xB, T0);
+        assert_eq!(w.resolve(1, 100, T0).mode, Hdr10);
+    }
+
+    #[test]
+    fn resize_to_fp16_flips_to_scrgb() {
+        let mut w = World::new();
+        w.create(100, 0xA, B8G8R8A8, false, 0, T0);
+        let key = SwapChainKey::new(100, 0xA);
+        w.at(T0, Observation::BuffersResized { key, format: FP16, width: 0, height: 0 });
+        assert_eq!(w.resolve(1, 100, T0).mode, ScRgb);
+        w.at(T0, Observation::BuffersResized { key, format: Format::UNKNOWN, width: 1920, height: 1080 });
+        assert_eq!(w.resolve(1, 100, T0).mode, ScRgb);
+    }
+
+    #[test]
+    fn destroyed_and_exited_swapchains_are_forgotten() {
+        let mut w = World::new();
+        w.create(100, 0xA, FP16, false, 0, T0);
+        w.at(T0, Observation::SwapChainDestroyed { key: SwapChainKey::new(100, 0xA) });
+        assert_eq!(w.resolve(1, 100, T0).mode, Unknown);
+        w.create(100, 0xB, FP16, false, 0, T0);
+        w.at(at(1.0), Observation::ProcessExited { pid: Pid(100) });
+        assert_eq!(w.resolve(1, 100, at(1.0)).mode, Unknown);
+    }
+
+    #[test]
+    fn dwm_surface_linked_to_window() {
+        let mut w = World::new();
+        w.dwm(0x100, 0x55, R10G10B10A2, 12, T0);
+        let v = w.resolve(0x100, 1, T0);
+        assert_eq!((v.mode, v.source), (Hdr10, Source::Dwm));
+    }
+
+    #[test]
+    fn rundown_ten_bit_resolved_by_stale_dwm_link() {
+        // Game launched before the logger: rundown gives R10G10B10A2 only; DWM saw its PQ surface at launch.
+        let mut w = World::new();
+        w.create(100, 0xA, R10G10B10A2, true, 0x500, T0);
+        assert_eq!(w.resolve(0x500, 100, T0).mode, Unknown);
+        w.dwm(0x500, 0x77, R10G10B10A2, 12, T0);
+        let v = w.resolve(0x500, 100, at(300.0)); // independently flipped since: DWM quiet
+        assert_eq!((v.mode, v.source), (Hdr10, Source::Dwm));
+    }
+
+    #[test]
+    fn rundown_eight_bit_with_dwm_fp16_surface_is_auto_hdr() {
+        let mut w = World::new();
+        w.create(100, 0xA, B8G8R8A8, true, 0x500, T0).dwm(0x500, 0x88, FP16, 1, T0);
+        let v = w.resolve(0x500, 100, T0);
+        assert_eq!((v.mode, v.source), (AutoHdr, Source::Dwm));
+        assert_eq!(v.conflicts().count(), 0);
+    }
+
+    #[test]
+    fn auto_hdr_sets_g10_before_start_on_eight_bit_swapchain() {
+        // Observed for BO3 and WoW with HDR off: SetColorSpace1(G10) inside CreateSwapChain, then Start.
+        let mut w = World::new();
+        w.color_space(100, 0xA, 1, T0).create(100, 0xA, Format::R8G8B8A8_UNORM, false, 0x500, T0);
+        let v = w.resolve(0x500, 100, T0);
+        assert_eq!((v.mode, v.source), (AutoHdr, Source::Dxgi));
+    }
+
+    #[test]
+    fn native_fp16_scrgb_is_not_auto_hdr() {
+        let mut w = World::new();
+        w.create(100, 0xA, FP16, false, 0x500, T0).color_space(100, 0xA, 1, T0);
+        assert_eq!(w.resolve(0x500, 100, T0).mode, ScRgb);
+    }
+
+    #[test]
+    fn wow_toggling_hdr_on_mid_session_goes_auto_hdr_to_hdr10() {
+        let mut w = World::new();
+        w.color_space(100, 0xA, 1, T0).create(100, 0xA, B8G8R8A8, false, 0x500, T0);
+        assert_eq!(w.resolve(0x500, 100, T0).mode, AutoHdr);
+        let key = SwapChainKey::new(100, 0xA);
+        w.color_space(100, 0xA, 0, at(30.0));
+        w.at(at(30.0), Observation::BuffersResized { key, format: R10G10B10A2, width: 3440, height: 1440 });
+        w.color_space(100, 0xA, 12, at(30.0));
+        assert_eq!(w.resolve(0x500, 100, at(31.0)).mode, Hdr10);
+    }
+
+    #[test]
+    fn tiny_aux_swapchain_does_not_outvote_main_surface() {
+        let mut w = World::new();
+        w.desktop.children.insert(Pid(10), vec![Pid(20)]);
+        w.create_sized(20, 0xA, FP16, false, 0, (3440, 1440), T0); // main surface, idle (video in overlay)
+        w.create_sized(20, 0xB, B8G8R8A8, false, 0, (422, 50), T0).present(20, 0xB, at(5.0)); // URL bubble
+        assert_eq!(w.resolve(0x100, 10, at(5.0)).mode, BrowserHdr);
+    }
+
+    #[test]
+    fn recycled_window_handle_does_not_inherit_dead_link() {
+        let mut w = World::new();
+        w.dwm(0x100, 0x55, R10G10B10A2, 12, T0);
+        w.state.annotate_window_owner(Hwnd(0x100), Pid(1));
+        w.desktop.owners.insert(Hwnd(0x100), Pid(1));
+        assert_eq!(w.resolve(0x100, 1, T0).mode, Hdr10);
+        w.desktop.owners.insert(Hwnd(0x100), Pid(2)); // same handle value, new window
+        assert_eq!(w.resolve(0x100, 2, T0).mode, Unknown);
+    }
+
+    #[test]
+    fn conflicts_are_reported() {
+        let mut w = World::new();
+        w.create(100, 0xA, R10G10B10A2, false, 0x500, T0).color_space(100, 0xA, 12, T0);
+        w.dwm(0x500, 0x1, B8G8R8A8, 0, T0);
+        let v = w.resolve(0x500, 100, T0);
+        assert_eq!(v.mode, Hdr10);
+        assert_eq!(v.conflicts().copied().collect::<Vec<_>>(), vec![(Source::Dwm, Sdr)]);
+        assert!(v.to_string().contains("CONFLICT DWM=SDR"), "{v}");
+    }
+}

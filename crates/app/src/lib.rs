@@ -1,0 +1,26 @@
+//! autogamma: per-display SDR gamma correction that switches itself off for native HDR content.
+//!
+//! - [`pump`] turns ETW events into a presentation state and streams it to subscribers (service side).
+//! - [`replica`], [`controller`], [`live`] and [`corrector`] decide and apply corrections (user side).
+//! - [`probe`] runs both halves in one console for diagnosis; [`inspect`] shows what the service sees.
+
+#![cfg(windows)]
+
+pub mod config;
+pub mod controller;
+pub mod corrector;
+pub mod desktop;
+pub mod inspect;
+pub mod install;
+pub mod live;
+pub mod logging;
+pub mod pipe;
+pub mod probe;
+pub mod pump;
+pub mod replica;
+pub mod service;
+pub mod tray;
+pub mod win;
+
+/// The version shown to users and exchanged with the service.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");

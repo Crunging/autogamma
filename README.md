@@ -1,0 +1,74 @@
+# autogamma
+
+In HDR mode, Windows 11 decodes SDR content with the piecewise sRGB curve, while most SDR games and
+apps are made for a plain 2.2 gamma. Shadows come out raised and washed out. A gamma-ramp fix like
+[Gloam](https://github.com/halideworks/gloam) corrects that, but the same ramp also darkens the
+shadows of real HDR content.
+
+autogamma watches what each HDR display is actually showing and applies the correction only where it
+helps: on for SDR, off for native HDR, switching as you move between apps.
+
+## What gets corrected
+
+| On screen | Correction |
+|---|---|
+| SDR app or game | on |
+| Windows Auto HDR game (SDR content, upgraded by Windows) | on (tray toggle) |
+| Browser HDR output (Chromium's wide-gamut / HDR-wrapped SDR video) | on (tray toggle) |
+| Native HDR game or player (HDR10, scRGB, HLG) | off |
+| Can't tell | on |
+
+Any app can be overridden from the tray menu ("Always correct" / "Never correct").
+
+## How it works
+
+- **Detection** uses Event Tracing for Windows: DXGI swapchain creation, `SetColorSpace1`, buffer
+  formats and presents, plus DWM's view of each window's surface. This is the same out-of-process
+  tracing PresentMon, CapFrameX and FrameView use. autogamma never injects into, hooks, opens or
+  reads the memory of another process, so it is safe alongside kernel anti-cheat.
+- **Correction** is Gloam's SDR-to-2.2 lookup table, ported to Rust and tested bit-exact against
+  Gloam's own code, written as a per-display GDI gamma ramp.
+- **Architecture:** a small background service (LocalSystem, stripped down to two privileges) owns the
+  ETW session and streams what it sees over a read-only local pipe. The tray app resolves which app
+  owns each display, debounces, and applies the decision.
+
+## Install
+
+Requires Windows 11 with HDR turned on for at least one display.
+
+1. Build (see below) or download `autogamma.exe`.
+2. Run it. It appears in the notification area.
+3. Choose **Set up background service…** in its menu and approve the administrator prompt. This copies
+   autogamma to `C:\Program Files\autogamma`, registers the `autogamma` service and starts it with
+   Windows.
+
+Settings live in `%APPDATA%\autogamma\config.toml` (also reachable from the menu). Logs are in
+`%LOCALAPPDATA%\autogamma\logs` (tray) and `%ProgramData%\autogamma\logs` (service).
+
+**GPU support:** Windows leaves gamma ramps undefined in HDR, so the driver decides where they apply.
+NVIDIA applies them to the final PQ signal, which matches Gloam's correction (measured). Behavior on
+AMD and Intel is still being verified.
+
+## Command line
+
+`autogamma-cli` (console):
+
+- `displays`: each display's HDR state, SDR white level and current gamma ramp.
+- `inspect [--exe brave.exe]`: what the running service sees for an app (every swapchain and the
+  verdict), live. No administrator rights needed.
+- `probe [--apply]`: the whole pipeline in one elevated console, without the service.
+
+## Building
+
+```
+cargo build --release
+cargo test --workspace
+```
+
+The toolchain is pinned in `rust-toolchain.toml` (MSVC). The Gloam parity tests compare against
+golden data generated from Gloam's unmodified sources; see `crates/display/tests/golden-gen`.
+
+## Credits
+
+The correction LUT, transfer functions and ramp construction are ported from
+[Gloam](https://github.com/halideworks/gloam) (MIT). See `THIRD_PARTY_NOTICES.txt`.

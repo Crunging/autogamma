@@ -1,0 +1,21 @@
+[package]
+name = "autogamma-display"
+description = "Display enumeration, Gloam-exact HDR gamma-correction ramps and a guarded GDI gamma-ramp controller."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+tracing.workspace = true
+windows = { workspace = true, features = [
+    "Win32_Devices_Display",
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Registry",
+    "Win32_UI_ColorSystem",
+] }
+
+[lints]
+workspace = true

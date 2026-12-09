@@ -1,0 +1,459 @@
+//! The presentation state folded from observations: swapchains, DWM surfaces and window links.
+
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::fmt;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    ColorSpace, Format, FormatKind, Hwnd, MonoTime, Observation, Pid, PresentationMode, Stamped, SurfaceLuid,
+    SwapChainDesc, SwapChainKey,
+};
+
+/// Whether a swapchain's whole life was observed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum History {
+    /// Created while we were watching, so a missing `SetColorSpace1` means the DXGI default color space.
+    Complete,
+    /// Existed before the session (rundown) or first seen mid-life: anything set before is unknown.
+    PreSession,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct SwapChain {
+    pub key: SwapChainKey,
+    pub desc: SwapChainDesc,
+    pub color_space: Option<ColorSpace>,
+    pub history: History,
+    pub first_seen: MonoTime,
+    pub last_present: Option<MonoTime>,
+    pub presents: u64,
+}
+
+impl SwapChain {
+    fn placeholder(key: SwapChainKey, t: MonoTime) -> Self {
+        Self {
+            key,
+            desc: SwapChainDesc::UNKNOWN,
+            color_space: None,
+            history: History::PreSession,
+            first_seen: t,
+            last_present: None,
+            presents: 0,
+        }
+    }
+
+    /// The mode DXGI is certain of, or `None` when the color space may have been set before we watched.
+    #[must_use]
+    pub fn definitive_mode(&self) -> Option<PresentationMode> {
+        match (self.color_space, self.history) {
+            (Some(cs), _) => Some(cs.mode().refine(self.desc.format)),
+            (None, History::PreSession) => None,
+            // Never called SetColorSpace1: DXGI's default is G10 for FP16 swapchains, G22 otherwise.
+            (None, History::Complete) => Some(if self.desc.format.kind() == FormatKind::Fp16 {
+                PresentationMode::ScRgb
+            } else {
+                PresentationMode::Sdr
+            }),
+        }
+    }
+
+    /// Best guess from the format alone, for swapchains that predate the session.
+    #[must_use]
+    pub fn tentative_mode(&self) -> PresentationMode {
+        match self.desc.format.kind() {
+            // FP16 presentation only supports G10/P709 in practice.
+            FormatKind::Fp16 => PresentationMode::ScRgb,
+            // 8-bit swapchains cannot carry PQ.
+            FormatKind::Bpc8 => PresentationMode::Sdr,
+            // 10-bit: SDR or HDR10, decided by a SetColorSpace1 we did not see.
+            _ => PresentationMode::Unknown,
+        }
+    }
+
+    #[must_use]
+    pub fn area(&self) -> u64 {
+        u64::from(self.desc.width) * u64::from(self.desc.height)
+    }
+
+    #[must_use]
+    pub fn presented_within(&self, now: MonoTime, window: Duration) -> bool {
+        self.last_present.is_some_and(|t| now.saturating_since(t) <= window)
+    }
+}
+
+impl fmt::Display for SwapChain {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "sc={} fmt={}", self.key, self.desc.format)?;
+        match (self.color_space, self.history) {
+            (Some(cs), _) => write!(f, " cs={cs}")?,
+            (None, History::Complete) => f.write_str(" cs=<default>")?,
+            (None, History::PreSession) => f.write_str(" cs=<pre-session>")?,
+        }
+        write!(f, " {}x{}", self.desc.width, self.desc.height)?;
+        match self.desc.hwnd {
+            Some(hwnd) => write!(f, " hwnd={hwnd}"),
+            None => f.write_str(" composition"),
+        }
+    }
+}
+
+/// DWM's view of one composition surface.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct DwmSurface {
+    pub luid: SurfaceLuid,
+    pub format: Format,
+    pub color_space: ColorSpace,
+    pub last_seen: MonoTime,
+}
+
+/// The surface DWM most recently consumed windowed flips from for a window.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct DwmWindowLink {
+    pub hwnd: Hwnd,
+    pub surface: SurfaceLuid,
+    pub last_seen: MonoTime,
+    /// The window's owner when the link was first seen, if the consumer could look it up. Guards against
+    /// a recycled window handle inheriting a dead window's link.
+    pub owner: Option<Pid>,
+}
+
+/// What applying an observation did, used for change logging and stream compaction.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Effect {
+    /// Nothing tracked was affected (e.g. destroying a swapchain we never saw).
+    Ignored,
+    /// Only liveness moved: another present, the same DWM attributes again.
+    Refreshed,
+    /// Something a verdict can depend on changed.
+    Changed,
+}
+
+impl Effect {
+    fn changed_if(changed: bool) -> Self {
+        if changed { Self::Changed } else { Self::Refreshed }
+    }
+}
+
+/// Everything the detector knows. Single-owner: wrap it in a lock if several threads need it.
+#[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(from = "Snapshot", into = "Snapshot")]
+pub struct PresentationState {
+    swapchains: HashMap<SwapChainKey, SwapChain>,
+    surfaces: HashMap<SurfaceLuid, DwmSurface>,
+    windows: HashMap<Hwnd, DwmWindowLink>,
+}
+
+impl PresentationState {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn apply(&mut self, stamped: &Stamped) -> Effect {
+        let t = stamped.time;
+        match stamped.observation {
+            Observation::SwapChainCreated { key, desc, rundown } => match self.swapchains.entry(key) {
+                Entry::Vacant(v) => {
+                    let history = if rundown { History::PreSession } else { History::Complete };
+                    v.insert(SwapChain { desc, history, ..SwapChain::placeholder(key, t) });
+                    Effect::Changed
+                }
+                Entry::Occupied(o) => {
+                    let sc = o.into_mut();
+                    let mut changed = sc.desc != desc;
+                    // A placeholder made by an earlier SetColorSpace1 or Present (Auto HDR sets G10 inside
+                    // CreateSwapChain, before the start event): a real start means we saw the whole life.
+                    if !rundown && sc.desc.format == Format::UNKNOWN && sc.history == History::PreSession {
+                        sc.history = History::Complete;
+                        changed = true;
+                    }
+                    sc.desc = desc;
+                    Effect::changed_if(changed)
+                }
+            },
+            Observation::SwapChainDestroyed { key } => {
+                if self.swapchains.remove(&key).is_some() {
+                    Effect::Changed
+                } else {
+                    Effect::Ignored
+                }
+            }
+            Observation::ColorSpaceSet { key, color_space } => {
+                let (sc, inserted) = self.swapchain_or_placeholder(key, t);
+                let changed = inserted || sc.color_space != Some(color_space);
+                sc.color_space = Some(color_space);
+                Effect::changed_if(changed)
+            }
+            Observation::BuffersResized { key, format, width, height } => {
+                let Some(sc) = self.swapchains.get_mut(&key) else {
+                    return Effect::Ignored;
+                };
+                let before = sc.desc;
+                if format != Format::UNKNOWN {
+                    sc.desc.format = format;
+                }
+                if width != 0 {
+                    sc.desc.width = width;
+                }
+                if height != 0 {
+                    sc.desc.height = height;
+                }
+                Effect::changed_if(sc.desc != before)
+            }
+            Observation::Presented { key } => {
+                let (sc, inserted) = self.swapchain_or_placeholder(key, t);
+                // Going from idle to presenting changes which swapchains count as on screen.
+                let was_active = sc.last_present.is_some();
+                sc.last_present = Some(t);
+                sc.presents += 1;
+                Effect::changed_if(inserted || !was_active)
+            }
+            Observation::DwmSurface { surface, format, color_space } => {
+                let fresh = DwmSurface { luid: surface, format, color_space, last_seen: t };
+                match self.surfaces.insert(surface, fresh) {
+                    Some(old) => Effect::changed_if(old.format != format || old.color_space != color_space),
+                    None => Effect::Changed,
+                }
+            }
+            Observation::DwmWindowFlip { hwnd, surface } => match self.windows.entry(hwnd) {
+                Entry::Vacant(v) => {
+                    v.insert(DwmWindowLink { hwnd, surface, last_seen: t, owner: None });
+                    Effect::Changed
+                }
+                Entry::Occupied(o) => {
+                    let link = o.into_mut();
+                    let changed = link.surface != surface;
+                    link.surface = surface;
+                    link.last_seen = t;
+                    Effect::changed_if(changed)
+                }
+            },
+            // A start with leftover state means the PID was recycled and we missed the exit. Events
+            // from the new process can race its start event across ETW buffers, so keep anything newer.
+            Observation::ProcessStarted { pid, .. } => self.forget_process(pid, |sc| sc.first_seen < t),
+            Observation::ProcessExited { pid } => self.forget_process(pid, |_| true),
+        }
+    }
+
+    fn swapchain_or_placeholder(&mut self, key: SwapChainKey, t: MonoTime) -> (&mut SwapChain, bool) {
+        match self.swapchains.entry(key) {
+            Entry::Occupied(o) => (o.into_mut(), false),
+            Entry::Vacant(v) => (v.insert(SwapChain::placeholder(key, t)), true),
+        }
+    }
+
+    fn forget_process(&mut self, pid: Pid, mut stale: impl FnMut(&SwapChain) -> bool) -> Effect {
+        let before = self.swapchains.len();
+        self.swapchains.retain(|k, sc| k.pid != pid || !stale(sc));
+        if self.swapchains.len() == before { Effect::Ignored } else { Effect::Changed }
+    }
+
+    /// Records who owned `hwnd` when its DWM link appeared (first writer wins).
+    pub fn annotate_window_owner(&mut self, hwnd: Hwnd, owner: Pid) {
+        if let Some(link) = self.windows.get_mut(&hwnd) {
+            link.owner.get_or_insert(owner);
+        }
+    }
+
+    /// Drops window links `keep_window` rejects, then surfaces no link references that DWM has not
+    /// reported for `surface_max_age`.
+    ///
+    /// Window links are deliberately not age-limited by default: DWM only reports a window while it
+    /// composes it (launch, alt-tab), and goes quiet for exactly the fullscreen games we care about.
+    pub fn prune(
+        &mut self,
+        now: MonoTime,
+        surface_max_age: Duration,
+        mut keep_window: impl FnMut(&DwmWindowLink) -> bool,
+    ) {
+        self.windows.retain(|_, link| keep_window(link));
+        let windows = &self.windows;
+        self.surfaces.retain(|luid, s| {
+            now.saturating_since(s.last_seen) <= surface_max_age
+                || windows.values().any(|w| w.surface == *luid)
+        });
+    }
+
+    pub fn swapchains(&self) -> impl Iterator<Item = &SwapChain> {
+        self.swapchains.values()
+    }
+
+    #[must_use]
+    pub fn swapchain(&self, key: SwapChainKey) -> Option<&SwapChain> {
+        self.swapchains.get(&key)
+    }
+
+    #[must_use]
+    pub fn surface(&self, luid: SurfaceLuid) -> Option<&DwmSurface> {
+        self.surfaces.get(&luid)
+    }
+
+    pub fn window_links(&self) -> impl Iterator<Item = &DwmWindowLink> {
+        self.windows.values()
+    }
+
+    #[must_use]
+    pub fn window_link(&self, hwnd: Hwnd) -> Option<&DwmWindowLink> {
+        self.windows.get(&hwnd)
+    }
+
+    #[must_use]
+    pub fn counts(&self) -> (usize, usize, usize) {
+        (self.swapchains.len(), self.surfaces.len(), self.windows.len())
+    }
+}
+
+/// Wire form: plain lists, since every key is also inside its value.
+#[derive(Serialize, Deserialize)]
+struct Snapshot {
+    swapchains: Vec<SwapChain>,
+    surfaces: Vec<DwmSurface>,
+    windows: Vec<DwmWindowLink>,
+}
+
+impl From<PresentationState> for Snapshot {
+    fn from(s: PresentationState) -> Self {
+        Self {
+            swapchains: s.swapchains.into_values().collect(),
+            surfaces: s.surfaces.into_values().collect(),
+            windows: s.windows.into_values().collect(),
+        }
+    }
+}
+
+impl From<Snapshot> for PresentationState {
+    fn from(s: Snapshot) -> Self {
+        Self {
+            swapchains: s.swapchains.into_iter().map(|sc| (sc.key, sc)).collect(),
+            surfaces: s.surfaces.into_iter().map(|d| (d.luid, d)).collect(),
+            windows: s.windows.into_iter().map(|w| (w.hwnd, w)).collect(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const T0: MonoTime = MonoTime::from_ticks(1_000_000_000);
+    const KEY: SwapChainKey = SwapChainKey::new(100, 0xA);
+
+    fn at(secs: u64) -> MonoTime {
+        T0 + Duration::from_secs(secs)
+    }
+
+    fn created(format: Format, rundown: bool) -> Observation {
+        let desc =
+            SwapChainDesc { format, width: 3440, height: 1440, swap_effect: 4, ..SwapChainDesc::UNKNOWN };
+        Observation::SwapChainCreated { key: KEY, desc, rundown }
+    }
+
+    fn apply(s: &mut PresentationState, t: MonoTime, o: Observation) -> Effect {
+        s.apply(&Stamped::new(t, o))
+    }
+
+    #[test]
+    fn placeholder_from_early_color_space_is_upgraded_by_real_start() {
+        let mut s = PresentationState::new();
+        apply(&mut s, T0, Observation::ColorSpaceSet { key: KEY, color_space: ColorSpace(1) });
+        assert_eq!(s.swapchain(KEY).unwrap().history, History::PreSession);
+        assert_eq!(apply(&mut s, T0, created(Format::B8G8R8A8_UNORM, false)), Effect::Changed);
+        let sc = s.swapchain(KEY).unwrap();
+        assert_eq!(sc.history, History::Complete);
+        assert_eq!(sc.color_space, Some(ColorSpace(1)));
+        assert_eq!(sc.definitive_mode(), Some(PresentationMode::AutoHdr));
+    }
+
+    #[test]
+    fn rundown_after_start_keeps_complete_history() {
+        let mut s = PresentationState::new();
+        apply(&mut s, T0, created(Format::R10G10B10A2_UNORM, false));
+        assert_eq!(apply(&mut s, T0, created(Format::R10G10B10A2_UNORM, true)), Effect::Refreshed);
+        assert_eq!(s.swapchain(KEY).unwrap().history, History::Complete);
+    }
+
+    #[test]
+    fn effects_distinguish_changes_from_refreshes() {
+        let mut s = PresentationState::new();
+        apply(&mut s, T0, created(Format::B8G8R8A8_UNORM, false));
+        assert_eq!(apply(&mut s, at(1), Observation::Presented { key: KEY }), Effect::Changed);
+        assert_eq!(apply(&mut s, at(2), Observation::Presented { key: KEY }), Effect::Refreshed);
+        let surface = Observation::DwmSurface {
+            surface: SurfaceLuid(5),
+            format: Format::R16G16B16A16_FLOAT,
+            color_space: ColorSpace(1),
+        };
+        assert_eq!(apply(&mut s, T0, surface), Effect::Changed);
+        assert_eq!(apply(&mut s, at(1), surface), Effect::Refreshed);
+        assert_eq!(
+            apply(&mut s, T0, Observation::SwapChainDestroyed { key: SwapChainKey::new(1, 1) }),
+            Effect::Ignored
+        );
+    }
+
+    #[test]
+    fn resize_keeps_unspecified_fields() {
+        let mut s = PresentationState::new();
+        apply(&mut s, T0, created(Format::B8G8R8A8_UNORM, false));
+        let resize = |format, width, height| Observation::BuffersResized { key: KEY, format, width, height };
+        assert_eq!(apply(&mut s, T0, resize(Format::R16G16B16A16_FLOAT, 0, 0)), Effect::Changed);
+        assert_eq!(apply(&mut s, T0, resize(Format::UNKNOWN, 1920, 1080)), Effect::Changed);
+        let desc = s.swapchain(KEY).unwrap().desc;
+        assert_eq!((desc.format, desc.width, desc.height), (Format::R16G16B16A16_FLOAT, 1920, 1080));
+    }
+
+    #[test]
+    fn recycled_pid_drops_only_older_swapchains() {
+        let mut s = PresentationState::new();
+        apply(&mut s, T0, created(Format::B8G8R8A8_UNORM, false));
+        let newer = SwapChainKey::new(100, 0xB);
+        apply(&mut s, at(10), Observation::Presented { key: newer });
+        let start = Observation::ProcessStarted { pid: Pid(100), parent: Pid(4) };
+        assert_eq!(apply(&mut s, at(5), start), Effect::Changed);
+        assert!(s.swapchain(KEY).is_none());
+        assert!(s.swapchain(newer).is_some());
+        assert_eq!(apply(&mut s, at(20), Observation::ProcessExited { pid: Pid(100) }), Effect::Changed);
+        assert_eq!(s.counts().0, 0);
+    }
+
+    #[test]
+    fn prune_keeps_surfaces_referenced_by_live_windows() {
+        let mut s = PresentationState::new();
+        let (live, dead) = (Hwnd(1), Hwnd(2));
+        for (hwnd, luid) in [(live, 10), (dead, 20)] {
+            apply(&mut s, T0, Observation::DwmWindowFlip { hwnd, surface: SurfaceLuid(luid) });
+            let attrs = Observation::DwmSurface {
+                surface: SurfaceLuid(luid),
+                format: Format::R10G10B10A2_UNORM,
+                color_space: ColorSpace(12),
+            };
+            apply(&mut s, T0, attrs);
+        }
+        s.prune(at(3600), Duration::from_secs(60), |w| w.hwnd == live);
+        assert!(s.window_link(live).is_some() && s.surface(SurfaceLuid(10)).is_some());
+        assert!(s.window_link(dead).is_none() && s.surface(SurfaceLuid(20)).is_none());
+    }
+
+    #[test]
+    fn owner_annotation_is_first_writer_wins() {
+        let mut s = PresentationState::new();
+        apply(&mut s, T0, Observation::DwmWindowFlip { hwnd: Hwnd(1), surface: SurfaceLuid(1) });
+        s.annotate_window_owner(Hwnd(1), Pid(10));
+        s.annotate_window_owner(Hwnd(1), Pid(20));
+        assert_eq!(s.window_link(Hwnd(1)).unwrap().owner, Some(Pid(10)));
+    }
+
+    #[test]
+    fn serializes_round_trip() {
+        let mut s = PresentationState::new();
+        apply(&mut s, T0, created(Format::R10G10B10A2_UNORM, true));
+        apply(&mut s, T0, Observation::ColorSpaceSet { key: KEY, color_space: ColorSpace(12) });
+        apply(&mut s, T0, Observation::DwmWindowFlip { hwnd: Hwnd(9), surface: SurfaceLuid(3) });
+        let bytes = postcard::to_stdvec(&s).unwrap();
+        let back: PresentationState = postcard::from_bytes(&bytes).unwrap();
+        assert_eq!(back, s);
+    }
+}

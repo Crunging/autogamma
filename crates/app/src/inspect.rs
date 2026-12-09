@@ -1,0 +1,199 @@
+//! `autogamma-cli inspect`: what the running service sees for an app, live, without elevation.
+//!
+//! Mirrors the service's state over its pipe, as the tray does, and prints the resolver's verdict for
+//! the app's windows next to every swapchain of its process tree, whenever any of that changes.
+
+use std::collections::BTreeSet;
+use std::fmt::Write as _;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context as _, bail};
+use autogamma_core::resolve::{Desktop as _, Evidence, ResolveConfig, Target, resolve};
+use autogamma_core::state::{History, SwapChain};
+use autogamma_core::{MonoTime, Pid, PresentationState, SwapChainKey};
+
+use crate::desktop::{
+    Win32Desktop, foreground_window, top_level_windows, visible_monitor, window_class, window_owner,
+};
+use crate::pipe::Link;
+use crate::replica::Replica;
+use crate::win::local_time;
+
+#[derive(Clone, Debug, Default)]
+pub struct InspectOptions {
+    /// Inspect this executable's visible windows; `None` follows the foreground window.
+    pub exe: Option<String>,
+    /// Stop after this long; `None` runs until Ctrl+C.
+    pub duration: Option<Duration>,
+}
+
+/// How often the report is rebuilt (and printed, if it changed).
+const TICK: Duration = Duration::from_millis(250);
+
+pub fn run(opts: &InspectOptions) -> anyhow::Result<()> {
+    let mut link = Link::connect().context("connecting to the autogamma service")?;
+    println!("connected to the autogamma service {}. Ctrl+C to stop.", link.service_version);
+    let (tx, rx) = mpsc::channel();
+    std::thread::Builder::new().name("service-link".into()).spawn(move || {
+        while let Ok(message) = link.receive() {
+            if tx.send(message).is_err() {
+                return;
+            }
+        }
+    })?;
+
+    let desktop = Win32Desktop::new();
+    let cfg = ResolveConfig::default();
+    let mut replica = Replica::new();
+    let mut shown: Option<String> = None;
+    let started = Instant::now();
+    let mut next_report = started;
+    while opts.duration.is_none_or(|d| started.elapsed() < d) {
+        match rx.recv_timeout(TICK) {
+            Ok(message) => {
+                replica.apply(message, window_owner);
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => bail!("the service closed the connection"),
+        }
+        for message in rx.try_iter() {
+            replica.apply(message, window_owner);
+        }
+        if !replica.synced() || Instant::now() < next_report {
+            continue;
+        }
+        next_report = Instant::now() + TICK;
+        let report =
+            Report::take(replica.state(), &desktop, opts.exe.as_deref(), autogamma_etw::now(), &cfg)?;
+        if shown.as_ref() != Some(&report.key) {
+            println!("\n[{}]\n{}", local_time(), report.text);
+            shown = Some(report.key);
+        }
+    }
+    Ok(())
+}
+
+/// One rendering of the target: `text` for people, `key` for change detection (no ages or counters).
+struct Report {
+    key: String,
+    text: String,
+}
+
+impl Report {
+    fn take(
+        state: &PresentationState,
+        desktop: &Win32Desktop,
+        exe: Option<&str>,
+        now: MonoTime,
+        cfg: &ResolveConfig,
+    ) -> anyhow::Result<Self> {
+        let owned = |window| Some(Target { window, pid: window_owner(window)? });
+        let (targets, roots): (Vec<Target>, Vec<Pid>) = if let Some(exe) = exe {
+            let pids = desktop.processes_named(exe).context("listing processes")?;
+            let targets = top_level_windows()
+                .into_iter()
+                .filter_map(owned)
+                .filter(|t| pids.contains(&t.pid) && visible_monitor(t.window).is_some())
+                .collect();
+            (targets, pids)
+        } else {
+            let target = foreground_window().and_then(owned);
+            (target.into_iter().collect(), target.map(|t| t.pid).into_iter().collect())
+        };
+
+        let mut report = Self { key: String::new(), text: String::new() };
+        let mut chosen = BTreeSet::new();
+        if targets.is_empty() {
+            report.line("no visible window", "none");
+        }
+        for target in &targets {
+            let verdict = resolve(state, *target, now, desktop, cfg);
+            let name = desktop.exe_name(target.pid).unwrap_or_else(|| format!("pid {}", target.pid));
+            let class = window_class(target.window).unwrap_or_default();
+            let mut key = format!("{}|{}|{}", target.window, verdict.mode, verdict.source);
+            if let Evidence::Dxgi { swapchain, matched_by, .. } = &verdict.evidence {
+                chosen.insert(swapchain.key);
+                let _ = write!(key, "|{}|{matched_by}", swapchain.key);
+            }
+            report.line(
+                &format!(
+                    "{name} window {} ({class}): {} from {}\n  {verdict}",
+                    target.window, verdict.mode, verdict.source
+                ),
+                &key,
+            );
+            for (source, mode) in &verdict.others {
+                report.line(&format!("  also {source}: {mode}"), &format!("{source}={mode}"));
+            }
+        }
+
+        let tree = process_tree(desktop, &roots);
+        let mut swapchains: Vec<&SwapChain> =
+            state.swapchains().filter(|s| tree.contains(&s.key.pid)).collect();
+        swapchains.sort_unstable_by_key(|s| (s.key.pid, s.first_seen, s.key.ptr));
+        report.line(&format!("swapchains of the process tree ({}):", swapchains.len()), "sc");
+        for sc in swapchains {
+            report.swapchain(sc, chosen.contains(&sc.key), desktop, now, cfg);
+        }
+        Ok(report)
+    }
+
+    fn line(&mut self, text: &str, key: &str) {
+        self.text.push_str(text);
+        self.text.push('\n');
+        self.key.push_str(key);
+        self.key.push('\n');
+    }
+
+    fn swapchain(
+        &mut self,
+        sc: &SwapChain,
+        chosen: bool,
+        desktop: &Win32Desktop,
+        now: MonoTime,
+        cfg: &ResolveConfig,
+    ) {
+        let mode = match sc.definitive_mode() {
+            Some(mode) => mode.to_string(),
+            None => format!("{} (guessed from the format)", sc.tentative_mode()),
+        };
+        let history = match sc.history {
+            History::Complete => "created while watched",
+            History::PreSession => "pre-session",
+        };
+        let presenting = sc.presented_within(now, cfg.activity_window);
+        let activity = match sc.last_present {
+            Some(t) => {
+                let age = now.saturating_since(t).as_secs_f64();
+                let state = if presenting { "presenting" } else { "idle" };
+                format!("{state}, last present {age:.1}s ago, {} presents", sc.presents)
+            }
+            None => "never presented".to_owned(),
+        };
+        let exe = desktop.exe_name(sc.key.pid).unwrap_or_default();
+        let mark = if chosen { '*' } else { ' ' };
+        self.line(
+            &format!("{mark} {exe} {sc}\n      -> {mode}; {history}; {activity}"),
+            &format!("{chosen}|{sc}|{mode}|{history}|{presenting}|{}", key_of(sc.key)),
+        );
+    }
+}
+
+fn key_of(key: SwapChainKey) -> String {
+    format!("{}:{:x}", key.pid, key.ptr)
+}
+
+/// `roots` and all their descendants.
+fn process_tree(desktop: &Win32Desktop, roots: &[Pid]) -> BTreeSet<Pid> {
+    let mut tree: BTreeSet<Pid> = roots.iter().copied().collect();
+    let mut pending: Vec<Pid> = roots.to_vec();
+    while let Some(pid) = pending.pop() {
+        for child in desktop.children_of(pid) {
+            if tree.insert(child) {
+                pending.push(child);
+            }
+        }
+    }
+    tree
+}

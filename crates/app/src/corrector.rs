@@ -1,0 +1,69 @@
+//! Turning per-display corrections into hardware gamma ramps.
+
+use autogamma_core::policy::Correction;
+use autogamma_display::{
+    Display, DisplayId, GammaController, GammaRamp, GammaTarget, RampError, gamma_range_unlocked,
+};
+
+#[derive(Debug)]
+pub struct Corrector {
+    gamma: GammaController,
+    target: GammaTarget,
+    /// GDI rejects ramps outside a band around identity unless `GdiIcmGammaRange` unlocks it.
+    envelope: bool,
+}
+
+impl Corrector {
+    #[must_use]
+    pub fn new(target: GammaTarget) -> Self {
+        let envelope = !gamma_range_unlocked();
+        tracing::debug!(%target, envelope, "gamma corrector ready");
+        Self { gamma: GammaController::new(), target, envelope }
+    }
+
+    /// Changes the target curve. The caller re-applies every display afterwards.
+    pub fn set_target(&mut self, target: GammaTarget) {
+        self.target = target;
+    }
+
+    #[must_use]
+    pub const fn target(&self) -> GammaTarget {
+        self.target
+    }
+
+    /// The ramp `On` means for `display`, at its current SDR white level.
+    #[must_use]
+    pub fn ramp_for(&self, display: &Display) -> GammaRamp {
+        GammaRamp::hdr_correction(self.target, display.sdr_white_nits, self.envelope)
+    }
+
+    pub fn apply(&mut self, display: &Display, correction: Correction) -> Result<(), RampError> {
+        let ramp = (correction == Correction::On).then(|| self.ramp_for(display));
+        self.gamma.set(display, ramp.as_ref())
+    }
+
+    /// Re-asserts ramps something else overwrote (fullscreen games, driver resets, other tools).
+    pub fn verify_and_restore(&mut self) -> usize {
+        self.gamma.verify_and_restore()
+    }
+
+    /// Follows a topology change: forgets displays that are gone.
+    pub fn update_displays(&mut self, displays: &[Display]) {
+        self.gamma.update_displays(displays);
+    }
+
+    /// Puts identity back on `display` and stops guarding it (it stopped being managed).
+    pub fn release(&mut self, display: &Display) -> Result<(), RampError> {
+        self.gamma.set(display, None)
+    }
+
+    /// Restores identity everywhere we wrote. Call on shutdown and pause.
+    pub fn release_all(&mut self) -> Vec<(DisplayId, RampError)> {
+        self.gamma.release_all()
+    }
+
+    #[must_use]
+    pub fn is_correcting(&self, id: &DisplayId) -> bool {
+        self.gamma.applied(id).is_some()
+    }
+}
