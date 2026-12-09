@@ -1,0 +1,12 @@
+[alias]
+xtask = "run --quiet --package xtask --"
+
+# The "hybrid" CRT: the VC runtime linked in statically, so no VC++ redistributable is needed, and the
+# Universal CRT (ucrtbase.dll, part of Windows) linked dynamically. The static UCRT's math functions
+# differ from ucrtbase.dll's in the last bit, which would break bit-exact parity with Gloam's LUTs.
+[target.x86_64-pc-windows-msvc]
+rustflags = [
+    "-C", "target-feature=+crt-static",
+    "-C", "link-arg=/NODEFAULTLIB:libucrt.lib",
+    "-C", "link-arg=/DEFAULTLIB:ucrt.lib",
+]

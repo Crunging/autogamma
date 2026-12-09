@@ -36,11 +36,19 @@ Any app can be overridden from the tray menu ("Always correct" / "Never correct"
 
 Requires Windows 11 with HDR turned on for at least one display.
 
-1. Build (see below) or download `autogamma.exe`.
+1. Download `autogamma.exe` from the [latest release](https://github.com/Crunging/autogamma/releases/latest),
+   or build it (see below).
 2. Run it. It appears in the notification area.
 3. Choose **Set up background service…** in its menu and approve the administrator prompt. This copies
    autogamma to `C:\Program Files\autogamma`, registers the `autogamma` service and starts it with
    Windows.
+
+**Updates:** once a day autogamma checks this repository's releases. When a newer one is out, the menu
+offers **Update to autogamma X.Y.Z…**; nothing is downloaded or installed until you choose it and
+approve the administrator prompt. Every release carries a manifest signed with the project's
+[minisign](https://jedisct1.github.io/minisign/) key, and the installed copy verifies that signature
+and each file's SHA-256 before replacing anything. Turn the daily check off under **Updates** in the
+menu, or with `check_for_updates = false` in the settings file.
 
 Settings live in `%APPDATA%\autogamma\config.toml` (also reachable from the menu). Logs are in
 `%LOCALAPPDATA%\autogamma\logs` (tray) and `%ProgramData%\autogamma\logs` (service).
@@ -65,8 +73,13 @@ cargo build --release
 cargo test --workspace
 ```
 
-The toolchain is pinned in `rust-toolchain.toml` (MSVC). The Gloam parity tests compare against
-golden data generated from Gloam's unmodified sources; see `crates/display/tests/golden-gen`.
+The toolchain is pinned in `rust-toolchain.toml` (MSVC). The VC runtime is linked statically, so no
+redistributable is needed (`.cargo/config.toml`). The Gloam parity tests compare against golden data generated from Gloam's
+unmodified sources; see `crates/display/tests/golden-gen`.
+
+Releases are built by GitHub Actions when a `vX.Y.Z` tag matching the workspace version is pushed.
+The workflow signs them with `cargo xtask sign-release`, using the release key from the
+`AUTOGAMMA_RELEASE_KEY` secret.
 
 ## Credits
 

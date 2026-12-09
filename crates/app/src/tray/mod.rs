@@ -3,15 +3,20 @@
 //! One UI thread owns everything (window, controller, gamma ramps). The service link runs on its own
 //! thread and only touches the shared replica. Decisions re-run when the presentation state changes,
 //! when focus moves (an out-of-context `WinEvent` hook: no injection), when a debounce deadline passes,
-//! and once a second as a heartbeat.
+//! and once a second as a heartbeat. Slow work (the elevated helper, update checks and downloads) runs
+//! on worker threads that report back through a channel.
 
 mod icon;
 mod link;
 mod menu;
+mod updates;
 
 use std::cell::RefCell;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
 
 use anyhow::Context as _;
 use autogamma_core::PresentationMode;
@@ -30,8 +35,8 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_INFO, NIIF_RESPECT_QUIET_TIME, NIIF_WARNING,
-    NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NIN_SELECT, NOTIFYICON_VERSION_4, NOTIFYICONDATAW,
-    Shell_NotifyIconW, ShellExecuteW,
+    NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NIN_BALLOONUSERCLICK, NIN_SELECT, NOTIFYICON_VERSION_4,
+    NOTIFYICONDATAW, Shell_NotifyIconW, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EVENT_OBJECT_CLOAKED,
@@ -49,6 +54,7 @@ use windows::core::{HSTRING, Owned, PCWSTR, w};
 use self::icon::{Glyph, IconSpec};
 use self::link::{LinkStatus, Notify, Shared};
 use self::menu::{Command, MenuState};
+use self::updates::{UpdateDone, Updates};
 use crate::config::{self, Config, ConfigFile};
 use crate::controller::{Assessment, Controller, ControllerConfig};
 use crate::corrector::Corrector;
@@ -65,7 +71,8 @@ const WM_APP_TRAY: u32 = WM_APP + 1;
 const WM_APP_STATE: u32 = WM_APP + 2;
 const WM_APP_LINK: u32 = WM_APP + 3;
 const WM_APP_FOCUS: u32 = WM_APP + 4;
-const WM_APP_SETUP_DONE: u32 = WM_APP + 5;
+/// A worker thread finished: drain [`App::done`].
+const WM_APP_WORK_DONE: u32 = WM_APP + 5;
 const WM_APP_ANOTHER_INSTANCE: u32 = WM_APP + 6;
 
 const TIMER_HEARTBEAT: usize = 1;
@@ -76,10 +83,6 @@ const TRAY_ID: u32 = 1;
 /// `NIN_SELECT | NINF_KEY`: the icon was activated from the keyboard.
 const NIN_KEYSELECT: u32 = NIN_SELECT | 0x1;
 
-/// Exit codes of the elevated helper, as reported to `WM_APP_SETUP_DONE`.
-const HELPER_DECLINED: usize = usize::MAX;
-const HELPER_FAILED_TO_RUN: usize = usize::MAX - 1;
-
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
 }
@@ -88,8 +91,9 @@ static WINDOW: AtomicUsize = AtomicUsize::new(0);
 static FOCUS_POSTED: AtomicBool = AtomicBool::new(false);
 static TASKBAR_CREATED: AtomicUsize = AtomicUsize::new(0);
 
-/// Runs the tray until the user exits. Returns the process exit code.
-pub fn run() -> anyhow::Result<i32> {
+/// Runs the tray until the user exits. Returns the process exit code. `after_update`: started by the
+/// previous version once it installed this one.
+pub fn run(after_update: bool) -> anyhow::Result<i32> {
     // SAFETY: called before any window exists.
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
 
@@ -115,7 +119,7 @@ pub fn run() -> anyhow::Result<i32> {
 
     let app = App::new(hwnd, mutex);
     APP.with(|cell| *cell.borrow_mut() = Some(app));
-    with_app(App::start);
+    with_app(|app| app.start(after_update));
 
     let mut msg = MSG::default();
     // SAFETY: the standard message loop, on the thread that owns the window.
@@ -205,10 +209,57 @@ unsafe extern "system" fn on_win_event(
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-struct HelperRun {
+/// What the elevated helper (this executable, run as administrator) is asked to do.
+#[derive(Debug)]
+enum HelperTask {
     /// A first-time install also turns on Start with Windows.
-    first_install: bool,
+    Install {
+        first_install: bool,
+    },
+    Uninstall,
+    /// Install the release staged in `dir`.
+    Update {
+        dir: PathBuf,
+    },
+}
+
+impl HelperTask {
+    fn arguments(&self) -> String {
+        match self {
+            Self::Install { .. } => "install".to_owned(),
+            Self::Uninstall => "uninstall".to_owned(),
+            // Windows paths cannot contain quotes, and `dir` does not end in a backslash.
+            Self::Update { dir } => format!("update \"{}\"", dir.display()),
+        }
+    }
+}
+
+#[derive(Debug)]
+enum HelperOutcome {
+    Exited(u32),
+    /// The user said no to the UAC prompt.
+    Declined,
+    FailedToRun(String),
+}
+
+impl HelperOutcome {
+    /// What went wrong, for the user; `None` on success or when declined.
+    fn failure(&self) -> Option<String> {
+        match self {
+            Self::Exited(0) | Self::Declined => None,
+            Self::Exited(_) => {
+                Some(install::last_helper_error().unwrap_or_else(|| "See the log folder.".into()))
+            }
+            Self::FailedToRun(e) => Some(e.clone()),
+        }
+    }
+}
+
+/// A worker thread's result.
+#[derive(Debug)]
+enum Done {
+    Helper(HelperOutcome),
+    Update(UpdateDone),
 }
 
 struct App {
@@ -229,8 +280,12 @@ struct App {
     icon_added: bool,
     tooltip: String,
     hooks: Vec<Owned<HWINEVENTHOOK>>,
-    /// The elevated setup helper, while it runs.
-    helper: Option<HelperRun>,
+    /// Worker threads report here, then post `WM_APP_WORK_DONE`. Drained on that message and on the
+    /// heartbeat, so a result posted while a modal loop held the app is never lost.
+    done: (Sender<Done>, Receiver<Done>),
+    /// The elevated helper's task, while it runs.
+    helper: Option<HelperTask>,
+    updates: Updates,
     setup_hint_shown: bool,
     beats: u64,
 }
@@ -272,14 +327,16 @@ impl App {
             icon_added: false,
             tooltip: String::new(),
             hooks: Vec::new(),
+            done: mpsc::channel(),
             helper: None,
+            updates: Updates::new(),
             setup_hint_shown: false,
             beats: 0,
         }
     }
 
-    fn start(&mut self) {
-        tracing::info!(version = crate::VERSION, displays = ?self.managed, "tray starting");
+    fn start(&mut self, after_update: bool) {
+        tracing::info!(version = crate::VERSION, after_update, displays = ?self.managed, "tray starting");
         let notify = Notify {
             hwnd: self.hwnd.0.expose_provenance(),
             state_changed: WM_APP_STATE,
@@ -300,6 +357,13 @@ impl App {
         // SAFETY: our window; no callback (WM_TIMER is delivered to the window procedure).
         unsafe { SetTimer(Some(self.hwnd), TIMER_HEARTBEAT, 1_000, None) };
         self.refresh_shell_icon();
+        if after_update {
+            self.balloon(
+                "autogamma is up to date",
+                &format!("Now running version {}.", crate::VERSION),
+                false,
+            );
+        }
     }
 
     fn install_hooks(&mut self) {
@@ -339,7 +403,7 @@ impl App {
             WM_APP_TRAY => {
                 // NOTIFYICON_VERSION_4: the event is in the low word of lParam.
                 let event = u32::try_from(lparam.0 & 0xFFFF).unwrap_or(0);
-                if event == WM_CONTEXTMENU || event == NIN_SELECT || event == NIN_KEYSELECT {
+                if [WM_CONTEXTMENU, NIN_SELECT, NIN_KEYSELECT, NIN_BALLOONUSERCLICK].contains(&event) {
                     self.show_menu();
                 }
             }
@@ -352,7 +416,7 @@ impl App {
                 self.evaluate();
             }
             WM_APP_LINK => self.on_link_status(),
-            WM_APP_SETUP_DONE => self.on_setup_done(wparam.0, lparam.0 != 0),
+            WM_APP_WORK_DONE => self.drain_work(),
             WM_APP_ANOTHER_INSTANCE => {
                 self.balloon("autogamma is already running", "It lives in the notification area.", false);
             }
@@ -475,6 +539,8 @@ impl App {
                 tracing::info!(restored, "re-applied gamma ramps something else overwrote");
             }
         }
+        self.drain_work();
+        self.update_tick();
         self.evaluate();
     }
 
@@ -544,6 +610,9 @@ impl App {
         if self.config.paused && !old.paused {
             self.release_managed();
         }
+        if old.check_for_updates != self.config.check_for_updates {
+            self.update_checks_changed();
+        }
         self.controller.reissue_all();
         self.evaluate();
     }
@@ -589,6 +658,7 @@ impl App {
             autostart: autostart::is_enabled(),
             service_installed: !matches!(self.status, LinkStatus::NotInstalled),
             service_healthy: self.status.is_connected() || matches!(self.status, LinkStatus::Connecting),
+            updates: self.update_view(),
         }
     }
 
@@ -619,13 +689,22 @@ impl App {
                     shell_open(&dir);
                 }
             }
-            Command::SetupService => self.start_helper("install"),
+            Command::SetupService => {
+                let first_install = self.status == LinkStatus::NotInstalled;
+                self.start_helper(HelperTask::Install { first_install });
+            }
             Command::RemoveService => {
                 let text = "Remove the autogamma background service?\n\nWithout it autogamma cannot tell HDR from \
                             SDR apps, so the tray app will exit and gamma returns to normal.";
                 if message_box(self.hwnd, text, MB_OKCANCEL | MB_ICONWARNING) == IDOK.0 {
-                    self.start_helper("uninstall");
+                    self.start_helper(HelperTask::Uninstall);
                 }
+            }
+            Command::InstallUpdate => self.install_update(),
+            Command::CheckForUpdates => self.check_for_update(true),
+            Command::ToggleUpdateChecks => self.update_config(|c| c.check_for_updates = !c.check_for_updates),
+            Command::ShowReleaseNotes => {
+                shell_open(self.release_notes_url());
             }
             Command::Exit => self.exit(),
         }
@@ -649,46 +728,75 @@ impl App {
         }
     }
 
-    // ---- service setup ----------------------------------------------------------------------
+    // ---- background work --------------------------------------------------------------------
 
-    fn start_helper(&mut self, verb: &'static str) {
-        if self.helper.is_some() {
-            return;
-        }
-        self.helper = Some(HelperRun { first_install: self.status == LinkStatus::NotInstalled });
+    /// Runs `work` on a worker thread; its result arrives through [`Self::drain_work`]. False if the
+    /// thread could not start.
+    fn spawn_work(&self, name: &str, work: impl FnOnce() -> Done + Send + 'static) -> bool {
+        let sender = self.done.0.clone();
         let hwnd = self.hwnd.0.expose_provenance();
-        let spawned = std::thread::Builder::new().name("elevated-helper".into()).spawn(move || {
-            let code = match install::run_elevated(verb) {
-                Ok(Some(code)) => code as usize,
-                Ok(None) => HELPER_DECLINED,
-                Err(e) => {
-                    tracing::error!("running the elevated helper: {e:#}");
-                    HELPER_FAILED_TO_RUN
-                }
-            };
-            let lparam = LPARAM(isize::from(verb == "uninstall"));
+        let spawned = std::thread::Builder::new().name(name.to_owned()).spawn(move || {
+            let _ = sender.send(work());
             let window = HWND(std::ptr::with_exposed_provenance_mut(hwnd));
-            // SAFETY: posting to our own window.
-            let _ = unsafe { PostMessageW(Some(window), WM_APP_SETUP_DONE, WPARAM(code), lparam) };
+            // SAFETY: posting to our own window (a no-op if it is gone).
+            let _ = unsafe { PostMessageW(Some(window), WM_APP_WORK_DONE, WPARAM(0), LPARAM(0)) };
         });
-        if spawned.is_err() {
-            self.helper = None;
+        if let Err(e) = &spawned {
+            tracing::error!("starting the {name} thread: {e}");
+        }
+        spawned.is_ok()
+    }
+
+    fn drain_work(&mut self) {
+        while let Ok(done) = self.done.1.try_recv() {
+            match done {
+                Done::Helper(outcome) => self.on_helper_done(&outcome),
+                Done::Update(done) => self.on_update_done(done),
+            }
         }
     }
 
-    fn on_setup_done(&mut self, code: usize, uninstall: bool) {
-        let first_install = self.helper.take().is_some_and(|h| h.first_install);
-        match code {
-            HELPER_DECLINED => {}
-            0 if uninstall => {
+    // ---- service setup ----------------------------------------------------------------------
+
+    /// Runs the elevated helper for `task` (UAC prompt). False if one is already running.
+    fn start_helper(&mut self, task: HelperTask) -> bool {
+        if self.helper.is_some() {
+            return false;
+        }
+        let arguments = task.arguments();
+        let started = self.spawn_work("elevated-helper", move || {
+            Done::Helper(match install::run_elevated(&arguments) {
+                Ok(Some(code)) => HelperOutcome::Exited(code),
+                Ok(None) => HelperOutcome::Declined,
+                Err(e) => {
+                    tracing::error!("running the elevated helper: {e:#}");
+                    HelperOutcome::FailedToRun(format!("{e:#}"))
+                }
+            })
+        });
+        if started {
+            self.helper = Some(task);
+        }
+        started
+    }
+
+    fn on_helper_done(&mut self, outcome: &HelperOutcome) {
+        let Some(task) = self.helper.take() else { return };
+        tracing::info!(?task, ?outcome, "elevated helper finished");
+        match (task, outcome) {
+            (HelperTask::Update { .. }, _) => self.on_update_installed(outcome),
+            (_, HelperOutcome::Declined) => {}
+            (HelperTask::Uninstall, HelperOutcome::Exited(0)) => {
                 // Without the service there is nothing to decide with: leave cleanly.
                 let _ = autostart::disable();
                 self.exit();
             }
-            0 => self.after_install(first_install),
-            _ => {
-                let detail = install::last_helper_error().unwrap_or_else(|| "see the log folder".into());
-                let what = if uninstall { "removed" } else { "set up" };
+            (HelperTask::Install { first_install }, HelperOutcome::Exited(0)) => {
+                self.after_install(first_install);
+            }
+            (task, outcome) => {
+                let what = if matches!(task, HelperTask::Uninstall) { "removed" } else { "set up" };
+                let detail = outcome.failure().unwrap_or_default();
                 message_box(
                     self.hwnd,
                     &format!("The background service could not be {what}.\n\n{detail}"),
@@ -713,15 +821,15 @@ impl App {
             self.balloon("autogamma is set up", "Gamma now follows what each display shows.", false);
         } else {
             tracing::info!(path = %installed.display(), "handing over to the installed copy");
-            self.handover(&installed);
+            self.handover(&installed, &[]);
         }
     }
 
     /// Starts `exe` and exits, leaving the ramps as they are for it to adopt.
-    fn handover(&mut self, exe: &std::path::Path) {
+    fn handover(&mut self, exe: &Path, args: &[&str]) {
         // Release the single-instance mutex first so the new copy can start.
         drop(self.instance_mutex.take());
-        match std::process::Command::new(exe).spawn() {
+        match std::process::Command::new(exe).args(args).spawn() {
             Ok(_) => {
                 self.remove_shell_icon();
                 // SAFETY: our window.
@@ -914,8 +1022,9 @@ fn icon_size() -> u32 {
     u32::try_from(size).ok().filter(|&s| s > 0).unwrap_or(16)
 }
 
-fn shell_open(path: &std::path::Path) -> bool {
-    let target = HSTRING::from(path.as_os_str());
+/// Opens a file, folder or URL the way Explorer would.
+fn shell_open(target: impl AsRef<OsStr>) -> bool {
+    let target = HSTRING::from(target.as_ref());
     // SAFETY: valid strings.
     let result = unsafe { ShellExecuteW(None, w!("open"), &target, None, None, SW_SHOWNORMAL) };
     // Values above 32 mean success.
@@ -931,7 +1040,7 @@ fn message_box(
     unsafe { MessageBoxW(Some(hwnd), &HSTRING::from(text), w!("autogamma"), style) }.0
 }
 
-fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+fn same_file(a: &Path, b: &Path) -> bool {
     match (a.canonicalize(), b.canonicalize()) {
         (Ok(a), Ok(b)) => a == b,
         _ => false,

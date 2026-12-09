@@ -1,0 +1,60 @@
+name: Release
+
+# Push a tag vX.Y.Z matching the workspace version. The build is signed with the release key (the
+# AUTOGAMMA_RELEASE_KEY secret); installed copies only accept releases signed with it.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-2025
+    steps:
+      # This repository uses SHA-256 object IDs, so the clone must be initialized to match.
+      - name: Check out
+        shell: bash
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init --quiet --object-format=sha256 .
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
+          git -c http.extraheader="$auth" fetch --quiet --depth=1 origin "$GITHUB_SHA"
+          git checkout --quiet --detach FETCH_HEAD
+
+      - name: Install the pinned toolchain
+        run: rustup toolchain install
+
+      # No build cache: release binaries are built from scratch.
+      - name: Test
+        run: cargo test --workspace --locked
+
+      - name: Build
+        run: cargo build --release --locked --package autogamma
+
+      - name: Sign
+        shell: bash
+        env:
+          AUTOGAMMA_RELEASE_KEY: ${{ secrets.AUTOGAMMA_RELEASE_KEY }}
+        run: |
+          mkdir dist
+          cp target/release/autogamma.exe target/release/autogamma-cli.exe dist/
+          cargo xtask sign-release --dir dist --tag "$GITHUB_REF_NAME"
+
+      - name: Publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # As a draft first: the updater follows the latest release, which must not be visible
+          # until every file is attached.
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
+            --title "autogamma ${GITHUB_REF_NAME#v}" --generate-notes
+          gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false --latest

@@ -29,6 +29,10 @@ pub(super) enum Command {
     OpenLogs,
     SetupService,
     RemoveService,
+    InstallUpdate,
+    CheckForUpdates,
+    ToggleUpdateChecks,
+    ShowReleaseNotes,
     Exit,
 }
 
@@ -78,11 +82,30 @@ pub(super) struct MenuState {
     pub(super) autostart: bool,
     pub(super) service_installed: bool,
     pub(super) service_healthy: bool,
+    /// `None` hides updates (nothing is installed to update yet).
+    pub(super) updates: Option<UpdateView>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct UpdateView {
+    pub(super) current: String,
+    /// A newer release, ready to install.
+    pub(super) available: Option<String>,
+    /// Checking, downloading or installing, as a status line.
+    pub(super) activity: Option<String>,
+    pub(super) automatic: bool,
 }
 
 #[must_use]
 pub(super) fn build(state: &MenuState) -> Vec<Entry> {
     let mut entries: Vec<Entry> = state.status_lines.iter().cloned().map(Entry::Label).collect();
+    if let Some(updates) = &state.updates {
+        if let Some(activity) = &updates.activity {
+            entries.push(Entry::Label(activity.clone()));
+        } else if let Some(version) = &updates.available {
+            entries.push(Entry::item(format!("Update to autogamma {version}…"), Command::InstallUpdate));
+        }
+    }
     entries.push(Entry::Separator);
 
     for (exe, current) in &state.apps {
@@ -119,6 +142,18 @@ pub(super) fn build(state: &MenuState) -> Vec<Entry> {
     entries.push(Entry::Separator);
 
     entries.push(Entry::check("Start with Windows", Command::ToggleAutostart, state.autostart));
+    if let Some(updates) = &state.updates {
+        let mut submenu = vec![Entry::Label(format!("autogamma {}", updates.current))];
+        if updates.activity.is_none() {
+            submenu.push(Entry::item("Check now", Command::CheckForUpdates));
+        }
+        if let Some(version) = &updates.available {
+            submenu.push(Entry::item(format!("What's new in {version}"), Command::ShowReleaseNotes));
+        }
+        submenu.push(Entry::Separator);
+        submenu.push(Entry::check("Check automatically", Command::ToggleUpdateChecks, updates.automatic));
+        entries.push(Entry::Submenu { text: "Updates".into(), entries: submenu });
+    }
     entries.push(Entry::item("Open settings file", Command::OpenConfig));
     entries.push(Entry::item("Open log folder", Command::OpenLogs));
     if state.service_installed {
@@ -225,7 +260,23 @@ mod tests {
             autostart: false,
             service_installed: true,
             service_healthy: true,
+            updates: Some(UpdateView {
+                current: "0.2.0".into(),
+                available: None,
+                activity: None,
+                automatic: true,
+            }),
         }
+    }
+
+    fn labels(entries: &[Entry]) -> Vec<&str> {
+        entries
+            .iter()
+            .filter_map(|e| match e {
+                Entry::Label(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
     }
 
     fn find<'a>(entries: &'a [Entry], text: &str) -> Option<&'a Entry> {
@@ -268,6 +319,39 @@ mod tests {
         assert!(find(&build(&s), "Pause").is_some());
         s.paused = true;
         assert!(find(&build(&s), "Resume").is_some());
+    }
+
+    #[test]
+    fn an_available_update_is_offered_up_front() {
+        let mut s = state();
+        assert!(find(&build(&s), "Check now").is_some());
+        assert!(!build(&s).iter().any(|e| matches!(e, Entry::Item { command: Command::InstallUpdate, .. })));
+
+        let updates = s.updates.as_mut().unwrap();
+        updates.available = Some("0.2.1".into());
+        let entries = build(&s);
+        let first_item = entries.iter().find(|e| matches!(e, Entry::Item { .. } | Entry::Submenu { .. }));
+        assert!(matches!(first_item, Some(Entry::Item { command: Command::InstallUpdate, .. })));
+        assert!(find(&entries, "Update to autogamma 0.2.1…").is_some());
+        assert!(find(&entries, "What's new in 0.2.1").is_some());
+    }
+
+    #[test]
+    fn update_activity_replaces_the_actions() {
+        let mut s = state();
+        let updates = s.updates.as_mut().unwrap();
+        updates.available = None;
+        updates.activity = Some("Downloading autogamma 0.2.1…".into());
+        let entries = build(&s);
+        assert!(labels(&entries).contains(&"Downloading autogamma 0.2.1…"));
+        assert!(find(&entries, "Check now").is_none());
+    }
+
+    #[test]
+    fn no_updates_before_setup() {
+        let mut s = state();
+        s.updates = None;
+        assert!(find(&build(&s), "Updates").is_none());
     }
 
     #[test]
