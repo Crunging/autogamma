@@ -14,8 +14,8 @@
 //! On an HDR desktop Windows decodes SDR content with the piecewise sRGB curve, while SDR
 //! content is mastered for a pure power-law display (gamma 2.2), so shadows come out lifted
 //! and washed out. Where the hardware ramp sits while the display outputs HDR is up to the
-//! driver ([`RampDomain`]). Where it reshapes the PQ-encoded output signal (NVIDIA),
-//! [`hdr_correction_lut`] maps each PQ code value at or below SDR white to the code value that
+//! driver ([`RampDomain`]). Where it reshapes the PQ-encoded output signal (NVIDIA and AMD, both
+//! measured), [`hdr_correction_lut`] maps each PQ code value at or below SDR white to the code value that
 //! displays it as gamma 2.2 (or 2.4) would, and passes the HDR headroom above SDR white through
 //! unchanged. Where it reshapes SDR values before PQ encoding, [`sdr_signal_correction_lut`]
 //! does the same job in that domain.

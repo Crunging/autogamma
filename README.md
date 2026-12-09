@@ -54,8 +54,8 @@ Settings live in `%APPDATA%\autogamma\config.toml` (also reachable from the menu
 `%LOCALAPPDATA%\autogamma\logs` (tray) and `%ProgramData%\autogamma\logs` (service).
 
 **GPU support:** Windows leaves gamma ramps undefined in HDR, so the driver decides where they apply.
-NVIDIA applies them to the final PQ signal, which matches Gloam's correction (measured). Behavior on
-AMD and Intel is still being verified.
+NVIDIA and AMD both apply them to the final PQ signal, which is what Gloam's correction assumes
+(measured on each with a flicker-matching test). Intel is not yet verified.
 
 ## Command line
 
