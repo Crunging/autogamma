@@ -93,6 +93,9 @@ impl fmt::Display for SwapChain {
             (None, History::PreSession) => f.write_str(" cs=<pre-session>")?,
         }
         write!(f, " {}x{}", self.desc.width, self.desc.height)?;
+        if self.desc.flags != 0 {
+            write!(f, " flags={:#x}", self.desc.flags)?;
+        }
         match self.desc.hwnd {
             Some(hwnd) => write!(f, " hwnd={hwnd}"),
             None => f.write_str(" composition"),
