@@ -14,8 +14,9 @@ helps: on for SDR, off for native HDR, switching as you move between apps.
 |---|---|
 | SDR app or game | on |
 | Windows Auto HDR game (SDR content, upgraded by Windows) | on (tray toggle) |
-| Browser HDR output (Chromium's wide-gamut / HDR-wrapped SDR video) | on (tray toggle) |
+| Browser HDR output (Chromium's wide-gamut pages) | on (tray toggle) |
 | Native HDR game or player (HDR10, scRGB, HLG) | off |
+| Browser video sent as HDR (HDR video, or SDR video expanded by NVIDIA RTX Video HDR) | off |
 | Can't tell | on |
 
 Any app can be overridden from the tray menu ("Always correct" / "Never correct").

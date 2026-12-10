@@ -24,9 +24,9 @@ pub enum PresentationMode {
     AutoHdr,
     /// An HDR swapchain presented for the app by a browser-style compositor in a child process
     /// (Chromium's GPU process). Its encoding is the compositor's output space, not the content's range:
-    /// Chromium goes FP16 scRGB for any wide-gamut content (a P3 image on the New Tab page) and, on
-    /// NVIDIA, wraps SDR video in HDR10 ("VP auto HDR"). Real HDR video looks the same, so the content
-    /// may be HDR but usually is not.
+    /// Chromium goes FP16 scRGB for any wide-gamut content (a P3 image on the New Tab page) and composites
+    /// HDR video and images the same way, so the content may be HDR but usually is not. The compositor's
+    /// video swapchains are not this: their HDR is the video's own (see [`crate::resolve`]).
     BrowserHdr,
 }
 

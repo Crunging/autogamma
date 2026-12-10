@@ -9,7 +9,10 @@
 //! 3. **DXGI, tentative**: format of a pre-session swapchain (FP16 = scRGB, 8-bit = SDR).
 //!
 //! HDR presented by a child process of the window's owner is a browser compositor's output encoding,
-//! not evidence of HDR content, and resolves to [`PresentationMode::BrowserHdr`].
+//! not evidence of HDR content, and resolves to [`PresentationMode::BrowserHdr`]. Its video swapchains
+//! are the exception: their HDR signal comes from the GPU's video processor, which passes HDR video
+//! through or, on NVIDIA, expands SDR video itself (RTX Video HDR, which Chromium and Firefox request for
+//! every SDR video on an HDR display). Windows' SDR curve never touches that video, so it stays native.
 
 use std::fmt;
 use std::time::Duration;
@@ -147,8 +150,13 @@ pub fn resolve(
     // UWP games present into a frame window owned by an unrelated process, so they stay native.
     let compositor =
         |s: &SwapChain| s.key.pid != target.pid && desktop.children_of(target.pid).contains(&s.key.pid);
+    let compositor_output = |s: &SwapChain| !s.desc.is_video() && compositor(s);
     let dxgi_verdict = |swapchain: &SwapChain, mode: PresentationMode, source| Verdict {
-        mode: if mode.is_native_hdr() && compositor(swapchain) { PresentationMode::BrowserHdr } else { mode },
+        mode: if mode.is_native_hdr() && compositor_output(swapchain) {
+            PresentationMode::BrowserHdr
+        } else {
+            mode
+        },
         source,
         evidence: Evidence::Dxgi {
             matched_by,
@@ -361,6 +369,29 @@ mod tests {
             self.at(t, Observation::SwapChainCreated { key: SwapChainKey::new(pid, ptr), desc, rundown })
         }
 
+        /// A composition swapchain created for video, as Chromium's GPU process makes them.
+        fn create_video(
+            &mut self,
+            pid: u32,
+            ptr: u64,
+            format: Format,
+            (width, height): (u32, u32),
+            t: MonoTime,
+        ) -> &mut Self {
+            let desc = SwapChainDesc {
+                hwnd: None,
+                format,
+                width,
+                height,
+                swap_effect: 4,
+                flags: SwapChainDesc::FULLSCREEN_VIDEO,
+            };
+            self.at(
+                t,
+                Observation::SwapChainCreated { key: SwapChainKey::new(pid, ptr), desc, rundown: false },
+            )
+        }
+
         fn color_space(&mut self, pid: u32, ptr: u64, cs: u32, t: MonoTime) -> &mut Self {
             self.at(
                 t,
@@ -445,24 +476,30 @@ mod tests {
     }
 
     #[test]
-    fn browser_video_in_hdr10_is_browser_hdr_and_sdr_stays_sdr() {
-        // Chromium on NVIDIA wraps SDR video in HDR10 ("VP auto HDR"); real HDR video looks the same.
+    fn browser_video_in_hdr10_is_native_and_sdr_video_stays_sdr() {
+        // Chromium on NVIDIA has the video processor expand SDR video to HDR10 (RTX Video HDR); HDR video
+        // gets the same swapchain. Either way the video's HDR signal is final.
         let mut w = World::new();
         w.desktop.children.insert(Pid(10), vec![Pid(20)]);
-        w.create_sized(20, 0xA, R10G10B10A2, false, 0, (1328, 748), T0).color_space(20, 0xA, 12, T0);
+        w.create_video(20, 0xA, R10G10B10A2, (1328, 748), T0).color_space(20, 0xA, 12, T0);
         w.create_sized(20, 0xB, B8G8R8A8, false, 0, (345, 23), T0);
         w.present(20, 0xA, T0).present(20, 0xB, T0);
-        assert_eq!(w.resolve(0x100, 10, T0).mode, BrowserHdr);
+        assert_eq!(w.resolve(0x100, 10, T0).mode, Hdr10);
 
         w.at(at(1.0), Observation::SwapChainDestroyed { key: SwapChainKey::new(20, 0xA) });
-        w.create_sized(20, 0xA, Format::NV12, false, 0, (1328, 748), at(1.0)).color_space(
-            20,
-            0xA,
-            8,
-            at(1.0),
-        );
+        w.create_video(20, 0xA, Format::NV12, (1328, 748), at(1.0)).color_space(20, 0xA, 8, at(1.0));
         w.present(20, 0xA, at(1.0));
         assert_eq!(w.resolve(0x100, 10, at(1.0)).mode, Sdr);
+    }
+
+    #[test]
+    fn browser_page_output_in_hdr10_is_browser_hdr() {
+        // Chromium can also composite the page itself into an HDR10 swapchain; only video is exempt.
+        let mut w = World::new();
+        w.desktop.children.insert(Pid(10), vec![Pid(20)]);
+        w.create_sized(20, 0xA, R10G10B10A2, false, 0, (1672, 1031), T0).color_space(20, 0xA, 12, T0);
+        w.present(20, 0xA, T0);
+        assert_eq!(w.resolve(0x100, 10, T0).mode, BrowserHdr);
     }
 
     #[test]

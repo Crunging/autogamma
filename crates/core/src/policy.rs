@@ -39,7 +39,7 @@ impl fmt::Display for Correction {
 pub struct Policy {
     /// Windows Auto HDR upgrades SDR content, whose shadows still benefit from the correction.
     pub auto_hdr: Correction,
-    /// A browser's HDR output is mostly SDR pages and video in an HDR container; see
+    /// A browser's HDR output is mostly SDR pages in an HDR container; see
     /// [`PresentationMode::BrowserHdr`].
     pub browser_hdr: Correction,
     /// Per-executable overrides keyed by file name (`wow.exe`), matched case-insensitively.

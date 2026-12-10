@@ -20,6 +20,15 @@ impl SwapChainDesc {
     /// A swapchain we only know by pointer (first seen through `SetColorSpace1` or `Present`).
     pub const UNKNOWN: Self =
         Self { hwnd: None, format: Format::UNKNOWN, width: 0, height: 0, swap_effect: 0, flags: 0 };
+
+    /// `DXGI_SWAP_CHAIN_FLAG_FULLSCREEN_VIDEO`, which Chromium and Firefox set on every video swapchain.
+    pub const FULLSCREEN_VIDEO: u32 = 0x100;
+
+    /// Created to show video (`DXGI_SWAP_CHAIN_FLAG_FULLSCREEN_VIDEO`).
+    #[must_use]
+    pub const fn is_video(&self) -> bool {
+        self.flags & Self::FULLSCREEN_VIDEO != 0
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
