@@ -32,7 +32,7 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeServerSessionId, PIPE_READMODE_BYTE,
-    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT, WaitNamedPipeW,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT, WaitNamedPipeW,
 };
 use windows::core::{HSTRING, PCWSTR};
 
@@ -43,6 +43,9 @@ pub const PIPE_NAME: &str = r"\\.\pipe\autogamma";
 /// Protected DACL: SYSTEM and Administrators full control, interactive users read-only.
 const PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GR;;;IU)";
 const OUT_BUFFER: u32 = 64 * 1024;
+/// At most this many clients at once (trays of signed-in users, `inspect` windows). Each costs a thread
+/// and a queue in a `LocalSystem` service, so an unprivileged process must not open them without bound.
+const MAX_INSTANCES: u32 = 16;
 
 /// Serves hub subscriptions to pipe clients until dropped.
 #[derive(Debug)]
@@ -81,9 +84,22 @@ impl Drop for PipeServer {
 
 fn accept_loop(first: OwnedHandle, hub: &Arc<Hub>, version: &'static str, stop: &AtomicBool) {
     let mut next = Some(first);
+    let mut full = false;
     while !stop.load(Ordering::SeqCst) {
         let pipe = match next.take().map_or_else(|| create_instance(false), Ok) {
-            Ok(pipe) => pipe,
+            Ok(pipe) => {
+                full = false;
+                pipe
+            }
+            // Every instance is taken: wait for a client to leave.
+            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY.0.cast_signed()) => {
+                if !full {
+                    tracing::warn!("{MAX_INSTANCES} clients connected; not accepting more until one leaves");
+                    full = true;
+                }
+                std::thread::sleep(Duration::from_secs(1));
+                continue;
+            }
             Err(e) => {
                 tracing::error!("creating pipe instance: {e}");
                 std::thread::sleep(Duration::from_secs(1));
@@ -157,7 +173,7 @@ fn create_instance(first: bool) -> io::Result<OwnedHandle> {
             &HSTRING::from(PIPE_NAME),
             open_mode,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-            PIPE_UNLIMITED_INSTANCES,
+            MAX_INSTANCES,
             OUT_BUFFER,
             0,
             0,
