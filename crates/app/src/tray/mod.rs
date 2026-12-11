@@ -9,6 +9,7 @@
 mod icon;
 mod link;
 mod menu;
+mod outage;
 mod updates;
 
 use std::cell::RefCell;
@@ -17,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::Instant;
 
 use anyhow::Context as _;
 use autogamma_core::PresentationMode;
@@ -54,6 +56,7 @@ use windows::core::{HSTRING, Owned, PCWSTR, w};
 use self::icon::{Glyph, IconSpec};
 use self::link::{LinkStatus, Notify, Shared};
 use self::menu::{Command, MenuState};
+use self::outage::Outage;
 use self::updates::{UpdateDone, Updates};
 use crate::config::{self, Config, ConfigFile};
 use crate::controller::{Assessment, Controller, ControllerConfig};
@@ -97,19 +100,14 @@ pub fn run(after_update: bool) -> anyhow::Result<i32> {
     // SAFETY: called before any window exists.
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
 
-    // SAFETY: valid name; we keep the handle for the life of the process.
-    let mutex = unsafe { CreateMutexW(None, true, MUTEX_NAME) }.context("creating the instance mutex")?;
-    // SAFETY: reads this thread's last error, set by CreateMutexW.
-    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+    let Some(mutex) = claim_instance()? else {
         // SAFETY: valid class name.
         if let Ok(other) = unsafe { FindWindowW(CLASS_NAME, None) } {
             // SAFETY: the other instance's window gets a message it understands.
             let _ = unsafe { PostMessageW(Some(other), WM_APP_ANOTHER_INSTANCE, WPARAM(0), LPARAM(0)) };
         }
         return Ok(0);
-    }
-    // SAFETY: a fresh handle we own.
-    let mutex = unsafe { Owned::new(mutex) };
+    };
 
     let hwnd = create_window()?;
     WINDOW.store(hwnd.0.expose_provenance(), Ordering::Relaxed);
@@ -122,14 +120,23 @@ pub fn run(after_update: bool) -> anyhow::Result<i32> {
     with_app(|app| app.start(after_update));
 
     let mut msg = MSG::default();
-    // SAFETY: the standard message loop, on the thread that owns the window.
-    while unsafe { GetMessageW(&raw mut msg, None, 0, 0) }.as_bool() {
-        // SAFETY: `msg` was filled by GetMessageW.
-        let _ = unsafe { TranslateMessage(&raw const msg) };
-        // SAFETY: as above.
-        unsafe { DispatchMessageW(&raw const msg) };
-    }
-    let code = i32::try_from(msg.wParam.0).unwrap_or(0);
+    let code = loop {
+        // SAFETY: the standard message loop, on the thread that owns the window.
+        match unsafe { GetMessageW(&raw mut msg, None, 0, 0) }.0 {
+            0 => break i32::try_from(msg.wParam.0).unwrap_or(0),
+            // An error, not a message: retrying would spin forever.
+            -1 => {
+                tracing::error!("message loop failed: {}", windows::core::Error::from_thread());
+                break 1;
+            }
+            _ => {
+                // SAFETY: `msg` was filled by GetMessageW.
+                let _ = unsafe { TranslateMessage(&raw const msg) };
+                // SAFETY: as above.
+                unsafe { DispatchMessageW(&raw const msg) };
+            }
+        }
+    };
     APP.with(|cell| cell.borrow_mut().take());
     Ok(code)
 }
@@ -288,6 +295,7 @@ struct App {
     updates: Updates,
     setup_hint_shown: bool,
     beats: u64,
+    outage: Outage,
 }
 
 impl App {
@@ -332,6 +340,7 @@ impl App {
             updates: Updates::new(),
             setup_hint_shown: false,
             beats: 0,
+            outage: Outage::default(),
         }
     }
 
@@ -422,10 +431,14 @@ impl App {
             }
             WM_TIMER => match wparam.0 {
                 TIMER_HEARTBEAT => self.heartbeat(),
-                TIMER_DEADLINE => self.evaluate(),
+                // Win32 timers repeat; `evaluate` re-arms this one when another deadline is due.
+                TIMER_DEADLINE => {
+                    self.kill_timer(TIMER_DEADLINE);
+                    self.evaluate();
+                }
                 TIMER_DISPLAYS => {
                     self.kill_timer(TIMER_DISPLAYS);
-                    self.refresh_displays();
+                    self.refresh_displays(false);
                 }
                 _ => return None,
             },
@@ -470,10 +483,14 @@ impl App {
         let replica = self.shared.replica();
         if !replica.synced() {
             drop(replica);
+            if self.outage.should_release(Instant::now(), outage::GRACE) {
+                self.release_for_outage();
+            }
             self.assessments.clear();
             self.refresh_shell_icon();
             return;
         }
+        self.outage.end();
         let env = LiveEnvironment { desktop: &self.desktop, displays: &self.displays };
         let assessments =
             self.controller.tick(&env, replica.state(), &self.config.policy, &self.managed, now);
@@ -527,7 +544,7 @@ impl App {
         self.shared.state_seen();
         FOCUS_POSTED.store(false, Ordering::Release);
         if self.beats.is_multiple_of(2) {
-            self.refresh_displays();
+            self.refresh_displays(false);
             self.reload_config_if_changed();
         }
         if self.beats.is_multiple_of(replica::PRUNE_INTERVAL.as_secs()) {
@@ -549,7 +566,9 @@ impl App {
         unsafe { SetTimer(Some(self.hwnd), TIMER_DISPLAYS, 500, None) };
     }
 
-    fn refresh_displays(&mut self) {
+    /// Re-reads the displays and, if they changed (or `force`, after a settings change), recomputes which
+    /// ones are managed.
+    fn refresh_displays(&mut self, force: bool) {
         let fresh = match active_displays() {
             Ok(fresh) => fresh,
             Err(e) => {
@@ -557,7 +576,7 @@ impl App {
                 return;
             }
         };
-        if fresh == self.displays {
+        if !force && fresh == self.displays {
             return;
         }
         let managed = self.config.managed_ids(&fresh);
@@ -604,8 +623,7 @@ impl App {
             self.corrector.set_target(self.config.gamma.into());
         }
         if old.exclude_displays != self.config.exclude_displays {
-            self.displays.clear(); // forces refresh_displays to recompute management
-            self.refresh_displays();
+            self.refresh_displays(true);
         }
         if self.config.paused && !old.paused {
             self.release_managed();
@@ -829,14 +847,28 @@ impl App {
     fn handover(&mut self, exe: &Path, args: &[&str]) {
         // Release the single-instance mutex first so the new copy can start.
         drop(self.instance_mutex.take());
-        match std::process::Command::new(exe).args(args).spawn() {
-            Ok(_) => {
-                self.remove_shell_icon();
-                // SAFETY: our window.
-                let _ = unsafe { DestroyWindow(self.hwnd) };
+        let Err(error) = std::process::Command::new(exe).args(args).spawn() else {
+            self.remove_shell_icon();
+            // SAFETY: our window.
+            let _ = unsafe { DestroyWindow(self.hwnd) };
+            return;
+        };
+        tracing::error!("starting {}: {error}", exe.display());
+        // Carry on as the running copy, which must hold the mutex again so no second tray can start.
+        match claim_instance() {
+            Ok(Some(mutex)) => self.instance_mutex = Some(mutex),
+            Ok(None) => {
+                tracing::warn!("another autogamma started meanwhile; leaving it in charge");
+                self.exit();
+                return;
             }
-            Err(e) => tracing::error!("starting {}: {e}", exe.display()),
+            Err(e) => tracing::error!("{e:#}"),
         }
+        self.balloon(
+            "autogamma could not restart",
+            &format!("Starting {} failed: {error}. Quit autogamma and start it again.", exe.display()),
+            true,
+        );
     }
 
     fn on_link_status(&mut self) {
@@ -980,6 +1012,20 @@ impl App {
     }
 
     /// Puts identity on every managed display, guarded or not.
+    /// The service has been gone for [`outage::GRACE`]: hand the displays back to Windows (see
+    /// [`outage`]).
+    fn release_for_outage(&mut self) {
+        if self.managed.iter().any(|id| self.corrector.is_correcting(id)) {
+            tracing::warn!(
+                "service unavailable for {}s; restoring default gamma until it is back",
+                outage::GRACE.as_secs()
+            );
+            self.release_managed();
+        }
+        // Once the service is back, the first synced tick applies every display again.
+        self.controller.reissue_all();
+    }
+
     fn release_managed(&mut self) {
         for id in &self.managed {
             if let Some(screen) = self.displays.iter().find(|d| d.id == *id)
@@ -1012,6 +1058,17 @@ impl App {
         // SAFETY: our window.
         let _ = unsafe { DestroyWindow(self.hwnd) };
     }
+}
+
+/// Takes the single-instance mutex, or `None` if another tray holds it.
+fn claim_instance() -> anyhow::Result<Option<Owned<HANDLE>>> {
+    // SAFETY: valid name; the caller keeps the handle for as long as it is the running tray.
+    let mutex = unsafe { CreateMutexW(None, true, MUTEX_NAME) }.context("creating the instance mutex")?;
+    // SAFETY: reads this thread's last error, set by CreateMutexW.
+    let taken = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+    // SAFETY: a fresh handle we own.
+    let mutex = unsafe { Owned::new(mutex) };
+    Ok((!taken).then_some(mutex))
 }
 
 fn icon_size() -> u32 {

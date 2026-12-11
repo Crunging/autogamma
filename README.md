@@ -31,7 +31,8 @@ Any app can be overridden from the tray menu ("Always correct" / "Never correct"
   Gloam's own code, written as a per-display GDI gamma ramp.
 - **Architecture:** a small background service (LocalSystem, stripped down to two privileges) owns the
   ETW session and streams what it sees over a read-only local pipe. The tray app resolves which app
-  owns each display, debounces, and applies the decision.
+  owns each display, debounces, and applies the decision. If the service is gone for more than 30
+  seconds, the tray hands the displays back to Windows' default gamma until it returns.
 
 ## Install
 

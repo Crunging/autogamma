@@ -136,11 +136,17 @@ pub fn deploy(payload: Option<&Payload>) -> anyhow::Result<PathBuf> {
     if let Some(service) = &existing {
         stop_and_wait(service)?;
     }
-    if let Some(payload) = payload {
-        std::fs::create_dir_all(&target).with_context(|| format!("creating {}", target.display()))?;
-        for (name, bytes) in &payload.files {
-            replace_file(bytes, &target.join(name))?;
+    if let Some(payload) = payload
+        && let Err(e) = write_payload(payload, &target)
+    {
+        // Never leave the service stopped. Each file is either fully replaced or back as it was, so
+        // whatever is installed now runs.
+        if let Some(service) = &existing
+            && let Err(start) = start_and_wait(service)
+        {
+            tracing::error!("restarting the service after a failed install: {start:#}");
         }
+        return Err(e);
     }
 
     let info = ServiceInfo {
@@ -176,9 +182,7 @@ pub fn deploy(payload: Option<&Payload>) -> anyhow::Result<PathBuf> {
     service.set_failure_actions_on_non_crash_failures(true)?;
     restrict_privileges(&service)?;
 
-    service.start::<&str>(&[])?;
-    wait_for(&service, ServiceState::Running, Duration::from_secs(20))
-        .context("the service did not start; see %ProgramData%\\autogamma\\logs")?;
+    start_and_wait(&service)?;
     tracing::info!(dir = %target.display(), "installed and started the service");
     Ok(target.join("autogamma.exe"))
 }
@@ -267,18 +271,73 @@ fn same_dir(a: &Path, b: &Path) -> bool {
 /// Writes `bytes` over `to`. The new file is written beside it first, so a failure never leaves a
 /// half-written executable. A running executable cannot be overwritten but can be renamed, so a locked
 /// target is moved aside and deleted at the next reboot.
+fn write_payload(payload: &Payload, target: &Path) -> anyhow::Result<()> {
+    std::fs::create_dir_all(target).with_context(|| format!("creating {}", target.display()))?;
+    for (name, bytes) in &payload.files {
+        replace_file(bytes, &target.join(name))?;
+    }
+    Ok(())
+}
+
+fn start_and_wait(service: &windows_service::service::Service) -> anyhow::Result<()> {
+    service.start::<&str>(&[])?;
+    wait_for(service, ServiceState::Running, Duration::from_secs(20))
+        .context("the service did not start; see %ProgramData%\\autogamma\\logs")
+}
+
+/// Writes `bytes` to `to` without ever leaving `to` missing.
 fn replace_file(bytes: &[u8], to: &Path) -> anyhow::Result<()> {
+    replace_file_with(bytes, to, rename_patiently)
+}
+
+/// [`replace_file`], with the final move into place supplied (tests make it fail). The current file is
+/// moved aside rather than deleted (a running executable can be renamed but not deleted), so a failed
+/// move can put it back.
+fn replace_file_with(
+    bytes: &[u8],
+    to: &Path,
+    move_into_place: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> anyhow::Result<()> {
     let mut staged = to.as_os_str().to_owned();
     staged.push(".new");
     let staged = PathBuf::from(staged);
     std::fs::write(&staged, bytes).with_context(|| format!("writing {}", staged.display()))?;
-    if to.exists() && std::fs::remove_file(to).is_err() {
-        let aside = to.with_extension(format!("old-{}", std::process::id()));
-        std::fs::rename(to, &aside).with_context(|| format!("moving {} aside", to.display()))?;
-        delete_at_reboot(&aside);
+    let aside = to.exists().then(|| to.with_extension(format!("old-{}", std::process::id())));
+    if let Some(aside) = &aside
+        && let Err(e) = std::fs::rename(to, aside)
+    {
+        let _ = std::fs::remove_file(&staged);
+        return Err(e).with_context(|| format!("moving {} aside", to.display()));
     }
-    std::fs::rename(&staged, to).with_context(|| format!("moving {} into place", staged.display()))?;
+    if let Err(e) = move_into_place(&staged, to) {
+        if let Some(aside) = &aside
+            && let Err(back) = std::fs::rename(aside, to)
+        {
+            tracing::error!("putting {} back: {back}", to.display());
+        }
+        let _ = std::fs::remove_file(&staged);
+        return Err(e).with_context(|| format!("moving {} into place", staged.display()));
+    }
+    if let Some(aside) = &aside {
+        remove_file(aside); // now, or at reboot if it is still running
+    }
     Ok(())
+}
+
+/// Renames, retrying for about two seconds: antivirus often holds a freshly written executable open
+/// while it scans it.
+fn rename_patiently(from: &Path, to: &Path) -> io::Result<()> {
+    let mut retries = 10;
+    loop {
+        match std::fs::rename(from, to) {
+            Err(e) if retries > 0 => {
+                tracing::debug!("moving {} into place: {e}; retrying", from.display());
+                retries -= 1;
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            result => return result,
+        }
+    }
 }
 
 fn remove_file(path: &Path) {
@@ -391,5 +450,68 @@ pub mod autostart {
         // SAFETY: valid key and value names.
         let status = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, VALUE) };
         if status == ERROR_FILE_NOT_FOUND { Ok(()) } else { status.ok() }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A temporary folder, removed on drop.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("autogamma-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn names(&self) -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(&self.0)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn replacing_a_file_swaps_it_and_leaves_nothing_behind() {
+        let dir = Scratch::new("replace-swap");
+        let to = dir.0.join("tool.exe");
+        std::fs::write(&to, b"old").unwrap();
+        replace_file(b"new", &to).unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), b"new");
+        assert_eq!(dir.names(), ["tool.exe"]);
+    }
+
+    #[test]
+    fn a_missing_file_is_created() {
+        let dir = Scratch::new("replace-create");
+        let to = dir.0.join("tool.exe");
+        replace_file(b"new", &to).unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), b"new");
+        assert_eq!(dir.names(), ["tool.exe"]);
+    }
+
+    #[test]
+    fn a_failed_swap_puts_the_old_file_back() {
+        let dir = Scratch::new("replace-fail");
+        let to = dir.0.join("tool.exe");
+        std::fs::write(&to, b"old").unwrap();
+        let error =
+            replace_file_with(b"new", &to, |_, _| Err(io::Error::other("held by a scanner"))).unwrap_err();
+        assert!(format!("{error:#}").contains("held by a scanner"), "{error:#}");
+        assert_eq!(std::fs::read(&to).unwrap(), b"old");
+        assert_eq!(dir.names(), ["tool.exe"]);
     }
 }

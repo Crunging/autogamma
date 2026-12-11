@@ -64,6 +64,7 @@ impl Consumer {
             }
         };
 
+        let raw = ctx;
         let ctx = ContextPtr(ctx);
         let spawned = std::thread::Builder::new().name("etw-consumer".into()).spawn(move || {
             let ctx = ctx;
@@ -80,6 +81,9 @@ impl Consumer {
             Err(e) => {
                 // SAFETY: `handle` is valid and no ProcessTrace call is using it.
                 let _ = unsafe { CloseTrace(handle) };
+                // SAFETY: the thread never ran, so no callback ever saw the context, and the closure that
+                // carried it was dropped without freeing it.
+                drop(unsafe { Box::from_raw(raw) });
                 Err(EtwError::Win32 { call: "spawn consumer thread", source: windows::core::Error::from(e) })
             }
         }

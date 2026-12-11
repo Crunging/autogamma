@@ -26,13 +26,19 @@ pub fn from_wide(buf: &[u16]) -> String {
     String::from_utf16_lossy(&buf[..len])
 }
 
-/// Copies `s` into a fixed-size UTF-16 field, truncating and always NUL-terminating.
+/// Copies `s` into a fixed-size UTF-16 field, truncating at a character boundary (never half a
+/// surrogate pair) and always NUL-terminating.
 pub fn copy_wide(dst: &mut [u16], s: &str) {
     let Some(room) = dst.len().checked_sub(1) else { return };
     let mut n = 0;
-    for (slot, c) in dst.iter_mut().zip(s.encode_utf16().take(room)) {
-        *slot = c;
-        n += 1;
+    for c in s.chars() {
+        let mut buf = [0; 2];
+        let units = c.encode_utf16(&mut buf);
+        if n + units.len() > room {
+            break;
+        }
+        dst[n..n + units.len()].copy_from_slice(units);
+        n += units.len();
     }
     dst[n] = 0;
 }
@@ -113,6 +119,11 @@ mod tests {
         copy_wide(&mut field, "abcdef");
         assert_eq!(from_wide(&field), "abc");
         assert_eq!(field[3], 0);
+        // An emoji is two UTF-16 units; one that does not fit whole is left out.
+        let mut field = [0xFFFFu16; 4];
+        copy_wide(&mut field, "ab\u{1F600}");
+        assert_eq!(from_wide(&field), "ab");
+        assert_eq!(field[2], 0);
     }
 
     #[test]
