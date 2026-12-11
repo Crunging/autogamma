@@ -19,8 +19,13 @@ pub const MAX_FRAME_LEN: usize = 16 << 20;
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum ServerMessage {
-    Hello { protocol: u16, service_version: String },
-    Snapshot(PresentationState),
+    Hello {
+        protocol: u16,
+        service_version: String,
+    },
+    /// Boxed so the per-event messages queued for each client stay small; serde encodes a box as its
+    /// contents, so the wire format is unchanged.
+    Snapshot(Box<PresentationState>),
     Event(Stamped),
     Health(Health),
 }
@@ -86,7 +91,7 @@ mod tests {
     fn frames_round_trip_back_to_back() {
         let msgs = [
             ServerMessage::Hello { protocol: PROTOCOL_VERSION, service_version: "0.1.0".into() },
-            ServerMessage::Snapshot(PresentationState::new()),
+            ServerMessage::Snapshot(Box::default()),
             ServerMessage::Event(Stamped::new(
                 MonoTime::from_ticks(5),
                 Observation::ProcessExited { pid: Pid(3) },

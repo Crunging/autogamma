@@ -31,6 +31,11 @@ impl MonoTime {
     #[must_use]
     pub fn from_qpc(counter: u64, frequency: u64) -> Self {
         assert!(frequency != 0, "QPC frequency must be non-zero");
+        // Windows 10 and later report a 10 MHz QPC almost everywhere: skip the 128-bit division that
+        // would otherwise run for every ETW event.
+        if frequency == Self::TICKS_PER_SECOND {
+            return Self(counter);
+        }
         let ticks = u128::from(counter) * u128::from(Self::TICKS_PER_SECOND) / u128::from(frequency);
         Self(u64::try_from(ticks).unwrap_or(u64::MAX))
     }
@@ -79,6 +84,8 @@ mod tests {
         assert_eq!(MonoTime::from_qpc(10_000_000, 10_000_000).ticks(), 10_000_000);
         assert_eq!(MonoTime::from_qpc(3_000_000, 3_000_000).ticks(), 10_000_000);
         assert_eq!(MonoTime::from_qpc(u64::MAX, 1).ticks(), u64::MAX);
+        assert_eq!(MonoTime::from_qpc(u64::MAX, 10_000_000).ticks(), u64::MAX);
+        assert_eq!(MonoTime::from_qpc(123_456_789, 24_000_000).ticks(), 51_440_328);
     }
 
     #[test]

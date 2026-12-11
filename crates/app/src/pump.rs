@@ -22,8 +22,9 @@ pub const SERVICE_SESSION: &str = "autogamma";
 pub const PROBE_SESSION: &str = "autogamma-probe";
 
 /// How many messages a subscriber may fall behind before it is dropped (it then reconnects and gets a
-/// fresh snapshot, which is cheaper than buffering without bound).
-const SUBSCRIBER_BACKLOG: usize = 1 << 16;
+/// fresh snapshot, which is cheaper than buffering without bound). Events are compacted to about one
+/// per object per second, so this is minutes of slack. The queue is allocated in full per subscriber.
+const SUBSCRIBER_BACKLOG: usize = 1 << 12;
 /// Surfaces no window references are forgotten after this long without a DWM report.
 pub const SURFACE_MAX_AGE: Duration = Duration::from_secs(30);
 /// The service cannot ask whether a window still exists (it runs in another session), so window links
@@ -93,7 +94,7 @@ impl Hub {
         let (tx, rx) = sync_channel(SUBSCRIBER_BACKLOG);
         let mut inner = self.lock();
         // The channel is empty, so these cannot fail.
-        let _ = tx.try_send(ServerMessage::Snapshot(inner.state.clone()));
+        let _ = tx.try_send(ServerMessage::Snapshot(Box::new(inner.state.clone())));
         let _ = tx.try_send(ServerMessage::Health(inner.health));
         inner.subscribers.push(tx);
         rx
