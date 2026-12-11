@@ -1,5 +1,6 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -195,15 +196,21 @@ unsafe extern "system" fn on_buffer<F>(logfile: *mut EVENT_TRACE_LOGFILEW) -> u3
 struct Latch {
     open: Mutex<bool>,
     changed: Condvar,
+    /// Set once `open` has run, so the per-event call after that is one atomic load, not a lock.
+    opened: AtomicBool,
 }
 
 impl Latch {
     fn open(&self) {
+        if self.opened.load(Ordering::Acquire) {
+            return;
+        }
         let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
         if !*open {
             *open = true;
             self.changed.notify_all();
         }
+        self.opened.store(true, Ordering::Release);
     }
 
     fn wait(&self, timeout: Duration) -> bool {

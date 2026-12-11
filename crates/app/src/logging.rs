@@ -2,11 +2,14 @@
 
 use std::path::Path;
 
-use tracing_appender::non_blocking::WorkerGuard;
+use tracing_appender::non_blocking::{NonBlockingBuilder, WorkerGuard};
 use tracing_appender::rolling::{RollingFileAppender, Rotation};
 use tracing_subscriber::EnvFilter;
 
 const FILTER_ENV: &str = "AUTOGAMMA_LOG";
+/// Lines queued for the background writer before new ones are dropped. We log a few lines a minute;
+/// the library default (128,000) allocates about 4 MiB up front.
+const BUFFERED_LINES: usize = 4096;
 
 fn filter() -> EnvFilter {
     EnvFilter::try_from_env(FILTER_ENV).unwrap_or_else(|_| EnvFilter::new("info"))
@@ -32,7 +35,7 @@ pub fn to_files(dir: &Path, prefix: &str) -> anyhow::Result<WorkerGuard> {
         .filename_suffix("log")
         .max_log_files(7)
         .build(dir)?;
-    let (writer, guard) = tracing_appender::non_blocking(appender);
+    let (writer, guard) = NonBlockingBuilder::default().buffered_lines_limit(BUFFERED_LINES).finish(appender);
     tracing_subscriber::fmt().with_env_filter(filter()).with_writer(writer).with_ansi(false).try_init().ok();
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {

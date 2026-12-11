@@ -34,7 +34,7 @@ impl Replica {
                 false
             }
             ServerMessage::Snapshot(state) => {
-                self.state = state;
+                self.state = *state;
                 self.synced = true;
                 let unowned: Vec<Hwnd> =
                     self.state.window_links().filter(|l| l.owner.is_none()).map(|l| l.hwnd).collect();
@@ -125,7 +125,7 @@ mod tests {
     #[test]
     fn links_are_annotated_with_their_owner_once() {
         let mut replica = Replica::new();
-        assert!(replica.apply(ServerMessage::Snapshot(PresentationState::new()), |_| None));
+        assert!(replica.apply(ServerMessage::Snapshot(Box::default()), |_| None));
         assert!(replica.synced());
         assert!(replica.apply(flip(0x10), |_| Some(Pid(42))));
         assert!(!replica.apply(flip(0x10), |_| Some(Pid(99))), "a repeat flip is a refresh");
@@ -139,7 +139,7 @@ mod tests {
             hub_side.apply(&s);
         }
         let mut replica = Replica::new();
-        replica.apply(ServerMessage::Snapshot(hub_side), |_| Some(Pid(42)));
+        replica.apply(ServerMessage::Snapshot(Box::new(hub_side)), |_| Some(Pid(42)));
         assert_eq!(replica.state().window_link(Hwnd(0x10)).unwrap().owner, Some(Pid(42)));
 
         // The handle now belongs to pid 7.
