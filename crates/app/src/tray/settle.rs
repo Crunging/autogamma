@@ -49,7 +49,9 @@ pub(super) struct Settled {
 /// What the display side of one heartbeat does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Beat {
-    /// Re-read the displays.
+    /// Re-read the displays. Windows sends no message to rely on when the SDR content brightness
+    /// slider moves, and the correction depends on that level, so re-reading every beat is how a
+    /// new one is followed within a second.
     pub(super) refresh: bool,
     /// Verify guarded ramps and retry releases.
     pub(super) guard: bool,
@@ -78,12 +80,11 @@ impl Settle {
         settled
     }
 
-    /// What heartbeat number `beat` does with the displays: nothing while display events settle
-    /// (the settled refresh is moments away), else verify the guarded ramps and, every other
-    /// beat, re-read the displays.
-    pub(super) const fn beat(&self, beat: u64) -> Beat {
+    /// What a heartbeat does with the displays: nothing while display events settle (the settled
+    /// refresh is moments away), else re-read them and verify the guarded ramps.
+    pub(super) const fn beat(&self) -> Beat {
         let quiet = !self.pending();
-        Beat { refresh: quiet && beat.is_multiple_of(2), guard: quiet }
+        Beat { refresh: quiet, guard: quiet }
     }
 }
 
@@ -156,12 +157,17 @@ mod tests {
     #[test]
     fn the_heartbeat_leaves_the_displays_alone_while_events_settle() {
         let mut settle = Settle::default();
-        assert_eq!(settle.beat(2), Beat { refresh: true, guard: true });
         settle.note(DisplayEvent::Changed, Instant::now());
-        assert_eq!(settle.beat(2), Beat { refresh: false, guard: false });
-        assert_eq!(settle.beat(3), Beat { refresh: false, guard: false });
+        assert_eq!(settle.beat(), Beat { refresh: false, guard: false });
         settle.settled();
-        assert_eq!(settle.beat(2), Beat { refresh: true, guard: true });
+        assert_eq!(settle.beat(), Beat { refresh: true, guard: true });
+    }
+
+    #[test]
+    fn every_quiet_heartbeat_re_reads_the_displays() {
+        // So a new SDR white level, which comes with no message to rely on, is followed within a beat.
+        let settle = Settle::default();
+        assert_eq!(settle.beat(), Beat { refresh: true, guard: true });
     }
 
     #[test]

@@ -505,7 +505,7 @@ impl App {
         self.shared.state_seen();
         self.unstick_link();
         FOCUS_POSTED.store(false, Ordering::Release);
-        let beat = self.settle.beat(self.beats);
+        let beat = self.settle.beat();
         if beat.refresh {
             self.refresh_displays(false);
         }
