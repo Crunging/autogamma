@@ -1,0 +1,131 @@
+//! Deciding and applying: what each managed display shows, and the gamma ramp it gets.
+
+use std::time::Instant;
+
+use autogamma_display::{DisplayId, active_displays};
+use windows::Win32::UI::WindowsAndMessaging::SetTimer;
+
+use super::{App, TIMER_DEADLINE, TIMER_DISPLAYS, outage};
+use crate::controller::Assessment;
+use crate::live::LiveEnvironment;
+
+impl App {
+    pub(super) fn evaluate(&mut self) {
+        let now = autogamma_etw::now();
+        let replica = self.shared.replica();
+        if !replica.synced() {
+            drop(replica);
+            if self.outage.should_release(Instant::now(), outage::GRACE) {
+                self.release_for_outage();
+            }
+            self.assessments.clear();
+            self.refresh_shell_icon();
+            return;
+        }
+        self.outage.end();
+        let env = LiveEnvironment { desktop: &self.desktop, displays: &self.displays };
+        let assessments =
+            self.controller.tick(&env, replica.state(), &self.config.policy, &self.managed, now);
+        drop(replica);
+
+        if !self.config.paused {
+            for a in assessments.iter().filter(|a| a.changed) {
+                self.apply(a);
+            }
+        }
+        self.assessments = assessments;
+
+        match self.controller.next_deadline() {
+            Some(deadline) => {
+                let wait = deadline.saturating_since(now).as_millis().clamp(1, 10_000);
+                // SAFETY: our window.
+                unsafe { SetTimer(Some(self.hwnd), TIMER_DEADLINE, u32::try_from(wait).unwrap_or(1), None) };
+            }
+            None => self.kill_timer(TIMER_DEADLINE),
+        }
+        self.refresh_shell_icon();
+    }
+
+    fn apply(&mut self, a: &Assessment<DisplayId>) {
+        let (Some(stable), Some(screen)) = (&a.stable, self.displays.iter().find(|d| d.id == a.display))
+        else {
+            return;
+        };
+        let correction = stable.decision.correction;
+        match self.corrector.apply(screen, correction) {
+            Ok(()) => tracing::info!(
+                display = screen.friendly_name,
+                app = stable.exe.as_deref().unwrap_or("-"),
+                mode = %stable.mode,
+                %correction,
+                reason = stable.decision.reason.label(),
+                "applied",
+            ),
+            Err(e) => {
+                tracing::warn!(display = screen.friendly_name, "applying {correction}: {e}");
+                self.controller.reissue(&a.display);
+            }
+        }
+    }
+
+    pub(super) fn schedule_display_refresh(&self) {
+        // SAFETY: our window.
+        unsafe { SetTimer(Some(self.hwnd), TIMER_DISPLAYS, 500, None) };
+    }
+
+    /// Re-reads the displays and, if they changed (or `force`, after a settings change), recomputes which
+    /// ones are managed.
+    pub(super) fn refresh_displays(&mut self, force: bool) {
+        let fresh = match active_displays() {
+            Ok(fresh) => fresh,
+            Err(e) => {
+                tracing::warn!("enumerating displays: {e}");
+                return;
+            }
+        };
+        if !force && fresh == self.displays {
+            return;
+        }
+        let managed = self.config.managed_ids(&fresh);
+        tracing::info!(?managed, "displays changed");
+        // Displays leaving management (HDR switched off, excluded) go back to identity: a PQ-domain
+        // ramp would wreck an SDR signal.
+        for id in self.managed.iter().filter(|id| !managed.contains(id)) {
+            if let Some(screen) = fresh.iter().find(|d| d.id == *id)
+                && let Err(e) = self.corrector.release(screen)
+            {
+                tracing::warn!(display = screen.friendly_name, "restoring identity: {e}");
+            }
+        }
+        self.corrector.update_displays(&fresh);
+        self.displays = fresh;
+        self.managed = managed;
+        self.controller.reissue_all();
+        self.evaluate();
+    }
+
+    /// The service has been gone for [`outage::GRACE`]: hand the displays back to Windows (see
+    /// [`outage`]).
+    pub(super) fn release_for_outage(&mut self) {
+        if self.managed.iter().any(|id| self.corrector.is_correcting(id)) {
+            tracing::warn!(
+                "service unavailable for {}s; restoring default gamma until it is back",
+                outage::GRACE.as_secs()
+            );
+            self.release_managed();
+        }
+        // Once the service is back, the first synced tick applies every display again.
+        self.controller.reissue_all();
+    }
+
+    /// Puts identity on every managed display, guarded or not.
+    pub(super) fn release_managed(&mut self) {
+        for id in &self.managed {
+            if let Some(screen) = self.displays.iter().find(|d| d.id == *id)
+                && let Err(e) = self.corrector.release(screen)
+            {
+                tracing::warn!(display = screen.friendly_name, "restoring identity: {e}");
+            }
+        }
+    }
+}
