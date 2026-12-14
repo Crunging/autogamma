@@ -2,11 +2,14 @@
 //!
 //! Evidence, strongest first:
 //!
-//! 1. **DXGI, definitive**: a swapchain bound to the window (or its process, or a child GPU process)
-//!    whose color space we know: `SetColorSpace1` seen, or created while watching (DXGI default).
+//! 1. **DXGI, definitive**: a swapchain bound to the window (else an unbound one of its process or a
+//!    child GPU process) whose color space we know: `SetColorSpace1` seen, or created while watching
+//!    (DXGI default). Native HDR outranks a compositor's HDR output, so a playing HDR video beats its
+//!    wide-gamut page.
 //! 2. **DWM**: the format and color space DWM composes for the window's last flip surface. Covers
 //!    swapchains created before we started; cannot see browsers' composition swapchains.
 //! 3. **DXGI, tentative**: format of a pre-session swapchain (FP16 = scRGB, 8-bit = SDR).
+//! 4. **The process's other windows**: their swapchains, when nothing above knows this window.
 //!
 //! HDR presented by a child process of the window's owner is a browser compositor's output encoding,
 //! not evidence of HDR content, and resolves to [`PresentationMode::BrowserHdr`]. Its video swapchains
@@ -45,11 +48,14 @@ pub struct ResolveConfig {
     /// Swapchains smaller than `1 / aux_area_divisor` of the largest candidate are auxiliary
     /// (Chromium tooltips and URL bubbles) and cannot outvote the main surface.
     pub aux_area_divisor: u64,
+    /// The same bar for video swapchains, lower because a page's player is much smaller than the page
+    /// around it. A thumbnail preview or a small embed still falls under it.
+    pub video_area_divisor: u64,
 }
 
 impl Default for ResolveConfig {
     fn default() -> Self {
-        Self { activity_window: Duration::from_secs(3), aux_area_divisor: 4 }
+        Self { activity_window: Duration::from_secs(3), aux_area_divisor: 4, video_area_divisor: 16 }
     }
 }
 
@@ -66,10 +72,12 @@ pub enum Source {
 pub enum MatchedBy {
     /// Output window is the target or one of its child windows (any process).
     Window,
-    /// Owned by the target's process.
+    /// Owned by the target's process and not bound to any window.
     Process,
     /// A composition swapchain owned by a child process of the target's process.
     ChildProcess,
+    /// Bound to another of the process's windows: used only when nothing else is known about the target.
+    OtherWindow,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -113,80 +121,32 @@ pub fn resolve(
     cfg: &ResolveConfig,
 ) -> Verdict {
     let in_tree = |hwnd: Hwnd| hwnd == target.window || desktop.root_of(hwnd) == Some(target.window);
+    let children = desktop.children_of(target.pid);
+    // A child process presenting for the window is a browser-style compositor (Chromium's GPU process).
+    // UWP games present into a frame window owned by an unrelated process, so they stay native.
+    let compositor = |s: &SwapChain| s.key.pid != target.pid && children.contains(&s.key.pid);
 
-    // 1) Candidates: bound to the window tree, else owned by the process, else a child's composition swapchains.
+    // 1) Candidates: bound to the window tree, else the process's unbound swapchains, else a child's
+    //    composition swapchains. A swapchain bound to another of the process's windows describes that
+    //    window (an app with windows on two displays), so it only counts as a last resort, below.
     let mut matched_by = MatchedBy::Window;
     let mut candidates: Vec<&SwapChain> =
         state.swapchains().filter(|s| s.desc.hwnd.is_some_and(in_tree)).collect();
     if candidates.is_empty() {
         matched_by = MatchedBy::Process;
-        candidates = state.swapchains().filter(|s| s.key.pid == target.pid).collect();
+        candidates =
+            state.swapchains().filter(|s| s.key.pid == target.pid && s.desc.hwnd.is_none()).collect();
     }
-    if candidates.is_empty() {
-        let children = desktop.children_of(target.pid);
-        if !children.is_empty() {
-            matched_by = MatchedBy::ChildProcess;
-            candidates = state
-                .swapchains()
-                .filter(|s| s.desc.hwnd.is_none() && children.contains(&s.key.pid))
-                .collect();
-        }
+    if candidates.is_empty() && !children.is_empty() {
+        matched_by = MatchedBy::ChildProcess;
+        candidates =
+            state.swapchains().filter(|s| s.desc.hwnd.is_none() && children.contains(&s.key.pid)).collect();
     }
-
-    // 2) Auxiliary swapchains cannot outvote the main surface. Unknown sizes (placeholders) stay.
-    let max_area = candidates.iter().map(|s| s.area()).max().unwrap_or(0);
-    candidates.retain(|s| s.area() == 0 || s.area() * cfg.aux_area_divisor >= max_area);
-
-    // 3) Prefer what is presenting now.
-    let active: Vec<&SwapChain> =
-        candidates.iter().copied().filter(|s| s.presented_within(now, cfg.activity_window)).collect();
-    let presenting = !active.is_empty();
-    let pool = if presenting { active } else { candidates };
-
-    // Anything HDR on screen makes the app HDR (an HDR video swapchain inside an SDR UI); then the most
-    // recently presenting, then the newest. The key makes ties deterministic.
-    let rank = |s: &SwapChain, hdr: bool| (hdr, s.last_present, s.first_seen, s.key);
-    // A child process presenting for the window is a browser-style compositor (Chromium's GPU process).
-    // UWP games present into a frame window owned by an unrelated process, so they stay native.
-    let compositor =
-        |s: &SwapChain| s.key.pid != target.pid && desktop.children_of(target.pid).contains(&s.key.pid);
-    let compositor_output = |s: &SwapChain| !s.desc.is_video() && compositor(s);
-    let dxgi_verdict = |swapchain: &SwapChain, mode: PresentationMode, source| Verdict {
-        mode: if mode.is_native_hdr() && compositor_output(swapchain) {
-            PresentationMode::BrowserHdr
-        } else {
-            mode
-        },
-        source,
-        evidence: Evidence::Dxgi {
-            matched_by,
-            presenting,
-            candidates: pool.len(),
-            swapchain: swapchain.clone(),
-        },
-        others: Vec::new(),
-    };
-    let definitive = pool
-        .iter()
-        .filter_map(|s| Some((*s, s.definitive_mode()?)))
-        .max_by_key(|(s, mode)| rank(s, mode.is_hdr()))
-        .map(|(s, mode)| dxgi_verdict(s, mode, Source::Dxgi));
-    let tentative = if definitive.is_none() {
-        pool.iter()
-            .max_by_key(|s| rank(s, s.tentative_mode().is_hdr()))
-            .map(|s| dxgi_verdict(s, s.tentative_mode(), Source::DxgiRundownFormat))
-    } else {
-        None
-    };
+    let dxgi = pick_dxgi(candidates, matched_by, &compositor, now, cfg);
 
     // 4) DWM: the surface last consumed for a window in the tree. Not age-limited (DWM is quiet while a
     //    game is independently flipped). DWM sees the upgraded FP16 buffer under Auto HDR, so the app's
     //    own swapchain format tells Auto HDR from native scRGB.
-    let app_format = pool
-        .iter()
-        .filter(|s| s.desc.format != Format::UNKNOWN)
-        .max_by_key(|s| (s.area(), s.last_present, s.key))
-        .map(|s| s.desc.format);
     let mut links: Vec<&DwmWindowLink> = state
         .window_links()
         .filter(|l| in_tree(l.hwnd) && l.owner.is_none_or(|p| desktop.owner_of(l.hwnd) == Some(p)))
@@ -194,7 +154,7 @@ pub fn resolve(
     links.sort_unstable_by_key(|l| std::cmp::Reverse((l.last_seen, l.hwnd)));
     let dwm = links.into_iter().find_map(|link| {
         let surface = *state.surface(link.surface)?;
-        let mode = match (surface.color_space.mode(), app_format) {
+        let mode = match (surface.color_space.mode(), dxgi.app_format) {
             (mode, Some(format)) => mode.refine(format),
             (mode, None) => mode,
         };
@@ -202,13 +162,21 @@ pub fn resolve(
         Some(Verdict {
             mode,
             source: Source::Dwm,
-            evidence: Evidence::Dwm { link: *link, surface, app_format, age },
+            evidence: Evidence::Dwm { link: *link, surface, app_format: dxgi.app_format, age },
             others: Vec::new(),
         })
     });
 
     // 5) Combine in priority order and keep the runners-up for diagnostics.
-    let mut ranked: Vec<Verdict> = [definitive, dwm, tentative].into_iter().flatten().collect();
+    let mut ranked: Vec<Verdict> = [dxgi.definitive, dwm, dxgi.tentative].into_iter().flatten().collect();
+    if ranked.is_empty() {
+        // Nothing at all about this window (a dialog without a swapchain of its own): take after the
+        // process's other windows. Step 1 found nothing in the tree, so every bound swapchain is elsewhere.
+        let elsewhere =
+            state.swapchains().filter(|s| s.key.pid == target.pid && s.desc.hwnd.is_some()).collect();
+        let fallback = pick_dxgi(elsewhere, MatchedBy::OtherWindow, &compositor, now, cfg);
+        ranked = [fallback.definitive, fallback.tentative].into_iter().flatten().collect();
+    }
     if ranked.is_empty() {
         return Verdict::unknown();
     }
@@ -221,12 +189,88 @@ pub fn resolve(
     chosen
 }
 
+/// The best DXGI verdicts among one set of candidates.
+struct DxgiPick {
+    /// From a swapchain whose color space is known.
+    definitive: Option<Verdict>,
+    /// From formats alone; only when nothing is definitive.
+    tentative: Option<Verdict>,
+    /// The app's own swapchain format, for telling Auto HDR from scRGB in DWM's view.
+    app_format: Option<Format>,
+}
+
+fn pick_dxgi(
+    mut candidates: Vec<&SwapChain>,
+    matched_by: MatchedBy,
+    compositor: &impl Fn(&SwapChain) -> bool,
+    now: MonoTime,
+    cfg: &ResolveConfig,
+) -> DxgiPick {
+    // 2) Auxiliary swapchains cannot outvote the main surface. Unknown sizes (placeholders) stay.
+    let max_area = candidates.iter().map(|s| s.area()).max().unwrap_or(0);
+    candidates.retain(|s| {
+        let divisor = if s.desc.is_video() { cfg.video_area_divisor } else { cfg.aux_area_divisor };
+        s.area() == 0 || s.area() * divisor >= max_area
+    });
+
+    // 3) Prefer what is presenting now.
+    let active: Vec<&SwapChain> =
+        candidates.iter().copied().filter(|s| s.presented_within(now, cfg.activity_window)).collect();
+    let presenting = !active.is_empty();
+    let pool = if presenting { active } else { candidates };
+
+    // HDR from a compositor is its output encoding, except on video: there it is the video's own.
+    let effective = |s: &SwapChain, mode: PresentationMode| {
+        if mode.is_native_hdr() && !s.desc.is_video() && compositor(s) {
+            PresentationMode::BrowserHdr
+        } else {
+            mode
+        }
+    };
+    // Native HDR on screen makes the app HDR (an HDR video inside an SDR or wide-gamut page), then any
+    // other HDR, then the most recently presenting, then the newest. The key makes ties deterministic.
+    let rank = |(s, mode): &(&SwapChain, PresentationMode)| {
+        (mode.is_native_hdr(), mode.is_hdr(), s.last_present, s.first_seen, s.key)
+    };
+    let verdict = |(swapchain, mode): (&SwapChain, PresentationMode), source| Verdict {
+        mode,
+        source,
+        evidence: Evidence::Dxgi {
+            matched_by,
+            presenting,
+            candidates: pool.len(),
+            swapchain: swapchain.clone(),
+        },
+        others: Vec::new(),
+    };
+    let definitive = pool
+        .iter()
+        .filter_map(|s| Some((*s, effective(s, s.definitive_mode()?))))
+        .max_by_key(rank)
+        .map(|best| verdict(best, Source::Dxgi));
+    let tentative = if definitive.is_none() {
+        pool.iter()
+            .map(|s| (*s, effective(s, s.tentative_mode())))
+            .max_by_key(rank)
+            .map(|best| verdict(best, Source::DxgiRundownFormat))
+    } else {
+        None
+    };
+    let app_format = pool
+        .iter()
+        .filter(|s| s.desc.format != Format::UNKNOWN)
+        .max_by_key(|s| (s.area(), s.last_present, s.key))
+        .map(|s| s.desc.format);
+    DxgiPick { definitive, tentative, app_format }
+}
+
 impl fmt::Display for MatchedBy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Window => "window",
             Self::Process => "process",
             Self::ChildProcess => "child-process",
+            Self::OtherWindow => "other-window",
         })
     }
 }
@@ -640,5 +684,60 @@ mod tests {
         assert_eq!(v.mode, Hdr10);
         assert_eq!(v.conflicts().copied().collect::<Vec<_>>(), vec![(Source::Dwm, Sdr)]);
         assert!(v.to_string().contains("CONFLICT DWM=SDR"), "{v}");
+    }
+
+    #[test]
+    fn playing_video_survives_a_much_larger_idle_page() {
+        // YouTube's default player on a maximized 3440x1440 window is a fifth of the page's area.
+        let mut w = World::new();
+        w.desktop.children.insert(Pid(10), vec![Pid(20)]);
+        w.create_sized(20, 1, B8G8R8A8, false, 0, (3440, 1440), T0).present(20, 1, T0);
+        w.create_video(20, 2, R10G10B10A2, (1328, 748), at(1.0)).color_space(20, 2, 12, at(1.0));
+        w.present(20, 2, at(5.0));
+        assert_eq!(w.resolve(0x100, 10, at(5.0)).mode, Hdr10);
+    }
+
+    #[test]
+    fn thumbnail_preview_video_does_not_outvote_the_page() {
+        let mut w = World::new();
+        w.desktop.children.insert(Pid(10), vec![Pid(20)]);
+        w.create_sized(20, 1, B8G8R8A8, false, 0, (3440, 1440), T0).present(20, 1, at(5.0));
+        w.create_video(20, 2, R10G10B10A2, (360, 202), at(1.0)).color_space(20, 2, 12, at(1.0));
+        w.present(20, 2, at(5.0));
+        assert_eq!(w.resolve(0x100, 10, at(5.0)).mode, Sdr);
+    }
+
+    #[test]
+    fn hdr_video_outranks_a_wide_gamut_page_that_presented_later() {
+        let mut w = World::new();
+        w.desktop.children.insert(Pid(10), vec![Pid(20)]);
+        w.create_sized(20, 1, FP16, false, 0, (1920, 1080), T0);
+        w.create_video(20, 2, R10G10B10A2, (1328, 748), at(1.0)).color_space(20, 2, 12, at(1.0));
+        w.present(20, 2, at(4.9)).present(20, 1, at(5.0));
+        assert_eq!(w.resolve(0x100, 10, at(5.0)).mode, Hdr10);
+        // Once the video is gone, the page is what is left.
+        w.at(at(6.0), Observation::SwapChainDestroyed { key: SwapChainKey::new(20, 2) });
+        assert_eq!(w.resolve(0x100, 10, at(6.0)).mode, BrowserHdr);
+    }
+
+    #[test]
+    fn another_windows_swapchain_does_not_overrule_this_windows_dwm_surface() {
+        // One app, two windows on two displays: HDR in 0x100, SDR in 0x200.
+        let mut w = World::new();
+        w.create(10, 1, FP16, false, 0x100, T0).present(10, 1, T0);
+        w.dwm(0x200, 0x55, B8G8R8A8, 0, T0);
+        let v = w.resolve(0x200, 10, T0);
+        assert_eq!((v.mode, v.source), (Sdr, Source::Dwm), "{v}");
+    }
+
+    #[test]
+    fn window_with_no_evidence_takes_after_the_apps_other_windows() {
+        // A dialog of an HDR app, with no swapchain or DWM surface of its own.
+        let mut w = World::new();
+        w.create(10, 1, FP16, false, 0x100, T0).present(10, 1, T0);
+        let v = w.resolve(0x200, 10, T0);
+        assert_eq!(v.mode, ScRgb);
+        assert!(matches!(v.evidence, Evidence::Dxgi { matched_by: MatchedBy::OtherWindow, .. }), "{v}");
+        assert!(v.to_string().contains("other-window"), "{v}");
     }
 }
