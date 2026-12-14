@@ -17,6 +17,7 @@ mod outage;
 mod settle;
 mod setup;
 mod shell;
+mod state;
 mod updates;
 
 use std::cell::RefCell;
@@ -63,8 +64,9 @@ use self::menu::{Command, MenuState};
 use self::outage::Outage;
 use self::settle::{DisplayEvent, DisplayPower, Settle};
 use self::setup::{HelperOutcome, HelperTask};
+use self::state::StateFile;
 use self::updates::{UpdateDone, Updates};
-use crate::config::{self, Config, ConfigFile};
+use crate::config::{self, Config, ConfigError, ConfigFile};
 use crate::controller::{Assessment, Controller, ControllerConfig};
 use crate::corrector::Corrector;
 use crate::desktop::Win32Desktop;
@@ -100,7 +102,8 @@ static FOCUS_POSTED: AtomicBool = AtomicBool::new(false);
 static TASKBAR_CREATED: AtomicUsize = AtomicUsize::new(0);
 
 /// Runs the tray until the user exits. Returns the process exit code. `after_update`: started by the
-/// previous version once it installed this one.
+/// previous version once it installed this one. Only logged: like Windows' own updates, a successful
+/// one says nothing, and the previous version has already reported any failure.
 pub fn run(after_update: bool) -> anyhow::Result<i32> {
     // SAFETY: called before any window exists.
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
@@ -272,6 +275,9 @@ struct App {
     corrector: Corrector,
     config_file: Option<ConfigFile>,
     config: Config,
+    /// Why the settings file does not load, until it does. The menu and tooltip say so, and nothing
+    /// replaces the file meanwhile (see [`ConfigFile::save`]).
+    config_error: Option<ConfigError>,
     assessments: Vec<Assessment<DisplayId>>,
     icon: Option<(IconSpec, Owned<HICON>)>,
     icon_added: bool,
@@ -290,10 +296,12 @@ struct App {
 
 impl App {
     fn new(hwnd: HWND, instance: Owned<HANDLE>) -> Self {
+        let mut config_error = None;
         let (config_file, config) = match ConfigFile::user() {
             Ok(mut file) => {
                 let config = file.load().unwrap_or_else(|e| {
                     tracing::error!("{e}; using defaults until it is fixed");
+                    config_error = Some(e);
                     Config::default()
                 });
                 (Some(file), config)
@@ -326,6 +334,7 @@ impl App {
             snapshots: 0,
             config_file,
             config,
+            config_error,
             assessments: Vec::new(),
             icon: None,
             icon_added: false,
@@ -333,7 +342,11 @@ impl App {
             hooks: Vec::new(),
             done: mpsc::channel(),
             helper: None,
-            updates: Updates::new(),
+            updates: Updates::new(
+                StateFile::user()
+                    .inspect_err(|e| tracing::warn!("no place to remember announced updates: {e}"))
+                    .ok(),
+            ),
             setup_hint_shown: false,
             beats: 0,
             outage: Outage::default(),
@@ -377,13 +390,6 @@ impl App {
         // SAFETY: our window; no callback (WM_TIMER is delivered to the window procedure).
         unsafe { SetTimer(Some(self.hwnd), TIMER_HEARTBEAT, 1_000, None) };
         self.refresh_shell_icon();
-        if after_update {
-            self.balloon(
-                "autogamma is up to date",
-                &format!("Now running version {}.", crate::VERSION),
-                false,
-            );
-        }
     }
 
     fn install_hooks(&mut self) {
@@ -559,11 +565,20 @@ impl App {
         match file.load() {
             Ok(config) => {
                 tracing::info!("settings file changed; reloading");
+                self.config_error = None;
                 self.set_config(config);
             }
+            // The settings in effect stay, and the icon, tooltip and menu say what is wrong. Whoever
+            // just saved the file is also told, once per mistake: not again for a save that leaves it
+            // in, and not at startup, where nobody is editing.
             Err(e) => {
                 tracing::error!("{e}");
-                self.balloon("autogamma settings not applied", &e.to_string(), true);
+                if !self.config_error.as_ref().is_some_and(|known| known.same_as(&e)) {
+                    let text = format!("{}: {}", e.summary(), e.reason());
+                    self.balloon("autogamma settings not applied", &text, true);
+                }
+                self.config_error = Some(e);
+                self.refresh_shell_icon();
             }
         }
     }
@@ -588,13 +603,26 @@ impl App {
     }
 
     fn update_config(&mut self, change: impl FnOnce(&mut Config)) {
+        // Start from what the file says now, not from before an edit the heartbeat has yet to pick up:
+        // saving would lose that edit, and a fix to a file that did not load would make way for the
+        // defaults used meanwhile.
+        self.reload_config_if_changed();
         let mut config = self.config.clone();
         change(&mut config);
-        if let Some(file) = &mut self.config_file
-            && let Err(e) = file.save(&config)
-        {
-            tracing::error!("{e}");
-            self.balloon("Could not save settings", &e.to_string(), true);
+        if let Some(file) = &mut self.config_file {
+            match file.save(&config) {
+                Ok(()) => self.config_error = None,
+                Err(e @ ConfigError::Write { .. }) => {
+                    tracing::error!("{e}");
+                    self.balloon("Could not save settings", &e.to_string(), true);
+                }
+                // The file does not load, so it stays as the user wrote it: the change lasts until the
+                // fixed file is reloaded or the tray exits, and the menu says it is not saved.
+                Err(e) => {
+                    tracing::warn!("{e}; not saving the change");
+                    self.config_error = Some(e);
+                }
+            }
         }
         self.set_config(config);
     }

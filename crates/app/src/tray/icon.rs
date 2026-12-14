@@ -2,7 +2,8 @@
 //!
 //! A rounded tile with a transfer curve on it: blue with a bowed gamma curve while SDR is being
 //! corrected, gold with a straight line while a native HDR app passes through untouched, grey when
-//! paused or idle. A red badge flags a problem (no service). Supersampled, so it stays crisp at any DPI.
+//! paused or idle. A red badge flags a problem (no service, or a settings file that does not load).
+//! Supersampled, so it stays crisp at any DPI.
 
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS, DeleteObject,

@@ -68,7 +68,8 @@ impl Ramp {
 impl App {
     fn icon_spec(&self) -> IconSpec {
         let alert =
-            matches!(self.status, LinkStatus::NotInstalled | LinkStatus::NotRunning | LinkStatus::Failed(_));
+            matches!(self.status, LinkStatus::NotInstalled | LinkStatus::NotRunning | LinkStatus::Failed(_))
+                || self.config_error.is_some();
         let glyph = if self.config.paused {
             Glyph::Paused
         } else if self.managed.is_empty() || self.assessments.iter().all(|a| a.stable.is_none()) {
@@ -94,6 +95,9 @@ impl App {
             LinkStatus::Connected { .. } => None,
         };
         let mut lines: Vec<String> = headline.into_iter().collect();
+        if let Some(e) = &self.config_error {
+            lines.push(format!("{}; changes are not saved", e.summary()));
+        }
         if self.config.paused {
             lines.push("Paused: no corrections".into());
         }
