@@ -20,12 +20,9 @@ use std::time::Duration;
 
 use autogamma_core::protocol::{PROTOCOL_VERSION, ProtocolError, ServerMessage, read_message, write_message};
 use windows::Win32::Foundation::{
-    ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GENERIC_READ, HANDLE, HLOCAL, LocalFree,
+    ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GENERIC_READ, HANDLE,
 };
-use windows::Win32::Security::Authorization::{
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
-};
-use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+use windows::Win32::Security::SECURITY_ATTRIBUTES;
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_NONE, OPEN_EXISTING,
     PIPE_ACCESS_OUTBOUND, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
@@ -37,6 +34,7 @@ use windows::Win32::System::Pipes::{
 use windows::core::{HSTRING, PCWSTR};
 
 use crate::pump::Hub;
+use crate::win::SecurityDescriptor;
 
 pub const PIPE_NAME: &str = r"\\.\pipe\autogamma";
 
@@ -160,7 +158,7 @@ fn create_instance(first: bool) -> io::Result<OwnedHandle> {
     let descriptor = SecurityDescriptor::from_sddl(PIPE_SDDL)?;
     let attributes = SECURITY_ATTRIBUTES {
         nLength: crate::win::size_u32::<SECURITY_ATTRIBUTES>(),
-        lpSecurityDescriptor: descriptor.0.0,
+        lpSecurityDescriptor: descriptor.as_ptr().0,
         bInheritHandle: false.into(),
     };
     let mut open_mode = PIPE_ACCESS_OUTBOUND;
@@ -185,32 +183,6 @@ fn create_instance(first: bool) -> io::Result<OwnedHandle> {
     }
     // SAFETY: a fresh handle we exclusively own.
     Ok(unsafe { OwnedHandle::from_raw_handle(handle.0) })
-}
-
-/// A self-relative security descriptor allocated by `ConvertStringSecurityDescriptorToSecurityDescriptorW`.
-struct SecurityDescriptor(PSECURITY_DESCRIPTOR);
-
-impl SecurityDescriptor {
-    fn from_sddl(sddl: &str) -> io::Result<Self> {
-        let mut descriptor = PSECURITY_DESCRIPTOR::default();
-        // SAFETY: valid SDDL string; `descriptor` receives a LocalAlloc'd buffer we free on drop.
-        unsafe {
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                &HSTRING::from(sddl),
-                SDDL_REVISION_1,
-                &raw mut descriptor,
-                None,
-            )
-        }?;
-        Ok(Self(descriptor))
-    }
-}
-
-impl Drop for SecurityDescriptor {
-    fn drop(&mut self) {
-        // SAFETY: allocated by ConvertStringSecurityDescriptorToSecurityDescriptorW with LocalAlloc.
-        unsafe { LocalFree(Some(HLOCAL(self.0.0))) };
-    }
 }
 
 #[derive(Debug, thiserror::Error)]

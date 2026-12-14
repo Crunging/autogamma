@@ -5,14 +5,15 @@
 //! `uninstall` (elevated) reverses that. Nothing else on the system is changed.
 
 use std::ffi::OsString;
-use std::io;
+use std::io::{self, Read as _};
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, bail};
 use windows::Win32::Foundation::{ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HANDLE};
-use windows::Win32::Storage::FileSystem::{MOVEFILE_DELAY_UNTIL_REBOOT, MoveFileExW};
+use windows::Win32::Storage::FileSystem::{FILE_SHARE_READ, MOVEFILE_DELAY_UNTIL_REBOOT, MoveFileExW};
 use windows::Win32::System::Registry::{
     HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
 };
@@ -74,27 +75,14 @@ pub fn service_availability() -> windows_service::Result<ServiceAvailability> {
     })
 }
 
-/// Binaries to put in the install directory, held in memory so that what was checked is what lands.
+/// The binaries an installation is to consist of, held in memory so that what was checked is what
+/// lands. A binary it leaves out is removed when it is deployed, so none of another version stays.
 #[derive(Debug, Default)]
 pub struct Payload {
     files: Vec<(&'static str, Vec<u8>)>,
 }
 
 impl Payload {
-    /// The binaries in `dir` (`autogamma.exe` is required; the rest are optional).
-    pub fn from_dir(dir: &Path) -> anyhow::Result<Self> {
-        let mut payload = Self::default();
-        for &name in BINARIES {
-            let path = dir.join(name);
-            match std::fs::read(&path) {
-                Ok(bytes) => payload.add(name, bytes),
-                Err(e) if e.kind() == io::ErrorKind::NotFound && name != "autogamma.exe" => {}
-                Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
-            }
-        }
-        Ok(payload)
-    }
-
     pub fn add(&mut self, name: &'static str, bytes: Vec<u8>) {
         debug_assert!(BINARIES.contains(&name));
         self.files.push((name, bytes));
@@ -103,20 +91,54 @@ impl Payload {
     pub fn files(&self) -> impl Iterator<Item = (&'static str, &[u8])> {
         self.files.iter().map(|(name, bytes)| (*name, bytes.as_slice()))
     }
+
+    fn file(&self, name: &str) -> Option<&[u8]> {
+        self.files().find_map(|(n, bytes)| (n == name).then_some(bytes))
+    }
 }
 
-/// Installs (or repairs) from the directory holding the running executable. Returns the installed
-/// tray executable. Needs elevation.
+/// Installs (or repairs) from the running executable. Returns the installed tray executable. Needs
+/// elevation.
 pub fn install() -> anyhow::Result<PathBuf> {
-    let source = std::env::current_exe()?.parent().context("executable has no directory")?.to_owned();
-    let target = install_dir()?;
-    // Repairing from the installed copy itself leaves the files alone.
-    let payload = if same_dir(&source, &target) { None } else { Some(Payload::from_dir(&source)?) };
+    let payload = manual_payload(&std::env::current_exe()?, &install_dir()?)?;
     deploy(payload.as_ref())
 }
 
-/// Writes `payload` (if any) into the install directory, then (re)registers and starts the service.
-/// Returns the installed tray executable. Needs elevation.
+/// What installing by hand from `exe` deploys to `target`: `exe` alone, as `autogamma.exe`, never a
+/// file beside it. A downloaded executable sits in a folder anything can write to, and only an update
+/// checks files against the signed manifest. The installed `autogamma-cli.exe`, if any, is removed
+/// rather than left at another version; the next signed update brings the matching one.
+///
+/// `None`, leaving the files alone, when repairing from the installed copy itself, or when `exe` is the
+/// build already installed (whose CLI then matches).
+fn manual_payload(exe: &Path, target: &Path) -> anyhow::Result<Option<Payload>> {
+    if exe.parent().is_some_and(|dir| same_dir(dir, target)) {
+        return Ok(None);
+    }
+    let image = read_image(exe)?;
+    if std::fs::read(target.join("autogamma.exe")).is_ok_and(|installed| installed == image) {
+        return Ok(None);
+    }
+    let mut payload = Payload::default();
+    payload.add("autogamma.exe", image);
+    Ok(Some(payload))
+}
+
+/// Reads `path` through one handle that keeps writers and renames out until it is read, so the bytes
+/// are one consistent file.
+fn read_image(path: &Path) -> anyhow::Result<Vec<u8>> {
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ.0)
+        .open(path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).with_context(|| format!("reading {}", path.display()))?;
+    Ok(bytes)
+}
+
+/// Makes the install directory hold exactly `payload`'s binaries (if given), then (re)registers and
+/// starts the service. Returns the installed tray executable. Needs elevation.
 ///
 /// All or nothing: every file is staged before the service stops, and if swapping them in,
 /// registering or starting fails, the previous files go back and the previous service runs again.
@@ -368,29 +390,36 @@ fn sibling(path: &Path, suffix: &str) -> PathBuf {
 }
 
 /// New files written beside the ones they replace (`autogamma.exe.new`), so a write that fails
-/// never leaves a half-written executable. Dropping it deletes whatever was not swapped in.
+/// never leaves a half-written executable, and the binaries the payload leaves out, to be removed.
+/// Dropping it deletes whatever was not swapped in.
 #[derive(Debug)]
 struct Staged {
-    /// `(staged, target)`, in payload order.
-    files: Vec<(PathBuf, PathBuf)>,
+    /// `(staged, target)` for every binary, in [`BINARIES`] order; no staged file removes the target.
+    files: Vec<(Option<PathBuf>, PathBuf)>,
 }
 
 impl Staged {
     fn write(payload: &Payload, dir: &Path) -> anyhow::Result<Self> {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         let mut staged = Self { files: Vec::new() };
-        for (name, bytes) in payload.files() {
+        for &name in BINARIES {
             let to = dir.join(name);
-            let path = sibling(&to, ".new");
-            std::fs::write(&path, bytes).with_context(|| format!("writing {}", path.display()))?;
+            let path = match payload.file(name) {
+                Some(bytes) => {
+                    let path = sibling(&to, ".new");
+                    std::fs::write(&path, bytes).with_context(|| format!("writing {}", path.display()))?;
+                    Some(path)
+                }
+                None => None,
+            };
             staged.files.push((path, to));
         }
         Ok(staged)
     }
 
-    /// Moves every staged file into place. On failure, every target is back as it was. The current
-    /// files are moved aside rather than deleted (a running executable can be renamed but not
-    /// deleted), so they can come back.
+    /// Moves every staged file into place and every left-out binary aside. On failure, every target is
+    /// back as it was. The current files are moved aside rather than deleted (a running executable can
+    /// be renamed but not deleted), so they can come back.
     fn swap_in(
         mut self,
         mut move_into_place: impl FnMut(&Path, &Path) -> io::Result<()>,
@@ -405,8 +434,10 @@ impl Staged {
                 }
                 None => Ok(()),
             }
-            .and_then(|()| {
-                move_into_place(&path, &to).with_context(|| format!("moving {} into place", path.display()))
+            .and_then(|()| match &path {
+                Some(path) => move_into_place(path, &to)
+                    .with_context(|| format!("moving {} into place", path.display())),
+                None => Ok(()),
             });
             if let Err(e) = result {
                 // Back as it was: the file whose move failed, then everything swapped before it.
@@ -415,13 +446,15 @@ impl Staged {
                 {
                     tracing::error!("putting {} back: {back}", to.display());
                 }
-                let _ = std::fs::remove_file(&path);
+                if let Some(path) = &path {
+                    let _ = std::fs::remove_file(path);
+                }
                 swapped.roll_back();
                 // The files not reached yet go back to `self`, whose drop deletes their staged copies.
                 self.files.extend(pending);
                 return Err(e);
             }
-            swapped.files.push(Swap { to, aside });
+            swapped.files.push(Swap { to, aside, replaced: path.is_some() });
         }
         Ok(swapped)
     }
@@ -429,7 +462,7 @@ impl Staged {
 
 impl Drop for Staged {
     fn drop(&mut self) {
-        for (path, _) in &self.files {
+        for path in self.files.iter().filter_map(|(path, _)| path.as_ref()) {
             let _ = std::fs::remove_file(path);
         }
     }
@@ -447,6 +480,8 @@ struct Swap {
     to: PathBuf,
     /// What `to` was, or `None` if it did not exist.
     aside: Option<PathBuf>,
+    /// Whether a new file is at `to` now; if not, the binary was removed.
+    replaced: bool,
 }
 
 impl Swapped {
@@ -459,16 +494,18 @@ impl Swapped {
         }
     }
 
-    /// Puts every replaced file back, and removes files that did not exist before.
+    /// Puts every replaced or removed file back, and removes files that did not exist before.
     fn roll_back(self) {
         for swap in self.files.into_iter().rev() {
-            // The new file may be running, so it is renamed away first rather than overwritten.
-            let failed = sibling(&swap.to, &format!(".failed-{}", std::process::id()));
-            if let Err(e) = std::fs::rename(&swap.to, &failed) {
-                tracing::error!("taking {} back out: {e}", swap.to.display());
-                continue;
+            if swap.replaced {
+                // The new file may be running, so it is renamed away first rather than overwritten.
+                let failed = sibling(&swap.to, &format!(".failed-{}", std::process::id()));
+                if let Err(e) = std::fs::rename(&swap.to, &failed) {
+                    tracing::error!("taking {} back out: {e}", swap.to.display());
+                    continue;
+                }
+                remove_file(&failed);
             }
-            remove_file(&failed);
             if let Some(aside) = &swap.aside
                 && let Err(e) = std::fs::rename(aside, &swap.to)
             {
@@ -509,22 +546,21 @@ fn delete_at_reboot(path: &Path) {
     }
 }
 
-fn helper_error_file() -> io::Result<PathBuf> {
-    Ok(crate::config::service_log_dir()?.join("last-setup-error.txt"))
-}
+/// In the service's log folder, where the unelevated tray can read it.
+const HELPER_ERROR_FILE: &str = "last-setup-error.txt";
 
-/// Called by the elevated helper: leaves the failure (or clears a stale one) where the unelevated tray
-/// can read it, since a UAC-launched process has no channel back except its exit code.
-pub fn record_helper_result(result: &anyhow::Result<()>) {
-    let Ok(path) = helper_error_file() else { return };
+/// Called by the elevated helper with the log folder [`secure_service_log_dir`] gave it: leaves the
+/// failure (or clears a stale one) where the unelevated tray can read it, since a UAC-launched process
+/// has no channel back except its exit code.
+///
+/// [`secure_service_log_dir`]: crate::config::secure_service_log_dir
+pub fn record_helper_result(log_dir: &Path, result: &anyhow::Result<()>) {
+    let path = log_dir.join(HELPER_ERROR_FILE);
     match result {
         Ok(()) => {
             let _ = std::fs::remove_file(path);
         }
         Err(e) => {
-            if let Some(dir) = path.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
             let _ = std::fs::write(path, format!("{e:#}"));
         }
     }
@@ -533,7 +569,8 @@ pub fn record_helper_result(result: &anyhow::Result<()>) {
 /// The last failure [`record_helper_result`] left behind.
 #[must_use]
 pub fn last_helper_error() -> Option<String> {
-    std::fs::read_to_string(helper_error_file().ok()?).ok().filter(|s| !s.trim().is_empty())
+    let path = crate::config::service_log_dir().ok()?.join(HELPER_ERROR_FILE);
+    std::fs::read_to_string(path).ok().filter(|s| !s.trim().is_empty())
 }
 
 /// Runs this executable elevated (UAC prompt) with `arguments` and waits for it. Returns its exit
@@ -769,6 +806,75 @@ mod tests {
         let dir = Scratch::new("install-start");
         let mut scm = FakeScm { fail: Some("start"), ..FakeScm::default() };
         transact(Some(&new_release()), &dir.0, &mut scm, rename_patiently).unwrap_err();
+        assert_eq!(versions(&dir), ["new", "new"]);
+        assert_eq!(dir.names(), ["autogamma-cli.exe", "autogamma.exe"]);
+    }
+
+    fn tray_only(bytes: &[u8]) -> Payload {
+        let mut payload = Payload::default();
+        payload.add("autogamma.exe", bytes.to_vec());
+        payload
+    }
+
+    #[test]
+    fn a_manual_install_takes_the_running_executable_and_nothing_beside_it() {
+        let downloads = Scratch::new("manual-downloads");
+        let target = Scratch::new("manual-target");
+        let exe = downloads.0.join("autogamma (1).exe");
+        std::fs::write(&exe, b"this build").unwrap();
+        std::fs::write(downloads.0.join("autogamma.exe"), b"another build").unwrap();
+        std::fs::write(downloads.0.join("autogamma-cli.exe"), b"planted").unwrap();
+        installed(&target);
+        let payload = manual_payload(&exe, &target.0).unwrap().expect("a different build is installed");
+        assert_eq!(payload.files().collect::<Vec<_>>(), [("autogamma.exe", &b"this build"[..])]);
+    }
+
+    #[test]
+    fn repairing_or_reinstalling_the_installed_build_leaves_the_files_alone() {
+        let target = Scratch::new("manual-repair");
+        installed(&target);
+        assert!(manual_payload(&target.0.join("autogamma.exe"), &target.0).unwrap().is_none(), "repair");
+        let downloads = Scratch::new("manual-same");
+        let exe = downloads.0.join("autogamma.exe");
+        std::fs::write(&exe, b"old").unwrap();
+        assert!(manual_payload(&exe, &target.0).unwrap().is_none(), "the installed build");
+    }
+
+    #[test]
+    fn the_running_image_reads_whole() {
+        let exe = std::env::current_exe().unwrap();
+        assert_eq!(read_image(&exe).unwrap(), std::fs::read(&exe).unwrap());
+    }
+
+    #[test]
+    fn a_manual_install_over_an_installation_removes_its_cli() {
+        let dir = Scratch::new("manual-over");
+        installed(&dir);
+        let mut scm = FakeScm { installed: Some(true), ..FakeScm::default() };
+        transact(Some(&tray_only(b"new")), &dir.0, &mut scm, rename_patiently).unwrap();
+        assert_eq!(dir.names(), ["autogamma.exe"]);
+        assert_eq!(std::fs::read_to_string(dir.0.join("autogamma.exe")).unwrap(), "new");
+        assert_eq!(scm.log, ["stop", "configure", "start"]);
+    }
+
+    #[test]
+    fn a_failed_manual_install_puts_the_cli_back() {
+        for step in ["configure", "start"] {
+            let dir = Scratch::new(&format!("manual-{step}"));
+            installed(&dir);
+            let mut scm = FakeScm { installed: Some(true), fail: Some(step), ..FakeScm::default() };
+            transact(Some(&tray_only(b"new")), &dir.0, &mut scm, rename_patiently).unwrap_err();
+            assert_eq!(versions(&dir), ["old", "old"], "{step}");
+            assert_eq!(dir.names(), ["autogamma-cli.exe", "autogamma.exe"], "{step}");
+        }
+    }
+
+    #[test]
+    fn an_update_brings_a_cli_that_was_not_installed() {
+        let dir = Scratch::new("update-adds-cli");
+        std::fs::write(dir.0.join("autogamma.exe"), b"old").unwrap();
+        let mut scm = FakeScm { installed: Some(true), ..FakeScm::default() };
+        transact(Some(&new_release()), &dir.0, &mut scm, rename_patiently).unwrap();
         assert_eq!(versions(&dir), ["new", "new"]);
         assert_eq!(dir.names(), ["autogamma-cli.exe", "autogamma.exe"]);
     }

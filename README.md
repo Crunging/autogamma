@@ -45,8 +45,10 @@ Requires Windows 11 with HDR turned on for at least one display.
    or build it (see below).
 2. Run it. It appears in the notification area.
 3. Choose **Set up background service…** in its menu and approve the administrator prompt. This copies
-   autogamma to `C:\Program Files\autogamma`, registers the `autogamma` service and starts it with
-   Windows.
+   the `autogamma.exe` you ran, and nothing else from its folder, to `C:\Program Files\autogamma`,
+   registers the `autogamma` service and starts it with Windows. `autogamma-cli.exe` is installed beside
+   it by the next update, which checks every file it installs; until then, run it from where you
+   downloaded it.
 
 **Updates:** once a day autogamma checks this repository's releases. When a newer one is out, the menu
 offers **Update to autogamma X.Y.Z…**; nothing is downloaded or installed until you choose it and
@@ -56,7 +58,8 @@ and each file's SHA-256 before replacing anything. Turn the daily check off unde
 menu, or with `check_for_updates = false` in the settings file.
 
 Settings live in `%APPDATA%\autogamma\config.toml` (also reachable from the menu). Logs are in
-`%LOCALAPPDATA%\autogamma\logs` (tray) and `%ProgramData%\autogamma\logs` (service).
+`%LOCALAPPDATA%\autogamma\logs` (tray) and `%ProgramData%\autogamma\logs` (service and setup, which only
+SYSTEM and administrators can change).
 
 **GPU support:** Windows leaves gamma ramps undefined in HDR, so the driver decides where they apply.
 NVIDIA and AMD both apply them to the final PQ signal, which is what Gloam's correction assumes
