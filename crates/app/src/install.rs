@@ -115,76 +115,162 @@ pub fn install() -> anyhow::Result<PathBuf> {
     deploy(payload.as_ref())
 }
 
-/// Stops the service, writes `payload` (if any) into the install directory, then (re)registers and
-/// starts the service. Returns the installed tray executable. Needs elevation.
+/// Writes `payload` (if any) into the install directory, then (re)registers and starts the service.
+/// Returns the installed tray executable. Needs elevation.
+///
+/// All or nothing: every file is staged before the service stops, and if swapping them in,
+/// registering or starting fails, the previous files go back and the previous service runs again.
 pub fn deploy(payload: Option<&Payload>) -> anyhow::Result<PathBuf> {
     if !is_elevated() {
         bail!("installing the service needs administrator rights");
     }
     let target = install_dir()?;
-    let manager = ServiceManager::local_computer(
-        None::<&str>,
-        ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE,
-    )?;
-    let access = ServiceAccess::QUERY_STATUS
-        | ServiceAccess::START
-        | ServiceAccess::STOP
-        | ServiceAccess::CHANGE_CONFIG
-        | ServiceAccess::QUERY_CONFIG;
-
-    let existing = manager.open_service(SERVICE_NAME, access).ok();
-    if let Some(service) = &existing {
-        stop_and_wait(service)?;
-    }
-    if let Some(payload) = payload
-        && let Err(e) = write_payload(payload, &target)
-    {
-        // Never leave the service stopped. Each file is either fully replaced or back as it was, so
-        // whatever is installed now runs.
-        if let Some(service) = &existing
-            && let Err(start) = start_and_wait(service)
-        {
-            tracing::error!("restarting the service after a failed install: {start:#}");
-        }
-        return Err(e);
-    }
-
-    let info = ServiceInfo {
-        name: SERVICE_NAME.into(),
-        display_name: DISPLAY_NAME.into(),
-        service_type: ServiceType::OWN_PROCESS,
-        start_type: ServiceStartType::AutoStart,
-        error_control: ServiceErrorControl::Normal,
-        executable_path: target.join("autogamma.exe"),
-        launch_arguments: vec![OsString::from("service")],
-        dependencies: Vec::new(),
-        account_name: None, // LocalSystem
-        account_password: None,
-    };
-    let service = match existing {
-        Some(service) => {
-            service.change_config(&info)?;
-            service
-        }
-        None => manager.create_service(&info, access)?,
-    };
-    service.set_description(DESCRIPTION)?;
-    service.update_failure_actions(ServiceFailureActions {
-        reset_period: ServiceFailureResetPeriod::After(Duration::from_hours(24)),
-        reboot_msg: None,
-        command: None,
-        actions: Some(vec![
-            ServiceAction { action_type: ServiceActionType::Restart, delay: Duration::from_secs(2) },
-            ServiceAction { action_type: ServiceActionType::Restart, delay: Duration::from_secs(10) },
-            ServiceAction { action_type: ServiceActionType::Restart, delay: Duration::from_secs(60) },
-        ]),
-    })?;
-    service.set_failure_actions_on_non_crash_failures(true)?;
-    restrict_privileges(&service)?;
-
-    start_and_wait(&service)?;
+    let mut scm = Scm::open(&target)?;
+    transact(payload, &target, &mut scm, rename_patiently)?;
     tracing::info!(dir = %target.display(), "installed and started the service");
     Ok(target.join("autogamma.exe"))
+}
+
+/// The service manager steps [`transact`] takes, so tests can fail each one.
+trait ServiceSteps {
+    /// `None` if the service is not installed, else whether it is running (or starting).
+    fn running(&mut self) -> anyhow::Result<Option<bool>>;
+    fn stop(&mut self) -> anyhow::Result<()>;
+    /// Registers the service, or updates its registration.
+    fn configure(&mut self) -> anyhow::Result<()>;
+    fn start(&mut self) -> anyhow::Result<()>;
+}
+
+fn transact(
+    payload: Option<&Payload>,
+    target: &Path,
+    scm: &mut impl ServiceSteps,
+    move_into_place: impl FnMut(&Path, &Path) -> io::Result<()>,
+) -> anyhow::Result<()> {
+    // Staging touches nothing that runs, so a failure here (disk full, say) changes nothing.
+    let staged = payload.map(|payload| Staged::write(payload, target)).transpose()?;
+    let was_running = scm.running()?;
+    if was_running.is_some() {
+        scm.stop()?;
+    }
+    let swapped = match staged.map(|staged| staged.swap_in(move_into_place)).transpose() {
+        Ok(swapped) => swapped,
+        Err(e) => {
+            // Every file is back as it was.
+            restart_previous(scm, was_running);
+            return Err(e);
+        }
+    };
+    match scm.configure().and_then(|()| scm.start()) {
+        Ok(()) => {
+            if let Some(swapped) = swapped {
+                swapped.finish();
+            }
+            Ok(())
+        }
+        Err(e) => {
+            match (swapped, was_running) {
+                (Some(swapped), Some(_)) => {
+                    // A service stuck starting would still hold the new executable.
+                    if let Err(stop) = scm.stop() {
+                        tracing::warn!("stopping the new service before rolling back: {stop:#}");
+                    }
+                    swapped.roll_back();
+                }
+                // A first install has nothing to go back to; leave the files for a repair.
+                (Some(swapped), None) => swapped.finish(),
+                (None, _) => {}
+            }
+            restart_previous(scm, was_running);
+            Err(e)
+        }
+    }
+}
+
+/// Starts the previous installation again if it was running, after a failed install.
+fn restart_previous(scm: &mut impl ServiceSteps, was_running: Option<bool>) {
+    if was_running == Some(true)
+        && let Err(e) = scm.start()
+    {
+        tracing::error!("restarting the service after a failed install: {e:#}");
+    }
+}
+
+/// The real service manager. Every version registers the same executable path and arguments, so
+/// putting the previous files back is enough to go back to the previous installation.
+struct Scm {
+    manager: ServiceManager,
+    service: Option<windows_service::service::Service>,
+    info: ServiceInfo,
+}
+
+impl Scm {
+    const ACCESS: ServiceAccess = ServiceAccess::QUERY_STATUS
+        .union(ServiceAccess::START)
+        .union(ServiceAccess::STOP)
+        .union(ServiceAccess::CHANGE_CONFIG)
+        .union(ServiceAccess::QUERY_CONFIG);
+
+    fn open(target: &Path) -> anyhow::Result<Self> {
+        let manager = ServiceManager::local_computer(
+            None::<&str>,
+            ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE,
+        )?;
+        let service = manager.open_service(SERVICE_NAME, Self::ACCESS).ok();
+        let info = ServiceInfo {
+            name: SERVICE_NAME.into(),
+            display_name: DISPLAY_NAME.into(),
+            service_type: ServiceType::OWN_PROCESS,
+            start_type: ServiceStartType::AutoStart,
+            error_control: ServiceErrorControl::Normal,
+            executable_path: target.join("autogamma.exe"),
+            launch_arguments: vec![OsString::from("service")],
+            dependencies: Vec::new(),
+            account_name: None, // LocalSystem
+            account_password: None,
+        };
+        Ok(Self { manager, service, info })
+    }
+
+    fn service(&self) -> anyhow::Result<&windows_service::service::Service> {
+        self.service.as_ref().context("the service is not registered")
+    }
+}
+
+impl ServiceSteps for Scm {
+    fn running(&mut self) -> anyhow::Result<Option<bool>> {
+        let Some(service) = &self.service else { return Ok(None) };
+        Ok(Some(service.query_status()?.current_state != ServiceState::Stopped))
+    }
+
+    fn stop(&mut self) -> anyhow::Result<()> {
+        stop_and_wait(self.service()?)
+    }
+
+    fn configure(&mut self) -> anyhow::Result<()> {
+        match &self.service {
+            Some(service) => service.change_config(&self.info)?,
+            None => self.service = Some(self.manager.create_service(&self.info, Self::ACCESS)?),
+        }
+        let service = self.service()?;
+        service.set_description(DESCRIPTION)?;
+        service.update_failure_actions(ServiceFailureActions {
+            reset_period: ServiceFailureResetPeriod::After(Duration::from_hours(24)),
+            reboot_msg: None,
+            command: None,
+            actions: Some(vec![
+                ServiceAction { action_type: ServiceActionType::Restart, delay: Duration::from_secs(2) },
+                ServiceAction { action_type: ServiceActionType::Restart, delay: Duration::from_secs(10) },
+                ServiceAction { action_type: ServiceActionType::Restart, delay: Duration::from_secs(60) },
+            ]),
+        })?;
+        service.set_failure_actions_on_non_crash_failures(true)?;
+        restrict_privileges(service)
+    }
+
+    fn start(&mut self) -> anyhow::Result<()> {
+        start_and_wait(self.service()?)
+    }
 }
 
 /// Stops and removes the service and the installed files. Needs elevation.
@@ -268,60 +354,125 @@ fn same_dir(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// Writes `bytes` over `to`. The new file is written beside it first, so a failure never leaves a
-/// half-written executable. A running executable cannot be overwritten but can be renamed, so a locked
-/// target is moved aside and deleted at the next reboot.
-fn write_payload(payload: &Payload, target: &Path) -> anyhow::Result<()> {
-    std::fs::create_dir_all(target).with_context(|| format!("creating {}", target.display()))?;
-    for (name, bytes) in &payload.files {
-        replace_file(bytes, &target.join(name))?;
-    }
-    Ok(())
-}
-
 fn start_and_wait(service: &windows_service::service::Service) -> anyhow::Result<()> {
     service.start::<&str>(&[])?;
     wait_for(service, ServiceState::Running, Duration::from_secs(20))
         .context("the service did not start; see %ProgramData%\\autogamma\\logs")
 }
 
-/// Writes `bytes` to `to` without ever leaving `to` missing.
-fn replace_file(bytes: &[u8], to: &Path) -> anyhow::Result<()> {
-    replace_file_with(bytes, to, rename_patiently)
+/// `path` with `suffix` appended to its file name (`autogamma.exe` → `autogamma.exe.new`).
+fn sibling(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
 }
 
-/// [`replace_file`], with the final move into place supplied (tests make it fail). The current file is
-/// moved aside rather than deleted (a running executable can be renamed but not deleted), so a failed
-/// move can put it back.
-fn replace_file_with(
-    bytes: &[u8],
-    to: &Path,
-    move_into_place: impl FnOnce(&Path, &Path) -> io::Result<()>,
-) -> anyhow::Result<()> {
-    let mut staged = to.as_os_str().to_owned();
-    staged.push(".new");
-    let staged = PathBuf::from(staged);
-    std::fs::write(&staged, bytes).with_context(|| format!("writing {}", staged.display()))?;
-    let aside = to.exists().then(|| to.with_extension(format!("old-{}", std::process::id())));
-    if let Some(aside) = &aside
-        && let Err(e) = std::fs::rename(to, aside)
-    {
-        let _ = std::fs::remove_file(&staged);
-        return Err(e).with_context(|| format!("moving {} aside", to.display()));
-    }
-    if let Err(e) = move_into_place(&staged, to) {
-        if let Some(aside) = &aside
-            && let Err(back) = std::fs::rename(aside, to)
-        {
-            tracing::error!("putting {} back: {back}", to.display());
+/// New files written beside the ones they replace (`autogamma.exe.new`), so a write that fails
+/// never leaves a half-written executable. Dropping it deletes whatever was not swapped in.
+#[derive(Debug)]
+struct Staged {
+    /// `(staged, target)`, in payload order.
+    files: Vec<(PathBuf, PathBuf)>,
+}
+
+impl Staged {
+    fn write(payload: &Payload, dir: &Path) -> anyhow::Result<Self> {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        let mut staged = Self { files: Vec::new() };
+        for (name, bytes) in payload.files() {
+            let to = dir.join(name);
+            let path = sibling(&to, ".new");
+            std::fs::write(&path, bytes).with_context(|| format!("writing {}", path.display()))?;
+            staged.files.push((path, to));
         }
-        let _ = std::fs::remove_file(&staged);
-        return Err(e).with_context(|| format!("moving {} into place", staged.display()));
+        Ok(staged)
     }
-    if let Some(aside) = &aside {
-        remove_file(aside); // now, or at reboot if it is still running
+
+    /// Moves every staged file into place. On failure, every target is back as it was. The current
+    /// files are moved aside rather than deleted (a running executable can be renamed but not
+    /// deleted), so they can come back.
+    fn swap_in(
+        mut self,
+        mut move_into_place: impl FnMut(&Path, &Path) -> io::Result<()>,
+    ) -> anyhow::Result<Swapped> {
+        let mut swapped = Swapped { files: Vec::new() };
+        for (path, to) in std::mem::take(&mut self.files) {
+            let aside = to.exists().then(|| sibling(&to, &format!(".old-{}", std::process::id())));
+            let result = match &aside {
+                Some(aside) => {
+                    std::fs::rename(&to, aside).with_context(|| format!("moving {} aside", to.display()))
+                }
+                None => Ok(()),
+            }
+            .and_then(|()| {
+                move_into_place(&path, &to).with_context(|| format!("moving {} into place", path.display()))
+            });
+            if let Err(e) = result {
+                // Back as it was: the file whose move failed, then everything swapped before it.
+                if let Some(aside) = aside.filter(|aside| aside.exists())
+                    && let Err(back) = std::fs::rename(&aside, &to)
+                {
+                    tracing::error!("putting {} back: {back}", to.display());
+                }
+                let _ = std::fs::remove_file(&path);
+                swapped.roll_back();
+                return Err(e);
+            }
+            swapped.files.push(Swap { to, aside });
+        }
+        Ok(swapped)
     }
-    Ok(())
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        for (path, _) in &self.files {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Files swapped in, with the ones they replaced still aside until [`finish`](Self::finish).
+#[derive(Debug)]
+#[must_use = "finish or roll back the swap"]
+struct Swapped {
+    files: Vec<Swap>,
+}
+
+#[derive(Debug)]
+struct Swap {
+    to: PathBuf,
+    /// What `to` was, or `None` if it did not exist.
+    aside: Option<PathBuf>,
+}
+
+impl Swapped {
+    /// Deletes the replaced files, now or at the next reboot if one is still running.
+    fn finish(self) {
+        for swap in self.files {
+            if let Some(aside) = &swap.aside {
+                remove_file(aside);
+            }
+        }
+    }
+
+    /// Puts every replaced file back, and removes files that did not exist before.
+    fn roll_back(self) {
+        for swap in self.files.into_iter().rev() {
+            // The new file may be running, so it is renamed away first rather than overwritten.
+            let failed = sibling(&swap.to, &format!(".failed-{}", std::process::id()));
+            if let Err(e) = std::fs::rename(&swap.to, &failed) {
+                tracing::error!("taking {} back out: {e}", swap.to.display());
+                continue;
+            }
+            remove_file(&failed);
+            if let Some(aside) = &swap.aside
+                && let Err(e) = std::fs::rename(aside, &swap.to)
+            {
+                tracing::error!("putting {} back: {e}", swap.to.display());
+            }
+        }
+    }
 }
 
 /// Renames, retrying for about two seconds: antivirus often holds a freshly written executable open
@@ -484,34 +635,138 @@ mod tests {
         }
     }
 
-    #[test]
-    fn replacing_a_file_swaps_it_and_leaves_nothing_behind() {
-        let dir = Scratch::new("replace-swap");
-        let to = dir.0.join("tool.exe");
-        std::fs::write(&to, b"old").unwrap();
-        replace_file(b"new", &to).unwrap();
-        assert_eq!(std::fs::read(&to).unwrap(), b"new");
-        assert_eq!(dir.names(), ["tool.exe"]);
+    /// Service steps that succeed, or fail at the named step, and record what ran.
+    #[derive(Default)]
+    struct FakeScm {
+        installed: Option<bool>,
+        fail: Option<&'static str>,
+        log: Vec<&'static str>,
+    }
+
+    impl FakeScm {
+        fn step(&mut self, name: &'static str) -> anyhow::Result<()> {
+            self.log.push(name);
+            if self.fail == Some(name) {
+                // A start fails only once: the previous version's restart works.
+                self.fail = None;
+                bail!("{name} failed");
+            }
+            Ok(())
+        }
+    }
+
+    impl ServiceSteps for FakeScm {
+        fn running(&mut self) -> anyhow::Result<Option<bool>> {
+            Ok(self.installed)
+        }
+        fn stop(&mut self) -> anyhow::Result<()> {
+            self.step("stop")
+        }
+        fn configure(&mut self) -> anyhow::Result<()> {
+            self.step("configure")
+        }
+        fn start(&mut self) -> anyhow::Result<()> {
+            self.step("start")
+        }
+    }
+
+    fn installed(dir: &Scratch) {
+        for name in BINARIES {
+            std::fs::write(dir.0.join(name), b"old").unwrap();
+        }
+    }
+
+    fn new_release() -> Payload {
+        let mut payload = Payload::default();
+        for name in BINARIES {
+            payload.add(name, b"new".to_vec());
+        }
+        payload
+    }
+
+    fn versions(dir: &Scratch) -> Vec<String> {
+        BINARIES.iter().map(|name| std::fs::read_to_string(dir.0.join(name)).unwrap()).collect()
     }
 
     #[test]
-    fn a_missing_file_is_created() {
-        let dir = Scratch::new("replace-create");
-        let to = dir.0.join("tool.exe");
-        replace_file(b"new", &to).unwrap();
-        assert_eq!(std::fs::read(&to).unwrap(), b"new");
-        assert_eq!(dir.names(), ["tool.exe"]);
+    fn an_update_swaps_every_file_and_leaves_nothing_behind() {
+        let dir = Scratch::new("update-ok");
+        installed(&dir);
+        let mut scm = FakeScm { installed: Some(true), ..FakeScm::default() };
+        transact(Some(&new_release()), &dir.0, &mut scm, rename_patiently).unwrap();
+        assert_eq!(versions(&dir), ["new", "new"]);
+        assert_eq!(dir.names(), ["autogamma-cli.exe", "autogamma.exe"]);
+        assert_eq!(scm.log, ["stop", "configure", "start"]);
     }
 
     #[test]
-    fn a_failed_swap_puts_the_old_file_back() {
-        let dir = Scratch::new("replace-fail");
-        let to = dir.0.join("tool.exe");
-        std::fs::write(&to, b"old").unwrap();
-        let error =
-            replace_file_with(b"new", &to, |_, _| Err(io::Error::other("held by a scanner"))).unwrap_err();
+    fn a_first_install_creates_the_files() {
+        let dir = Scratch::new("install-ok");
+        let mut scm = FakeScm::default();
+        transact(Some(&new_release()), &dir.0, &mut scm, rename_patiently).unwrap();
+        assert_eq!(versions(&dir), ["new", "new"]);
+        assert_eq!(scm.log, ["configure", "start"]);
+    }
+
+    #[test]
+    fn a_staging_failure_changes_nothing() {
+        let dir = Scratch::new("update-stage");
+        installed(&dir);
+        std::fs::create_dir(dir.0.join("autogamma-cli.exe.new")).unwrap(); // cannot be written
+        let mut scm = FakeScm { installed: Some(true), ..FakeScm::default() };
+        transact(Some(&new_release()), &dir.0, &mut scm, rename_patiently).unwrap_err();
+        assert_eq!(versions(&dir), ["old", "old"]);
+        assert_eq!(dir.names(), ["autogamma-cli.exe", "autogamma-cli.exe.new", "autogamma.exe"]);
+        assert!(scm.log.is_empty(), "the service was never stopped");
+    }
+
+    #[test]
+    fn a_failed_swap_of_the_second_file_puts_the_first_back() {
+        let dir = Scratch::new("update-swap");
+        installed(&dir);
+        let mut scm = FakeScm { installed: Some(true), ..FakeScm::default() };
+        let mut moves = 0;
+        let error = transact(Some(&new_release()), &dir.0, &mut scm, |from, to| {
+            moves += 1;
+            if moves == 2 { Err(io::Error::other("held by a scanner")) } else { std::fs::rename(from, to) }
+        })
+        .unwrap_err();
         assert!(format!("{error:#}").contains("held by a scanner"), "{error:#}");
-        assert_eq!(std::fs::read(&to).unwrap(), b"old");
-        assert_eq!(dir.names(), ["tool.exe"]);
+        assert_eq!(versions(&dir), ["old", "old"]);
+        assert_eq!(dir.names(), ["autogamma-cli.exe", "autogamma.exe"]);
+        assert_eq!(scm.log, ["stop", "start"], "the old service runs again");
+    }
+
+    #[test]
+    fn a_failed_registration_or_start_restores_the_previous_installation() {
+        for step in ["configure", "start"] {
+            let dir = Scratch::new(&format!("update-{step}"));
+            installed(&dir);
+            let mut scm = FakeScm { installed: Some(true), fail: Some(step), ..FakeScm::default() };
+            let error = transact(Some(&new_release()), &dir.0, &mut scm, rename_patiently).unwrap_err();
+            assert!(format!("{error:#}").contains(step), "{error:#}");
+            assert_eq!(versions(&dir), ["old", "old"], "{step}");
+            assert_eq!(dir.names(), ["autogamma-cli.exe", "autogamma.exe"], "{step}");
+            assert_eq!(scm.log.last(), Some(&"start"), "{step}: the old service runs again");
+        }
+    }
+
+    #[test]
+    fn a_stopped_service_stays_stopped_after_a_failed_update() {
+        let dir = Scratch::new("update-stopped");
+        installed(&dir);
+        let mut scm = FakeScm { installed: Some(false), fail: Some("configure"), ..FakeScm::default() };
+        transact(Some(&new_release()), &dir.0, &mut scm, rename_patiently).unwrap_err();
+        assert_eq!(versions(&dir), ["old", "old"]);
+        assert_eq!(scm.log, ["stop", "configure", "stop"]);
+    }
+
+    #[test]
+    fn a_failed_first_install_keeps_its_files_for_a_repair() {
+        let dir = Scratch::new("install-start");
+        let mut scm = FakeScm { fail: Some("start"), ..FakeScm::default() };
+        transact(Some(&new_release()), &dir.0, &mut scm, rename_patiently).unwrap_err();
+        assert_eq!(versions(&dir), ["new", "new"]);
+        assert_eq!(dir.names(), ["autogamma-cli.exe", "autogamma.exe"]);
     }
 }

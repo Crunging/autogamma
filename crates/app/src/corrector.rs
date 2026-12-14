@@ -62,8 +62,16 @@ impl Corrector {
         self.gamma.release_all()
     }
 
+    /// Whether `id` holds the correction (as far as the last write and read-back know).
     #[must_use]
     pub fn is_correcting(&self, id: &DisplayId) -> bool {
         self.gamma.applied(id).is_some()
+    }
+
+    /// Whether taking the correction off `id` failed and is being retried. Until it succeeds the
+    /// display most likely still shows the correction.
+    #[must_use]
+    pub fn is_releasing(&self, id: &DisplayId) -> bool {
+        self.gamma.is_releasing(id)
     }
 }

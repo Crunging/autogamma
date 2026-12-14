@@ -14,10 +14,12 @@ mod updates;
 
 use std::cell::RefCell;
 use std::ffi::OsStr;
+use std::os::windows::io::AsRawHandle as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread::JoinHandle;
 use std::time::Instant;
 
 use anyhow::Context as _;
@@ -27,6 +29,7 @@ use autogamma_display::{Display, DisplayId, active_displays};
 use windows::Win32::Foundation::{
     ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM,
 };
+use windows::Win32::System::IO::CancelSynchronousIo;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::RemoteDesktop::{NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification};
 use windows::Win32::System::Threading::CreateMutexW;
@@ -274,6 +277,8 @@ struct App {
     /// Held while running so a second launch finds us; released to hand over to an installed copy.
     instance_mutex: Option<Owned<HANDLE>>,
     shared: Arc<Shared>,
+    /// The service link's thread, for cancelling a read the service never answers.
+    link_thread: Option<JoinHandle<()>>,
     status: LinkStatus,
     desktop: Win32Desktop,
     displays: Vec<Display>,
@@ -322,6 +327,7 @@ impl App {
             hwnd,
             instance_mutex: Some(instance),
             shared: Shared::new(),
+            link_thread: None,
             status: LinkStatus::Connecting,
             desktop: Win32Desktop::new(),
             corrector: Corrector::new(config.gamma.into()),
@@ -351,8 +357,9 @@ impl App {
             state_changed: WM_APP_STATE,
             status_changed: WM_APP_LINK,
         };
-        if let Err(e) = link::spawn(Arc::clone(&self.shared), notify) {
-            tracing::error!("starting the service link: {e}");
+        match link::spawn(Arc::clone(&self.shared), notify) {
+            Ok(thread) => self.link_thread = Some(thread),
+            Err(e) => tracing::error!("starting the service link: {e}"),
         }
         self.install_hooks();
         if self.config.paused {
@@ -542,6 +549,7 @@ impl App {
         self.on_link_status();
         // A state message dropped during a modal loop must not wedge the coalescing flag.
         self.shared.state_seen();
+        self.unstick_link();
         FOCUS_POSTED.store(false, Ordering::Release);
         if self.beats.is_multiple_of(2) {
             self.refresh_displays(false);
@@ -550,15 +558,30 @@ impl App {
         if self.beats.is_multiple_of(replica::PRUNE_INTERVAL.as_secs()) {
             self.shared.replica().prune(autogamma_etw::now(), replica::live_window);
         }
-        if !self.config.paused {
-            let restored = self.corrector.verify_and_restore();
-            if restored > 0 {
-                tracing::info!(restored, "re-applied gamma ramps something else overwrote");
-            }
+        // Also while paused or disconnected: nothing is guarded then, but a correction whose removal
+        // failed is retried until it is gone.
+        let restored = self.corrector.verify_and_restore();
+        if restored > 0 {
+            tracing::info!(restored, "re-applied gamma ramps something else overwrote");
         }
         self.drain_work();
         self.update_tick();
         self.evaluate();
+    }
+
+    /// Drops a connection the service stopped talking on (it hung), so the link reconnects and the
+    /// outage fallback can run meanwhile. Closing the pipe would not be enough: the link thread is
+    /// blocked reading it.
+    fn unstick_link(&self) {
+        if let Some(thread) = &self.link_thread
+            && self.shared.gone_silent(Instant::now())
+        {
+            tracing::warn!("no word from the service for {}s; reconnecting", link::SILENCE_LIMIT.as_secs());
+            // SAFETY: the handle belongs to the link thread, which runs for the life of the process.
+            if let Err(e) = unsafe { CancelSynchronousIo(HANDLE(thread.as_raw_handle())) } {
+                tracing::warn!("cancelling the service read: {e}");
+            }
+        }
     }
 
     fn schedule_display_refresh(&self) {
@@ -899,7 +922,11 @@ impl App {
             Glyph::Paused
         } else if self.managed.is_empty() || self.assessments.iter().all(|a| a.stable.is_none()) {
             Glyph::Idle
-        } else if self.managed.iter().any(|d| self.controller.issued(d) == Some(Correction::On)) {
+        } else if self
+            .managed
+            .iter()
+            .any(|d| self.corrector.is_correcting(d) || self.corrector.is_releasing(d))
+        {
             Glyph::Correcting
         } else {
             Glyph::Passthrough
@@ -934,11 +961,24 @@ impl App {
                     let app = s.exe.as_deref().unwrap_or("desktop");
                     let mode =
                         if s.mode == PresentationMode::Unknown { PresentationMode::Sdr } else { s.mode };
-                    let action = match s.decision.correction {
-                        Correction::On => "correcting",
-                        Correction::Off => "not correcting",
+                    // What the display actually shows, which a failed write or a pause can keep from
+                    // matching the decision.
+                    let correcting = self.corrector.is_correcting(&a.display);
+                    let wanted = s.decision.correction == Correction::On && !self.config.paused;
+                    let action = if self.corrector.is_releasing(&a.display) {
+                        "switching correction off…"
+                    } else if correcting == wanted {
+                        if correcting { "correcting" } else { "not correcting" }
+                    } else if wanted {
+                        "correction failed, retrying"
+                    } else {
+                        "correcting"
                     };
-                    let why = if s.decision.reason == Reason::AppOverride { " (your choice)" } else { "" };
+                    let why = if s.decision.reason == Reason::AppOverride && correcting == wanted {
+                        " (your choice)"
+                    } else {
+                        ""
+                    };
                     format!("{name}: {app} · {mode} · {action}{why}")
                 }
             };
@@ -1011,7 +1051,6 @@ impl App {
         }
     }
 
-    /// Puts identity on every managed display, guarded or not.
     /// The service has been gone for [`outage::GRACE`]: hand the displays back to Windows (see
     /// [`outage`]).
     fn release_for_outage(&mut self) {
@@ -1026,6 +1065,7 @@ impl App {
         self.controller.reissue_all();
     }
 
+    /// Puts identity on every managed display, guarded or not.
     fn release_managed(&mut self) {
         for id in &self.managed {
             if let Some(screen) = self.displays.iter().find(|d| d.id == *id)

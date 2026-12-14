@@ -1,3 +1,4 @@
+use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -5,7 +6,7 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use windows::Win32::Foundation::{ERROR_CANCELLED, ERROR_SUCCESS, GetLastError, WIN32_ERROR};
+use windows::Win32::Foundation::{ERROR_SUCCESS, GetLastError, WIN32_ERROR};
 use windows::Win32::System::Diagnostics::Etw::{
     CloseTrace, EVENT_RECORD, EVENT_TRACE_LOGFILEW, OpenTraceW, PROCESS_TRACE_MODE_EVENT_RECORD,
     PROCESS_TRACE_MODE_RAW_TIMESTAMP, PROCESS_TRACE_MODE_REAL_TIME, PROCESSTRACE_HANDLE, ProcessTrace,
@@ -20,30 +21,66 @@ const INVALID_PROCESSTRACE_HANDLE: u64 = u64::MAX;
 /// `CloseTrace` while `ProcessTrace` is still draining buffers.
 const ERROR_CTX_CLOSE_PENDING: WIN32_ERROR = WIN32_ERROR(7007);
 
+/// Why a real-time consumer stopped delivering events before it was closed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConsumerFailure {
+    /// `ProcessTrace` returned: the session was stopped from outside, or broke.
+    Ended(WIN32_ERROR),
+    /// The callback panicked. Every later event is dropped.
+    Panicked(String),
+}
+
+impl fmt::Display for ConsumerFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Ended(status) if *status == ERROR_SUCCESS => f.write_str("event processing ended"),
+            Self::Ended(status) => {
+                write!(f, "event processing ended: {}", windows::core::Error::from(*status))
+            }
+            Self::Panicked(message) => write!(f, "event callback panicked: {message}"),
+        }
+    }
+}
+
+/// Called once, on the consumer thread, when a consumer fails.
+type OnFailure = Arc<dyn Fn(ConsumerFailure) + Send + Sync>;
+
 /// A real-time consumer delivering events on its own thread. Closed on drop.
-#[derive(Debug)]
 pub struct Consumer {
     handle: PROCESSTRACE_HANDLE,
     thread: Option<JoinHandle<()>>,
     attached: Arc<Latch>,
+    /// Set before closing, so the consumer thread can tell its own shutdown from a failure.
+    closing: Arc<AtomicBool>,
+}
+
+impl fmt::Debug for Consumer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Consumer").field("handle", &self.handle.Value).finish_non_exhaustive()
+    }
 }
 
 impl Consumer {
     /// Attaches to the running real-time session `session` and calls `callback` for every event.
     ///
-    /// A panicking callback is caught (unwinding into ETW would abort the process); the consumer
-    /// then drops all further events and logs the panic once.
-    pub fn realtime<F>(session: &str, callback: F) -> Result<Self, EtwError>
+    /// `on_failure` hears, once, if events stop flowing before the consumer is dropped: the
+    /// session ended under it, or `callback` panicked. A panicking callback is caught (unwinding
+    /// into ETW would abort the process); the consumer then drops all further events.
+    pub fn realtime<F, G>(session: &str, callback: F, on_failure: G) -> Result<Self, EtwError>
     where
         F: FnMut(&EventRecord<'_>) + Send + 'static,
+        G: Fn(ConsumerFailure) + Send + Sync + 'static,
     {
         let attached = Arc::new(Latch::default());
+        let closing = Arc::new(AtomicBool::new(false));
+        let on_failure: OnFailure = Arc::new(on_failure);
         let name = wide(session);
         let ctx = Box::into_raw(Box::new(Context {
             callback,
             qpc_frequency: qpc_frequency(),
             attached: attached.clone(),
             failed: false,
+            on_failure: Some(Arc::clone(&on_failure)),
         }));
         let mut logfile = EVENT_TRACE_LOGFILEW {
             LoggerName: PWSTR(name.as_ptr().cast_mut()),
@@ -66,18 +103,24 @@ impl Consumer {
 
         let raw = ctx;
         let ctx = ContextPtr(ctx);
+        let closed = Arc::clone(&closing);
         let spawned = std::thread::Builder::new().name("etw-consumer".into()).spawn(move || {
             let ctx = ctx;
             // SAFETY: `handle` came from OpenTraceW and is closed only after this thread is joined.
             let status = unsafe { ProcessTrace(&[handle], None, None) };
             // SAFETY: ProcessTrace has returned, so no callback can touch the context again.
             drop(unsafe { Box::from_raw(ctx.0) });
-            if status != ERROR_SUCCESS && status != ERROR_CANCELLED {
-                tracing::error!("ProcessTrace ended: {}", windows::core::Error::from(status));
+            if closed.load(Ordering::Acquire) {
+                return;
             }
+            tracing::error!(
+                "ProcessTrace returned while still in use: {}",
+                windows::core::Error::from(status)
+            );
+            report(&on_failure, ConsumerFailure::Ended(status));
         });
         match spawned {
-            Ok(thread) => Ok(Self { handle, thread: Some(thread), attached }),
+            Ok(thread) => Ok(Self { handle, thread: Some(thread), attached, closing }),
             Err(e) => {
                 // SAFETY: `handle` is valid and no ProcessTrace call is using it.
                 let _ = unsafe { CloseTrace(handle) };
@@ -95,7 +138,8 @@ impl Consumer {
         F: FnMut(&EventRecord<'_>),
     {
         let file = wide(&path.to_string_lossy());
-        let mut ctx = Context { callback, qpc_frequency: 1, attached: Arc::default(), failed: false };
+        let mut ctx =
+            Context { callback, qpc_frequency: 1, attached: Arc::default(), failed: false, on_failure: None };
         let mut logfile = EVENT_TRACE_LOGFILEW {
             LogFileName: PWSTR(file.as_ptr().cast_mut()),
             Context: (&raw mut ctx).cast(),
@@ -124,6 +168,7 @@ impl Consumer {
 
 impl Drop for Consumer {
     fn drop(&mut self) {
+        self.closing.store(true, Ordering::Release);
         // SAFETY: `handle` came from OpenTraceW and is closed exactly once, here.
         let status = unsafe { CloseTrace(self.handle) };
         if status != ERROR_SUCCESS && status != ERROR_CTX_CLOSE_PENDING {
@@ -153,6 +198,15 @@ struct Context<F> {
     qpc_frequency: u64,
     attached: Arc<Latch>,
     failed: bool,
+    /// `None` when replaying a file, where a panic simply ends the replay early.
+    on_failure: Option<OnFailure>,
+}
+
+/// Calls `on_failure` without letting a panic in it unwind into ETW.
+fn report(on_failure: &OnFailure, failure: ConsumerFailure) {
+    if catch_unwind(AssertUnwindSafe(|| on_failure(failure))).is_err() {
+        tracing::error!("ETW consumer failure handler panicked");
+    }
 }
 
 /// Moves the context pointer onto the consumer thread.
@@ -182,6 +236,9 @@ unsafe extern "system" fn on_event<F: FnMut(&EventRecord<'_>)>(record: *mut EVEN
             .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
             .unwrap_or("<non-string panic>");
         tracing::error!("ETW callback panicked; dropping further events: {message}");
+        if let Some(on_failure) = &ctx.on_failure {
+            report(on_failure, ConsumerFailure::Panicked(message.to_owned()));
+        }
     }
 }
 

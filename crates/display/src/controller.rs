@@ -5,6 +5,9 @@
 //! [`GammaController`] remembers what it wrote to each display, and on every
 //! [`verify_and_restore`](GammaController::verify_and_restore) it reads the ramp back (which is
 //! cheap) and writes it again when it has drifted.
+//!
+//! Taking a correction off is guarded too: a display whose identity write failed (mid HDR switch,
+//! say) keeps being retried until it succeeds, so a correction never outlives the decision to drop it.
 
 use std::collections::HashMap;
 
@@ -39,7 +42,8 @@ impl RampDevice for GdiRamps {
 /// A display is *guarded* from the moment a ramp is [`set`](Self::set) on it until it is set
 /// back to `None`, [forgotten](Self::forget) or [released](Self::release_all). While guarded,
 /// [`verify_and_restore`](Self::verify_and_restore) re-asserts the ramp whenever the hardware
-/// no longer holds it.
+/// no longer holds it. A display whose identity write failed is *releasing* until a retry
+/// succeeds, a new ramp supersedes it, or it is forgotten.
 ///
 /// Nothing is restored on drop, because writing hardware during unwinding is the wrong time
 /// for side effects. Call [`release_all`](Self::release_all) on shutdown.
@@ -47,6 +51,8 @@ impl RampDevice for GdiRamps {
 pub struct GammaController<D = GdiRamps> {
     device: D,
     guarded: HashMap<DisplayId, Guard>,
+    /// Displays still owed an identity ramp, by GDI name.
+    releasing: HashMap<DisplayId, String>,
 }
 
 /// What the controller wrote to a display and still has to keep there.
@@ -79,7 +85,7 @@ impl<D: RampDevice> GammaController<D> {
     /// A controller driving `device`.
     #[must_use]
     pub fn with_device(device: D) -> Self {
-        Self { device, guarded: HashMap::new() }
+        Self { device, guarded: HashMap::new(), releasing: HashMap::new() }
     }
 
     /// Puts `ramp` on `display` and guards it, or with `None`, restores the identity ramp and
@@ -91,8 +97,10 @@ impl<D: RampDevice> GammaController<D> {
     /// crashed run is cleared too. Identity also discards any calibration ramp another tool
     /// loaded, so only call this for displays you manage.
     ///
-    /// If the write fails, the display is left unguarded. Its state is unknown, and re-asserting
-    /// a ramp the caller has moved on from would be wrong.
+    /// If writing a ramp fails, the display is left unguarded. Its state is unknown, and
+    /// re-asserting a ramp the caller has moved on from would be wrong. If writing identity
+    /// fails, the display is releasing: [`verify_and_restore`](Self::verify_and_restore) and
+    /// [`release_all`](Self::release_all) try again.
     pub fn set(&mut self, display: &Display, ramp: Option<&GammaRamp>) -> Result<(), RampError> {
         // (Bound up front: tracing's macros import a `display` function that would shadow it.)
         let Display { id, gdi_name, .. } = display;
@@ -100,8 +108,15 @@ impl<D: RampDevice> GammaController<D> {
         let Some(ramp) = ramp else {
             self.guarded.remove(id);
             debug!(display = %id, %gdi_name, "restoring identity ramp");
-            return self.device.write(gdi_name, &GammaRamp::IDENTITY);
+            let result = self.device.write(gdi_name, &GammaRamp::IDENTITY);
+            if result.is_ok() {
+                self.releasing.remove(id);
+            } else {
+                self.releasing.insert(id.clone(), gdi_name.clone());
+            }
+            return result;
         };
+        self.releasing.remove(id);
 
         if let Some(guard) = self.guarded.get(id)
             && guard.ramp == *ramp
@@ -127,7 +142,10 @@ impl<D: RampDevice> GammaController<D> {
     ///   see is not worth fighting.
     /// - If the read-back still does not match right after a rewrite, the driver transforms
     ///   ramps. The display stays guarded against `set` changes but is no longer verified.
+    ///
+    /// It also retries the identity write on every releasing display.
     pub fn verify_and_restore(&mut self) -> usize {
+        self.retry_releases();
         let mut restored = 0;
         for (id, guard) in self.guarded.iter_mut().filter(|(_, guard)| guard.verifiable) {
             let current = match self.device.read(&guard.gdi_name) {
@@ -167,9 +185,23 @@ impl<D: RampDevice> GammaController<D> {
         restored
     }
 
-    /// Stops guarding `id` without touching its hardware, e.g. once it is disconnected.
-    /// Returns whether it was guarded.
+    fn retry_releases(&mut self) {
+        self.releasing.retain(|id, gdi_name| match self.device.write(gdi_name, &GammaRamp::IDENTITY) {
+            Ok(()) => {
+                info!(display = %id, %gdi_name, "restored identity ramp after an earlier failure");
+                false
+            }
+            Err(error) => {
+                debug!(display = %id, %error, "still cannot restore identity ramp; retrying");
+                true
+            }
+        });
+    }
+
+    /// Stops guarding `id` (or retrying its release) without touching its hardware, e.g. once
+    /// it is disconnected. Returns whether it was guarded.
     pub fn forget(&mut self, id: &DisplayId) -> bool {
+        self.releasing.remove(id);
         self.guarded.remove(id).is_some()
     }
 
@@ -189,24 +221,38 @@ impl<D: RampDevice> GammaController<D> {
             }
             true
         });
+        self.releasing.retain(|id, gdi_name| {
+            let Some(current) = displays.iter().find(|candidate| candidate.id == *id) else {
+                debug!(display = %id, "display is gone; no longer restoring it");
+                return false;
+            };
+            gdi_name.clone_from(&current.gdi_name);
+            true
+        });
     }
 
-    /// Restores identity on every guarded display and stops guarding all of them. Call this on
-    /// shutdown. Returns the displays whose restore failed.
+    /// Restores identity on every guarded or releasing display and stops guarding all of them.
+    /// Call this on shutdown. Returns the displays whose restore failed; those stay releasing,
+    /// so calling this again retries them.
     pub fn release_all(&mut self) -> Vec<(DisplayId, RampError)> {
-        self.guarded
+        let owed: Vec<(DisplayId, String)> = self
+            .guarded
             .drain()
-            .filter_map(|(id, guard)| match self.device.write(&guard.gdi_name, &GammaRamp::IDENTITY) {
-                Ok(()) => {
-                    debug!(display = %id, "restored identity ramp");
-                    None
-                }
+            .map(|(id, guard)| (id, guard.gdi_name))
+            .chain(self.releasing.drain())
+            .collect();
+        let mut failures = Vec::new();
+        for (id, gdi_name) in owed {
+            match self.device.write(&gdi_name, &GammaRamp::IDENTITY) {
+                Ok(()) => debug!(display = %id, "restored identity ramp"),
                 Err(error) => {
                     warn!(display = %id, %error, "could not restore identity ramp");
-                    Some((id, error))
+                    self.releasing.insert(id.clone(), gdi_name);
+                    failures.push((id, error));
                 }
-            })
-            .collect()
+            }
+        }
+        failures
     }
 
     /// The ramp `id` is guarded with, if any.
@@ -220,6 +266,13 @@ impl<D: RampDevice> GammaController<D> {
     #[must_use]
     pub fn is_verifiable(&self, id: &DisplayId) -> Option<bool> {
         self.guarded.get(id).map(|guard| guard.verifiable)
+    }
+
+    /// Whether `id` is owed an identity ramp that could not be written yet. Its hardware most
+    /// likely still holds the ramp it had.
+    #[must_use]
+    pub fn is_releasing(&self, id: &DisplayId) -> bool {
+        self.releasing.contains_key(id)
     }
 
     /// The displays currently guarded, in no particular order.
@@ -455,7 +508,7 @@ mod tests {
     }
 
     #[test]
-    fn release_all_reports_failures() {
+    fn release_all_reports_failures_and_retries_them_next_time() {
         let (mut ctl, d1) = (controller(), display(1));
         ctl.set(&d1, Some(&correction())).unwrap();
         ctl.device_mut().reject_writes = true;
@@ -463,5 +516,84 @@ mod tests {
         assert_eq!(failures.len(), 1);
         assert_eq!(failures[0].0, d1.id);
         assert_eq!(ctl.guarded().count(), 0);
+        assert!(ctl.is_releasing(&d1.id));
+
+        ctl.device_mut().reject_writes = false;
+        assert!(ctl.release_all().is_empty());
+        assert!(ctl.device().on(&d1.gdi_name).is_identity());
+        assert!(!ctl.is_releasing(&d1.id));
+    }
+
+    #[test]
+    fn failed_reset_is_retried_until_it_sticks() {
+        let (mut ctl, d1) = (controller(), display(1));
+        ctl.set(&d1, Some(&correction())).unwrap();
+        ctl.device_mut().reject_writes = true;
+        assert!(ctl.set(&d1, None).is_err());
+        assert_eq!(ctl.applied(&d1.id), None);
+        assert!(ctl.is_releasing(&d1.id));
+
+        // Still failing: nothing changes, and the old correction is never re-asserted.
+        assert_eq!(ctl.verify_and_restore(), 0);
+        assert!(ctl.is_releasing(&d1.id));
+
+        ctl.device_mut().reject_writes = false;
+        ctl.verify_and_restore();
+        assert!(ctl.device().on(&d1.gdi_name).is_identity());
+        assert!(!ctl.is_releasing(&d1.id));
+        let writes = ctl.device().writes.len();
+        ctl.verify_and_restore();
+        assert_eq!(ctl.device().writes.len(), writes, "done once identity is on");
+    }
+
+    #[test]
+    fn failed_reset_is_retried_at_shutdown() {
+        let (mut ctl, d1) = (controller(), display(1));
+        ctl.set(&d1, Some(&correction())).unwrap();
+        ctl.device_mut().reject_writes = true;
+        assert!(ctl.set(&d1, None).is_err());
+        ctl.device_mut().reject_writes = false;
+        assert!(ctl.release_all().is_empty());
+        assert!(ctl.device().on(&d1.gdi_name).is_identity());
+    }
+
+    #[test]
+    fn a_new_ramp_or_a_disconnect_ends_a_pending_reset() {
+        let (mut ctl, d1, d2) = (controller(), display(1), display(2));
+        for d in [&d1, &d2] {
+            ctl.set(d, Some(&correction())).unwrap();
+        }
+        ctl.device_mut().reject_writes = true;
+        assert!(ctl.set(&d1, None).is_err());
+        assert!(ctl.set(&d2, None).is_err());
+        ctl.device_mut().reject_writes = false;
+
+        // Display 1 is corrected again before a retry lands; display 2 is unplugged.
+        ctl.set(&d1, Some(&correction())).unwrap();
+        ctl.update_displays(std::slice::from_ref(&d1));
+        assert!(!ctl.is_releasing(&d1.id) && !ctl.is_releasing(&d2.id));
+        let writes = ctl.device().writes.len();
+        assert_eq!(ctl.verify_and_restore(), 0);
+        assert_eq!(ctl.device().writes.len(), writes);
+        assert_eq!(ctl.device().on(&d1.gdi_name), &correction());
+    }
+
+    #[test]
+    fn pending_reset_follows_a_rename() {
+        let (mut ctl, d1) = (controller(), display(1));
+        ctl.set(&d1, Some(&correction())).unwrap();
+        ctl.device_mut().reject_writes = true;
+        assert!(ctl.set(&d1, None).is_err());
+        ctl.device_mut().reject_writes = false;
+
+        let mut renamed = d1.clone();
+        renamed.gdi_name = r"\\.\DISPLAY7".to_owned();
+        ctl.update_displays(std::slice::from_ref(&renamed));
+        ctl.verify_and_restore();
+        assert_eq!(
+            ctl.device().writes.last().map(|(name, _)| name.as_str()),
+            Some(renamed.gdi_name.as_str())
+        );
+        assert!(!ctl.is_releasing(&d1.id));
     }
 }

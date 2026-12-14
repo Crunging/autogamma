@@ -14,7 +14,7 @@ use autogamma_core::compact::{Compactor, CompactorConfig};
 use autogamma_core::decode::{Provider, decode};
 use autogamma_core::protocol::{Health, ServerMessage};
 use autogamma_core::{MonoTime, PresentationState, Stamped};
-use autogamma_etw::{Consumer, EtwError, EventRecord, Session, SessionConfig};
+use autogamma_etw::{Consumer, ConsumerFailure, EtwError, EventRecord, Session, SessionConfig};
 
 /// Session name used by the service.
 pub const SERVICE_SESSION: &str = "autogamma";
@@ -161,7 +161,13 @@ pub struct Pump {
 impl Pump {
     /// Starts session `name`, enables the providers, attaches a consumer, and requests a rundown of
     /// swapchains that already exist. Needs administrator rights (or Performance Log Users).
-    pub fn start(name: &str) -> Result<Self, EtwError> {
+    ///
+    /// `on_failure` hears if events stop flowing while the pump runs (see [`Consumer::realtime`]).
+    /// The hub then holds stale state while its health messages carry on, so the owner should stop.
+    pub fn start(
+        name: &str,
+        on_failure: impl Fn(ConsumerFailure) + Send + Sync + 'static,
+    ) -> Result<Self, EtwError> {
         let session = Arc::new(Session::start(&SessionConfig::realtime(name))?);
         // Process lifetimes first, so a recycled PID's start is seen before its new swapchains.
         for provider in [Provider::KernelProcess, Provider::DwmCore, Provider::Dxgi] {
@@ -170,7 +176,7 @@ impl Pump {
         let hub = Arc::new(Hub::default());
         let consumer = {
             let hub = Arc::clone(&hub);
-            Consumer::realtime(name, move |event| hub.on_event(event))?
+            Consumer::realtime(name, move |event| hub.on_event(event), on_failure)?
         };
         // Rundown events go to whoever is connected when they are logged, so wait for the consumer.
         if !consumer.wait_attached(Duration::from_secs(5)) {
