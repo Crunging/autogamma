@@ -16,9 +16,10 @@
 //!
 //! Another program that keeps writing its own ramp (a calibration loader, another gamma tool) is
 //! not fought every second: after a few overwrites in a row that nothing the user did explains,
-//! the display is left to it, and the ramp is tried again a minute later, or sooner when there is
-//! reason to think it may hold. Resets that follow a foreground or display change (a game taking
-//! exclusive fullscreen, say) are always answered.
+//! the display is left to it, and the ramp is tried again a minute later (then less and less often
+//! while the program keeps overwriting it), or sooner when there is reason to think it may hold.
+//! Resets that follow a foreground or display change (a game taking exclusive fullscreen, say) are
+//! always answered.
 //!
 //! Taking a correction off is guarded too: a display whose identity write failed (mid HDR switch,
 //! say), or still shows our ramp after it, keeps being retried until identity takes, so a
@@ -68,8 +69,8 @@ impl RampDevice for GdiRamps {
 /// row, with nothing in between to explain it (see
 /// [`forgive_overwrites`](Self::forgive_overwrites)), is *yielded*: its ramp belongs to that other
 /// program, and nothing is written to it, not even identity, until the ramp is tried once more
-/// after [`YIELD_RETRY`], on a different [`set`](Self::set), or on
-/// [`retry_yielded`](Self::retry_yielded).
+/// after [`YIELD_RETRY`] (doubling, up to [`YIELD_RETRY_MAX`], each time that try is overwritten
+/// again), on a different [`set`](Self::set), or on [`retry_yielded`](Self::retry_yielded).
 ///
 /// Nothing is restored on drop, because writing hardware during unwinding is the wrong time
 /// for side effects. Call [`release_all`](Self::release_all) on shutdown.
@@ -107,8 +108,13 @@ pub const OVERWRITES_BEFORE_YIELD: u32 = 3;
 /// How long our ramp must hold for an overwrite streak to end. A program that writes less often
 /// than this (a game resetting the ramp when it starts) is answered every time instead.
 const OVERWRITE_QUIET: Duration = Duration::from_secs(30);
-/// How long a display stays left to another program before the ramp is tried once more.
+/// How long a display stays left to another program before the ramp is tried once more, the first
+/// time. Each try the program overwrites again doubles the wait, up to [`YIELD_RETRY_MAX`], so next
+/// to a program that keeps enforcing its ramp the picture switches less and less often. The waits
+/// start over once our ramp holds for [`OVERWRITE_QUIET`], or when the ramp is tried early.
 pub const YIELD_RETRY: Duration = Duration::from_secs(60);
+/// The longest wait before trying a yielded display again.
+pub const YIELD_RETRY_MAX: Duration = Duration::from_secs(600);
 
 /// What the controller wrote to a display and still has to keep there.
 #[derive(Debug)]
@@ -128,19 +134,25 @@ struct Guard {
 /// Overwrites by something else since our ramp last held for [`OVERWRITE_QUIET`].
 #[derive(Clone, Copy, Debug, Default)]
 struct Overwrites {
+    /// Overwrites in a row that nothing explains.
     count: u32,
     /// When a check first found our ramp in place again after the last overwrite.
     held_since: Option<Instant>,
+    /// Times in a row the display was left to another program and our ramp, tried again on the
+    /// timer, was overwritten again. Each doubles the wait before the next try.
+    yields: u32,
 }
 
 impl Overwrites {
-    /// The streak a ramp starts with when it goes back on a display left to another program: one
-    /// more overwrite leaves the display to it again.
-    const RECLAIMED: Self = Self { count: OVERWRITES_BEFORE_YIELD - 1, held_since: None };
+    /// The streak a ramp starts with when it goes back on a display left to another program
+    /// `yields` times in a row: one more overwrite leaves the display to it again.
+    const fn reclaimed(yields: u32) -> Self {
+        Self { count: OVERWRITES_BEFORE_YIELD - 1, held_since: None, yields }
+    }
 
     /// A check found our ramp in place at `now`.
     fn held(&mut self, now: Instant) {
-        if self.count == 0 {
+        if self.count == 0 && self.yields == 0 {
             return;
         }
         let since = *self.held_since.get_or_insert(now);
@@ -168,9 +180,10 @@ impl Overwrites {
 enum Origin {
     /// Guarded, releasing, unsettled or untouched, with the overwrite streak so far.
     Guarded(Overwrites),
-    /// Left to another program: one more overwrite leaves it to that program again, and as
-    /// nothing of ours is on it, a failed write leaves it owing nothing.
-    Reclaimed,
+    /// Left to another program `yields` times in a row (0 to start the waits over): one more
+    /// overwrite leaves it to that program again, and as nothing of ours is on it, a failed write
+    /// leaves it owing nothing.
+    Reclaimed { yields: u32 },
 }
 
 /// A display left to another program, and what to put back when trying again.
@@ -181,6 +194,8 @@ struct Yielded {
     /// try again, and the display keeps its other program's ramp.
     wanted: Option<GammaRamp>,
     verifiable: bool,
+    /// Times in a row the display has been left to the other program, this one included.
+    yields: u32,
     retry_at: Instant,
 }
 
@@ -254,8 +269,19 @@ impl Retry {
 /// How long to wait after the `misses`-th write in a row that did not show: [`RETRY_FIRST`],
 /// doubling, at most [`RETRY_MAX`].
 fn backoff(misses: u32) -> Duration {
-    let doublings = misses.saturating_sub(1).min(16);
-    RETRY_FIRST.saturating_mul(1 << doublings).min(RETRY_MAX)
+    doubled(RETRY_FIRST, misses, RETRY_MAX)
+}
+
+/// How long to leave a display to another program the `yields`-th time in a row: [`YIELD_RETRY`],
+/// doubling, at most [`YIELD_RETRY_MAX`].
+fn yield_wait(yields: u32) -> Duration {
+    doubled(YIELD_RETRY, yields, YIELD_RETRY_MAX)
+}
+
+/// `first`, doubled for each of the `nth` occurrences after the first, at most `max`.
+fn doubled(first: Duration, nth: u32, max: Duration) -> Duration {
+    let doublings = nth.saturating_sub(1).min(16);
+    first.saturating_mul(1 << doublings).min(max)
 }
 
 /// Writes `ramp` to `gdi_name` and reads it back. `before` is what the display showed just
@@ -380,11 +406,12 @@ impl<D: RampDevice> GammaController<D> {
         }
 
         // A driver that transforms ramps keeps doing so, so keep the previous verdict. An overwrite
-        // streak carries over too: whatever competes for the display is still there.
+        // streak carries over too: whatever competes for the display is still there. A new ramp is
+        // a new decision, though, so the waits for a yielded display start over.
         if let Some(yielded) = self.yielded.remove(id) {
             info!(display = %id, "trying a new gamma ramp on a display left to another program");
             let verifiable = yielded.verifiable || yielded.gdi_name != *gdi_name;
-            return self.write_guarded(id, gdi_name, ramp, verifiable, Origin::Reclaimed);
+            return self.write_guarded(id, gdi_name, ramp, verifiable, Origin::Reclaimed { yields: 0 });
         }
         let (verifiable, overwrites) = self.guarded.get(id).map_or((true, Overwrites::default()), |guard| {
             (guard.verifiable || guard.gdi_name != *gdi_name, guard.overwrites)
@@ -453,7 +480,7 @@ impl<D: RampDevice> GammaController<D> {
         debug!(display = %id, %gdi_name, ?ramp, "applied gamma ramp");
         let overwrites = match origin {
             Origin::Guarded(overwrites) => overwrites,
-            Origin::Reclaimed => Overwrites::RECLAIMED,
+            Origin::Reclaimed { yields } => Overwrites::reclaimed(yields),
         };
         let mut guard =
             Guard { gdi_name: gdi_name.to_owned(), ramp: ramp.clone(), verifiable, retry: None, overwrites };
@@ -479,7 +506,8 @@ impl<D: RampDevice> GammaController<D> {
     /// - If something else replaces the ramp [`OVERWRITES_BEFORE_YIELD`] times in a row, with no
     ///   [`OVERWRITE_QUIET`] spell between and nothing to explain it (see
     ///   [`forgive_overwrites`](Self::forgive_overwrites)), another program wants the display: it
-    ///   is yielded instead of rewritten, and tried again [`YIELD_RETRY`] later.
+    ///   is yielded instead of rewritten, and tried again after [`YIELD_RETRY`]. Each try that is
+    ///   overwritten again doubles the wait, up to [`YIELD_RETRY_MAX`].
     ///
     /// It also retries the identity write on every releasing display.
     pub fn verify_and_restore(&mut self, now: Instant) -> usize {
@@ -491,7 +519,7 @@ impl<D: RampDevice> GammaController<D> {
             .map(|(id, _)| id.clone())
             .collect();
         for id in due {
-            self.reclaim(&id);
+            self.reclaim(&id, false);
         }
 
         let mut restored = 0;
@@ -544,32 +572,39 @@ impl<D: RampDevice> GammaController<D> {
         restored
     }
 
-    /// Leaves guarded display `id` to the program that keeps replacing its ramp, until `now` plus
-    /// [`YIELD_RETRY`].
+    /// Leaves guarded display `id` to the program that keeps replacing its ramp, from `now` for
+    /// [`yield_wait`].
     fn yield_display(&mut self, id: &DisplayId, now: Instant) {
         let Some(guard) = self.guarded.remove(id) else { return };
+        let yields = guard.overwrites.yields.saturating_add(1);
+        let wait = yield_wait(yields);
         warn!(
             display = %id,
             gdi_name = %guard.gdi_name,
-            retry_in_s = YIELD_RETRY.as_secs(),
+            yields,
+            retry_in_s = wait.as_secs(),
             "another program keeps replacing the gamma ramp; leaving the display to it"
         );
         let yielded = Yielded {
             gdi_name: guard.gdi_name,
             wanted: Some(guard.ramp),
             verifiable: guard.verifiable,
-            retry_at: now + YIELD_RETRY,
+            yields,
+            retry_at: now + wait,
         };
         self.yielded.insert(id.clone(), yielded);
     }
 
     /// Writes the ramp we still want on yielded display `id`, once. One more overwrite leaves it
-    /// to the other program again. A yielded display that wants no ramp stays as it is.
-    fn reclaim(&mut self, id: &DisplayId) {
+    /// to the other program again, for twice as long as this time unless the try is `early`
+    /// (something may have changed): then the waits start over. A yielded display that wants no
+    /// ramp stays as it is.
+    fn reclaim(&mut self, id: &DisplayId, early: bool) {
         match self.yielded.remove(id) {
-            Some(Yielded { gdi_name, wanted: Some(ramp), verifiable, .. }) => {
-                info!(display = %id, "trying the gamma ramp again on a display left to another program");
-                if let Err(error) = self.write_guarded(id, &gdi_name, &ramp, verifiable, Origin::Reclaimed) {
+            Some(Yielded { gdi_name, wanted: Some(ramp), verifiable, yields, .. }) => {
+                info!(display = %id, early, "trying the gamma ramp again on a display left to another program");
+                let origin = Origin::Reclaimed { yields: if early { 0 } else { yields } };
+                if let Err(error) = self.write_guarded(id, &gdi_name, &ramp, verifiable, origin) {
                     warn!(display = %id, %error, "could not write gamma ramp");
                 }
             }
@@ -580,12 +615,13 @@ impl<D: RampDevice> GammaController<D> {
         }
     }
 
-    /// Tries the ramp once more on every yielded display, without waiting for [`YIELD_RETRY`].
-    /// Call this after a display change or a resume, when the program it was left to may be gone.
+    /// Tries the ramp once more on every yielded display, without waiting, and starts its waits
+    /// over. Call this after a display change or a resume, when the program it was left to may be
+    /// gone.
     pub fn retry_yielded(&mut self) {
         let ids: Vec<DisplayId> = self.yielded.keys().cloned().collect();
         for id in ids {
-            self.reclaim(&id);
+            self.reclaim(&id, true);
         }
     }
 
@@ -1075,9 +1111,9 @@ mod tests {
         assert_eq!(fight(&mut ctl, &d1, 3, 61), [0_u64; 0]);
         assert_eq!(fight(&mut ctl, &d1, 62, 62), [62]);
         assert!(!ctl.is_yielded(&d1.id));
-        assert_eq!(fight(&mut ctl, &d1, 63, 122), [0_u64; 0]);
+        assert_eq!(fight(&mut ctl, &d1, 63, 182), [0_u64; 0], "now for two minutes");
         assert!(ctl.is_yielded(&d1.id));
-        assert_eq!(fight(&mut ctl, &d1, 123, 123), [123]);
+        assert_eq!(fight(&mut ctl, &d1, 183, 183), [183]);
     }
 
     #[test]
@@ -1099,6 +1135,45 @@ mod tests {
         // Nor does a foreground change bring a yielded display back.
         ctl.forgive_overwrites();
         assert_eq!(fight(&mut ctl, &d1, 9, 9), [0_u64; 0]);
+    }
+
+    #[test]
+    fn the_wait_before_trying_a_yielded_display_again_doubles_up_to_its_cap() {
+        let waits: Vec<u64> = (1..=7).map(|yields| yield_wait(yields).as_secs()).collect();
+        assert_eq!(waits, [60, 120, 240, 480, 600, 600, 600]);
+        assert_eq!(yield_wait(u32::MAX), YIELD_RETRY_MAX);
+
+        let (mut ctl, d1) = (controller(), display(1));
+        ctl.set(&d1, Some(&correction())).unwrap();
+        // Yielded at 2 s; every try is overwritten at the next check, and waits 1, 2, 4, 8, 10,
+        // 10 minutes.
+        assert_eq!(fight(&mut ctl, &d1, 0, 2300), [0, 1, 62, 183, 424, 905, 1506, 2107]);
+    }
+
+    #[test]
+    fn the_waits_start_over_once_our_ramp_holds() {
+        let (mut ctl, d1) = (controller(), display(1));
+        ctl.set(&d1, Some(&correction())).unwrap();
+        // Yielded twice, so the try at 183 s comes after two minutes.
+        assert_eq!(fight(&mut ctl, &d1, 0, 183), [0, 1, 62, 183]);
+        // Our ramp holds for half a minute.
+        for second in 184..=214 {
+            assert_eq!(ctl.verify_and_restore(at(second)), 0);
+        }
+        // The program is back: three overwrites in a row again, and a one-minute wait.
+        assert_eq!(fight(&mut ctl, &d1, 215, 300), [215, 216, 277]);
+    }
+
+    #[test]
+    fn the_waits_start_over_when_a_yielded_display_is_tried_early() {
+        let (mut ctl, d1) = (controller(), display(1));
+        ctl.set(&d1, Some(&correction())).unwrap();
+        // Yielded twice: the next try would come after two minutes, at 183 s.
+        assert_eq!(fight(&mut ctl, &d1, 0, 63), [0, 1, 62]);
+        assert!(ctl.is_yielded(&d1.id));
+        // A display change or a resume tries it at once; overwritten again, it waits one minute.
+        ctl.retry_yielded();
+        assert_eq!(fight(&mut ctl, &d1, 64, 130), [124]);
     }
 
     #[test]
