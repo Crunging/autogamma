@@ -12,6 +12,7 @@ use windows::Win32::UI::WindowsAndMessaging::{IDYES, MB_ICONERROR, MB_ICONINFORM
 
 use super::link::LinkStatus;
 use super::menu::UpdateView;
+use super::state::{StateFile, TrayState};
 use super::{App, Done, HelperOutcome, HelperTask, message_box};
 use crate::install;
 use crate::update::{self, Offer, RELEASES_URL};
@@ -44,13 +45,31 @@ enum Phase {
 pub(super) struct Updates {
     phase: Phase,
     next_check: Instant,
-    /// The newest version a notification has announced, so each is announced once.
+    /// The newest version a notification has announced, so each is announced once. Kept in `state`:
+    /// the tray starts at every sign-in, and would otherwise announce the same release each time.
     announced: Option<Version>,
+    /// Where `announced` is kept between runs, if anywhere.
+    state: Option<StateFile>,
 }
 
 impl Updates {
-    pub(super) fn new() -> Self {
-        Self { phase: Phase::Idle, next_check: Instant::now() + FIRST_CHECK, announced: None }
+    pub(super) fn new(state: Option<StateFile>) -> Self {
+        let announced = state.as_ref().and_then(|file| file.load().announced_update);
+        Self { phase: Phase::Idle, next_check: Instant::now() + FIRST_CHECK, announced, state }
+    }
+
+    /// `version` was found: true if no notification has announced it yet, and from now on it has.
+    fn announce(&mut self, version: Version) -> bool {
+        if self.announced.is_some_and(|seen| version <= seen) {
+            return false;
+        }
+        self.announced = Some(version);
+        if let Some(file) = &self.state
+            && let Err(e) = file.save(&TrayState { announced_update: Some(version) })
+        {
+            tracing::warn!("remembering that autogamma {version} was announced: {e}");
+        }
+        true
     }
 }
 
@@ -98,8 +117,7 @@ impl App {
             Ok(Some(offer)) => {
                 let version = offer.version();
                 tracing::info!(%version, "update available");
-                let new = self.updates.announced.is_none_or(|seen| version > seen);
-                self.updates.announced = Some(version);
+                let new = self.updates.announce(version);
                 self.updates.phase = Phase::Available(offer);
                 if manual {
                     let text = format!(
@@ -220,5 +238,68 @@ impl App {
             activity,
             automatic: self.config.check_for_updates,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+
+    /// A temporary folder, removed on drop.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("autogamma-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn version(text: &str) -> Version {
+        text.parse().unwrap()
+    }
+
+    /// A tray starting up with its state file in `dir`.
+    fn start(dir: &Path) -> Updates {
+        Updates::new(Some(StateFile::at(dir.join("state.toml"))))
+    }
+
+    #[test]
+    fn an_update_is_announced_once_across_restarts() {
+        let dir = Scratch::new("announced-once");
+        let mut updates = start(&dir.0);
+        assert!(updates.announce(version("9.0.0")));
+        assert!(!updates.announce(version("9.0.0")), "the next day's check");
+
+        // Signing in again starts a new tray: the same release stays quiet, an older one too.
+        let mut updates = start(&dir.0);
+        assert!(!updates.announce(version("9.0.0")));
+        assert!(!updates.announce(version("8.9.9")));
+        assert!(updates.announce(version("9.0.1")));
+        assert!(!start(&dir.0).announce(version("9.0.1")));
+    }
+
+    #[test]
+    fn without_a_state_file_an_update_is_still_announced_once_per_run() {
+        let mut updates = Updates::new(None);
+        assert!(updates.announce(version("9.0.0")));
+        assert!(!updates.announce(version("9.0.0")));
+
+        // A state file that cannot be written (a folder in its place) is no different.
+        let dir = Scratch::new("announced-unwritable");
+        std::fs::create_dir(dir.0.join("state.toml")).unwrap();
+        let mut updates = start(&dir.0);
+        assert!(updates.announce(version("9.0.0")));
+        assert!(!updates.announce(version("9.0.0")));
     }
 }

@@ -129,20 +129,12 @@ impl ConfigFile {
         toml::from_str(&text).map_err(|e| ConfigError::Parse { path: self.path.clone(), source: Box::new(e) })
     }
 
-    /// Writes atomically (temp file + rename), so a crash never leaves a truncated config.
+    /// Writes atomically (see [`write_atomically`]), so a crash never leaves a truncated config.
     pub fn save(&mut self, config: &Config) -> Result<(), ConfigError> {
         let write_err = |source| ConfigError::Write { path: self.path.clone(), source };
         let text = toml::to_string_pretty(config).map_err(|e| write_err(io::Error::other(e)))?;
-        if let Some(dir) = self.path.parent() {
-            fs::create_dir_all(dir).map_err(write_err)?;
-        }
-        let tmp = self.path.with_extension("toml.tmp");
-        fs::write(
-            &tmp,
-            format!("# autogamma settings. Edited by the tray menu; comments are not kept.\n{text}"),
-        )
-        .and_then(|()| fs::rename(&tmp, &self.path))
-        .map_err(write_err)?;
+        let text = format!("# autogamma settings. Edited by the tray menu; comments are not kept.\n{text}");
+        write_atomically(&self.path, &text).map_err(write_err)?;
         self.seen = modified(&self.path);
         Ok(())
     }
@@ -156,6 +148,16 @@ impl ConfigFile {
 
 fn modified(path: &Path) -> Option<SystemTime> {
     fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+/// Replaces `path` with `text` through a temporary file beside it and a rename, so the file is always
+/// either the old text or the new, never half written. Creates the folder if needed.
+pub(crate) fn write_atomically(path: &Path, text: &str) -> io::Result<()> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_added_extension("tmp");
+    fs::write(&tmp, text).and_then(|()| fs::rename(&tmp, path))
 }
 
 /// Where the tray writes its logs: `%LOCALAPPDATA%\autogamma\logs`.

@@ -17,6 +17,7 @@ mod outage;
 mod settle;
 mod setup;
 mod shell;
+mod state;
 mod updates;
 
 use std::cell::RefCell;
@@ -63,6 +64,7 @@ use self::menu::{Command, MenuState};
 use self::outage::Outage;
 use self::settle::{DisplayEvent, DisplayPower, Settle};
 use self::setup::{HelperOutcome, HelperTask};
+use self::state::StateFile;
 use self::updates::{UpdateDone, Updates};
 use crate::config::{self, Config, ConfigFile};
 use crate::controller::{Assessment, Controller, ControllerConfig};
@@ -333,7 +335,11 @@ impl App {
             hooks: Vec::new(),
             done: mpsc::channel(),
             helper: None,
-            updates: Updates::new(),
+            updates: Updates::new(
+                StateFile::user()
+                    .inspect_err(|e| tracing::warn!("no place to remember announced updates: {e}"))
+                    .ok(),
+            ),
             setup_hint_shown: false,
             beats: 0,
             outage: Outage::default(),
