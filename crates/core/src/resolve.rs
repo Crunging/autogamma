@@ -898,9 +898,26 @@ mod tests {
     #[test]
     #[ignore = "known limitation: an unbound video swapchain cannot be tied to its window yet"]
     fn paused_hdr_video_in_one_window_does_not_claim_another() {
-        // Chromium drops a window's page swapchain while that window shows a video, so this window's
-        // live page says the video is elsewhere. Firefox also has a page swapchain; whether it keeps
-        // it during video is unverified, and if so that rule would hide its videos.
+        // Two windows of one browser share a GPU process, and a video swapchain names no window, so a
+        // video that outlives being covered is read as the front window's too. Recorded: Chromium
+        // destroys a covered video within half a second while it plays but keeps a paused one; Firefox
+        // keeps it either way. The mistake is the safe one: the front window is left uncorrected.
+        //
+        // Sizes cannot settle it: a new browser window opens at the size of the one it came from. Nor
+        // can "the window in front when the video was created": a background window's video can start
+        // or be rebuilt while another window has focus, and focus changes arrive late.
+        //
+        // A fix may bind a video to a window only on corroboration, and must leave it unbound otherwise:
+        // the window was in front, its page swapchain was destroyed as the video appeared (both engines
+        // drop a window's page swapchain when its video overlay starts), and the other window's page
+        // swapchain was created later while that window was in front. A video recreated after its
+        // window is uncovered has no paired page destroy, so it stays unbound.
+        //
+        // Cases any attempt has to keep right: a video that starts or is rebuilt in one window while the
+        // other has focus, which is then focused; focus delivered late; another app in front; a window
+        // handle reused by the same process; swapchains known only from the session rundown; a
+        // reconnect to the service. The binding is tray-side state, not a `SwapChain` field (the wire
+        // format is positional), and a fixture for it needs focus lines and assertions on both windows.
         let mut w = brave_window();
         w.desktop.windows.insert(Pid(10), vec![Hwnd(0x100), Hwnd(0x200)]);
         w.desktop.client_sizes.insert(Hwnd(0x200), (1200, 800));
