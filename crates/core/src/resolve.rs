@@ -50,9 +50,6 @@ pub struct Target {
 
 #[derive(Clone, Copy, Debug)]
 pub struct ResolveConfig {
-    /// How recent a present must be to count as "on screen now". Stream compaction delivers presents
-    /// about once a second, so keep this comfortably above that.
-    pub activity_window: Duration,
     /// Swapchains smaller than `1 / aux_area_divisor` of the largest candidate are auxiliary
     /// (Chromium tooltips and URL bubbles) and cannot outvote the main surface.
     pub aux_area_divisor: u64,
@@ -64,7 +61,7 @@ pub struct ResolveConfig {
 
 impl Default for ResolveConfig {
     fn default() -> Self {
-        Self { activity_window: Duration::from_secs(3), aux_area_divisor: 4, video_area_divisor: 8 }
+        Self { aux_area_divisor: 4, video_area_divisor: 8 }
     }
 }
 
@@ -242,12 +239,9 @@ fn pick_dxgi(
     candidates.retain(|s| s.desc.is_video() || s.area() == 0 || s.area() * cfg.aux_area_divisor >= main_area);
 
     // 3) Prefer what is on screen now: presenting, or a video that is paused rather than gone.
-    let presenting = candidates.iter().any(|s| s.presented_within(now, cfg.activity_window));
+    let presenting = candidates.iter().any(|s| s.presenting_at(now));
     let pool: Vec<&SwapChain> = if presenting {
-        candidates
-            .into_iter()
-            .filter(|s| s.desc.is_video() || s.presented_within(now, cfg.activity_window))
-            .collect()
+        candidates.into_iter().filter(|s| s.desc.is_video() || s.presenting_at(now)).collect()
     } else {
         candidates
     };
