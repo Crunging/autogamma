@@ -207,6 +207,9 @@ mod tests {
         fn client_size(&self, _: Hwnd) -> Option<(u32, u32)> {
             None
         }
+        fn windows_of(&self, _: Pid) -> Vec<Hwnd> {
+            Vec::new()
+        }
     }
 
     impl Environment for FakeEnv {

@@ -289,6 +289,13 @@ impl Desktop for Win32Desktop {
     fn client_size(&self, hwnd: Hwnd) -> Option<(u32, u32)> {
         client_size(hwnd)
     }
+
+    fn windows_of(&self, pid: Pid) -> Vec<Hwnd> {
+        top_level_windows()
+            .into_iter()
+            .filter(|&hwnd| window_owner(hwnd) == Some(pid) && visible_monitor(hwnd).is_some())
+            .collect()
+    }
 }
 
 #[cfg(test)]

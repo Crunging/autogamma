@@ -3,9 +3,9 @@
 //! Evidence, strongest first:
 //!
 //! 1. **DXGI, definitive**: a swapchain bound to the window (else an unbound one of its process or a
-//!    child GPU process) whose color space we know: `SetColorSpace1` seen, or created while watching
-//!    (DXGI default). Native HDR outranks a compositor's HDR output, so a playing HDR video beats its
-//!    wide-gamut page.
+//!    child GPU process, told apart from the app's other windows by size) whose color space we know:
+//!    `SetColorSpace1` seen, or created while watching (DXGI default). Native HDR outranks a
+//!    compositor's HDR output, so a playing HDR video beats its wide-gamut page.
 //! 2. **DWM**: the format and color space DWM composes for the window's last flip surface. Covers
 //!    swapchains created before we started; cannot see browsers' composition swapchains.
 //! 3. **DXGI, tentative**: format of a pre-session swapchain (FP16 = scRGB, 8-bit = SDR).
@@ -37,6 +37,8 @@ pub trait Desktop {
     fn children_of(&self, pid: Pid) -> Vec<Pid>;
     /// The size of `hwnd`'s client area in physical pixels, if it is a live, non-empty window.
     fn client_size(&self, hwnd: Hwnd) -> Option<(u32, u32)>;
+    /// The top-level windows of `pid` that are on screen (visible, not minimized or cloaked).
+    fn windows_of(&self, pid: Pid) -> Vec<Hwnd>;
 }
 
 /// The top-level window being asked about, and its owning process.
@@ -149,7 +151,22 @@ pub fn resolve(
         candidates =
             state.swapchains().filter(|s| s.desc.hwnd.is_none() && children.contains(&s.key.pid)).collect();
     }
-    let window_area = desktop.client_size(target.window).map(|(w, h)| u64::from(w) * u64::from(h));
+    let client = desktop.client_size(target.window);
+    // Unbound swapchains carry no window, so the pages of a browser's other windows (and its popups)
+    // are candidates too. Chromium sizes each window's page swapchain to that window's client area,
+    // so a page exactly the size of another of the app's windows, and not of this one, is that
+    // window's. Videos are measured against this window below instead.
+    if matched_by != MatchedBy::Window {
+        let elsewhere: Vec<(u32, u32)> = desktop
+            .windows_of(target.pid)
+            .into_iter()
+            .filter(|&hwnd| hwnd != target.window)
+            .filter_map(|hwnd| desktop.client_size(hwnd))
+            .filter(|&size| Some(size) != client)
+            .collect();
+        candidates.retain(|s| s.desc.is_video() || !elsewhere.contains(&s.size()));
+    }
+    let window_area = client.map(|(w, h)| u64::from(w) * u64::from(h));
     let dxgi = pick_dxgi(candidates, matched_by, window_area, &compositor, now, cfg);
 
     // 4) DWM: the surface last consumed for a window in the tree. Not age-limited (DWM is quiet while a
@@ -369,6 +386,7 @@ mod tests {
         owners: HashMap<Hwnd, Pid>,
         children: HashMap<Pid, Vec<Pid>>,
         client_sizes: HashMap<Hwnd, (u32, u32)>,
+        windows: HashMap<Pid, Vec<Hwnd>>,
     }
 
     impl Desktop for FakeDesktop {
@@ -383,6 +401,9 @@ mod tests {
         }
         fn client_size(&self, hwnd: Hwnd) -> Option<(u32, u32)> {
             self.client_sizes.get(&hwnd).copied()
+        }
+        fn windows_of(&self, pid: Pid) -> Vec<Hwnd> {
+            self.windows.get(&pid).cloned().unwrap_or_default()
         }
     }
 
@@ -798,6 +819,67 @@ mod tests {
         w.create_sized(20, 1, B8G8R8A8, false, 0, (1920, 1078), T0).present(20, 1, at(1.0));
         w.create_video(20, 2, R10G10B10A2, (640, 360), T0).color_space(20, 2, 12, T0).present(20, 2, at(1.0));
         assert_eq!(w.resolve(0x100, 10, at(1.0)).mode, Sdr);
+    }
+
+    /// [`brave_window`] plus two more Brave windows, as recorded: one beside it showing the New Tab
+    /// page (FP16 for its wide-gamut background photo), one on an SDR display.
+    fn three_brave_windows() -> World {
+        let mut w = brave_window();
+        w.desktop.windows.insert(Pid(10), vec![Hwnd(0x100), Hwnd(0x200), Hwnd(0x300)]);
+        w.desktop.client_sizes.insert(Hwnd(0x200), (1770, 1079));
+        w.desktop.client_sizes.insert(Hwnd(0x300), (1920, 1078));
+        w.create_sized(20, 2, FP16, false, 0, (1770, 1079), T0).present(20, 2, at(1.0));
+        w.create_sized(20, 3, B8G8R8A8, false, 0, (1920, 1078), T0).present(20, 3, at(1.0));
+        w
+    }
+
+    #[test]
+    fn another_browser_windows_page_does_not_speak_for_this_one() {
+        // This window's YouTube page is SDR. Composition swapchains are unbound, so the other windows'
+        // pages are candidates too and only their sizes tell them apart.
+        let mut w = three_brave_windows();
+        w.create_sized(20, 1, B8G8R8A8, false, 0, (3440, 1438), T0).present(20, 1, at(1.0));
+        // Everything idle: before, the other window's FP16 page won as the only HDR surface.
+        let v = w.resolve(0x100, 10, at(10.0));
+        assert_eq!(v.mode, Sdr, "{v}");
+        // Only this window's page presenting counts as this window presenting.
+        w.present(20, 3, at(20.0));
+        assert_eq!(w.resolve(0x100, 10, at(20.0)).mode, Sdr);
+    }
+
+    #[test]
+    fn other_windows_pages_are_ignored_while_this_page_is_not_a_swapchain() {
+        // Chromium draws the page into a DirectComposition surface (no swapchain) while a video overlay
+        // is up and for a while after: nothing is known about this window's page then.
+        let w = three_brave_windows();
+        assert_eq!(w.resolve(0x100, 10, at(10.0)).mode, Unknown);
+    }
+
+    #[test]
+    fn a_page_of_no_known_window_is_kept() {
+        // Mid-resize the page swapchain lags the window, matching no window at all.
+        let mut w = three_brave_windows();
+        w.create_sized(20, 1, FP16, false, 0, (3000, 1300), T0).present(20, 1, at(5.0));
+        assert_eq!(w.resolve(0x100, 10, at(5.0)).mode, BrowserHdr);
+    }
+
+    #[test]
+    fn another_window_of_the_same_size_cannot_be_told_apart() {
+        let mut w = three_brave_windows();
+        w.desktop.client_sizes.insert(Hwnd(0x200), (3440, 1438));
+        w.create_sized(20, 4, FP16, false, 0, (3440, 1438), T0).present(20, 4, at(1.0));
+        assert_eq!(w.resolve(0x100, 10, at(1.0)).mode, BrowserHdr);
+    }
+
+    #[test]
+    fn swapchains_bound_to_the_window_are_kept_whatever_their_size() {
+        // A game rendering 1920x1080 into a 3440x1440 window, beside an idle window-sized swapchain.
+        let mut w = World::new();
+        w.desktop.client_sizes.insert(Hwnd(0x100), (3440, 1440));
+        w.create_sized(10, 1, R10G10B10A2, false, 0x100, (1920, 1080), T0).color_space(10, 1, 12, T0);
+        w.create_sized(10, 2, B8G8R8A8, false, 0x100, (3440, 1440), T0);
+        w.present(10, 1, at(10.0));
+        assert_eq!(w.resolve(0x100, 10, at(10.0)).mode, Hdr10);
     }
 
     #[test]

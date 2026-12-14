@@ -37,6 +37,10 @@ impl Desktop for LiveEnvironment<'_> {
     fn client_size(&self, hwnd: Hwnd) -> Option<(u32, u32)> {
         self.desktop.client_size(hwnd)
     }
+
+    fn windows_of(&self, pid: Pid) -> Vec<Hwnd> {
+        self.desktop.windows_of(pid)
+    }
 }
 
 impl Environment for LiveEnvironment<'_> {
