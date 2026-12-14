@@ -1,14 +1,17 @@
 //! Display events, and what follows once the displays have settled after them.
 //!
 //! Topology, mode and HDR changes arrive in bursts, so the displays are re-read once the events
-//! stop. Waking from sleep, unlocking and a display powering back on can also leave a driver's
-//! gamma ramp reset while read-back still reports the one written before, so after those every
-//! guarded ramp is written again.
+//! stop. Until then the heartbeat leaves the displays alone: one may be switching out of HDR, and
+//! re-asserting a correction there would put it on an SDR signal. Waking from sleep, unlocking and
+//! a display powering back on can also leave a driver's gamma ramp reset while read-back still
+//! reports the one written before, so after those every guarded ramp is written again.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How long display events must stop before the displays are re-read.
 pub(super) const SETTLE: Duration = Duration::from_millis(500);
+/// How long a stream of display events may keep postponing the re-read (and with it the guard).
+pub(super) const SETTLE_MAX: Duration = Duration::from_secs(2);
 
 /// Something that changes what the displays show or hold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,7 +29,8 @@ pub(super) enum DisplayEvent {
 /// Display events waiting for the displays to settle.
 #[derive(Debug, Default)]
 pub(super) struct Settle {
-    pending: bool,
+    /// When the first event still waiting came in.
+    since: Option<Instant>,
     reassert: bool,
 }
 
@@ -37,12 +41,28 @@ pub(super) struct Settled {
     pub(super) reassert: bool,
 }
 
+/// What the display side of one heartbeat does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Beat {
+    /// Re-read the displays.
+    pub(super) refresh: bool,
+    /// Verify guarded ramps and retry releases.
+    pub(super) guard: bool,
+}
+
 impl Settle {
-    /// Notes `event`. The caller (re)arms the [`SETTLE`] timer.
-    pub(super) fn note(&mut self, event: DisplayEvent) {
-        self.pending = true;
+    /// Notes `event` at `now`. Returns whether to (re)start the [`SETTLE`] timer: yes, unless
+    /// events have kept coming for [`SETTLE_MAX`] and the timer already running should fire.
+    pub(super) fn note(&mut self, event: DisplayEvent, now: Instant) -> bool {
+        let since = *self.since.get_or_insert(now);
         self.reassert |=
             matches!(event, DisplayEvent::Resumed | DisplayEvent::Unlocked | DisplayEvent::DisplayOn);
+        now.saturating_duration_since(since) < SETTLE_MAX
+    }
+
+    /// Whether display events are waiting for the displays to settle.
+    pub(super) const fn pending(&self) -> bool {
+        self.since.is_some()
     }
 
     /// The settle timer fired: what the events since the last one call for.
@@ -50,6 +70,14 @@ impl Settle {
         let settled = Settled { reassert: self.reassert };
         *self = Self::default();
         settled
+    }
+
+    /// What heartbeat number `beat` does with the displays: nothing while display events settle
+    /// (the settled refresh is moments away), else verify the guarded ramps and, every other
+    /// beat, re-read the displays.
+    pub(super) const fn beat(&self, beat: u64) -> Beat {
+        let quiet = !self.pending();
+        Beat { refresh: quiet && beat.is_multiple_of(2), guard: quiet }
     }
 }
 
@@ -87,10 +115,11 @@ mod tests {
 
     #[test]
     fn a_wake_unlock_or_display_on_reasserts_once_settled() {
+        let now = Instant::now();
         for event in [DisplayEvent::Resumed, DisplayEvent::Unlocked, DisplayEvent::DisplayOn] {
             let mut settle = Settle::default();
-            settle.note(DisplayEvent::Changed);
-            settle.note(event);
+            settle.note(DisplayEvent::Changed, now);
+            settle.note(event, now);
             assert_eq!(settle.settled(), Settled { reassert: true }, "{event:?}");
             assert_eq!(settle.settled(), Settled::default(), "{event:?} is handled once");
         }
@@ -99,8 +128,29 @@ mod tests {
     #[test]
     fn a_display_change_alone_does_not_reassert() {
         let mut settle = Settle::default();
-        settle.note(DisplayEvent::Changed);
+        settle.note(DisplayEvent::Changed, Instant::now());
         assert_eq!(settle.settled(), Settled { reassert: false });
+    }
+
+    #[test]
+    fn the_heartbeat_leaves_the_displays_alone_while_events_settle() {
+        let mut settle = Settle::default();
+        assert_eq!(settle.beat(2), Beat { refresh: true, guard: true });
+        settle.note(DisplayEvent::Changed, Instant::now());
+        assert_eq!(settle.beat(2), Beat { refresh: false, guard: false });
+        assert_eq!(settle.beat(3), Beat { refresh: false, guard: false });
+        settle.settled();
+        assert_eq!(settle.beat(2), Beat { refresh: true, guard: true });
+    }
+
+    #[test]
+    fn a_stream_of_events_settles_within_the_cap() {
+        let (mut settle, t0) = (Settle::default(), Instant::now());
+        assert!(settle.note(DisplayEvent::Changed, t0));
+        assert!(settle.note(DisplayEvent::Changed, t0 + SETTLE_MAX / 2));
+        assert!(!settle.note(DisplayEvent::Changed, t0 + SETTLE_MAX), "the running timer fires");
+        settle.settled();
+        assert!(settle.note(DisplayEvent::Changed, t0 + SETTLE_MAX * 2), "a new burst starts over");
     }
 
     #[test]

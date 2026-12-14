@@ -451,7 +451,10 @@ impl App {
                 _ => return None,
             },
             // Topology, resolution, HDR toggles and SDR white level changes: let them settle first.
-            WM_DISPLAYCHANGE | WM_SETTINGCHANGE => self.display_event(DisplayEvent::Changed),
+            WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
+                self.release_displays_leaving_hdr();
+                self.display_event(DisplayEvent::Changed);
+            }
             WM_POWERBROADCAST => {
                 match u32::try_from(wparam.0).unwrap_or(0) {
                     PBT_APMRESUMEAUTOMATIC => {
@@ -503,8 +506,11 @@ impl App {
         self.shared.state_seen();
         self.unstick_link();
         FOCUS_POSTED.store(false, Ordering::Release);
-        if self.beats.is_multiple_of(2) {
+        let beat = self.settle.beat(self.beats);
+        if beat.refresh {
             self.refresh_displays(false);
+        }
+        if self.beats.is_multiple_of(2) {
             self.reload_config_if_changed();
         }
         if self.beats.is_multiple_of(replica::PRUNE_INTERVAL.as_secs()) {
@@ -512,9 +518,11 @@ impl App {
         }
         // Also while paused or disconnected: nothing is guarded then, but a correction whose removal
         // failed is retried until it is gone.
-        let restored = self.corrector.verify_and_restore();
-        if restored > 0 {
-            tracing::info!(restored, "re-applied gamma ramps something else overwrote");
+        if beat.guard {
+            let restored = self.corrector.verify_and_restore();
+            if restored > 0 {
+                tracing::info!(restored, "re-applied gamma ramps something else overwrote");
+            }
         }
         self.drain_work();
         self.update_tick();

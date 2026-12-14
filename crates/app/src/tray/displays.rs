@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use autogamma_display::{DisplayId, active_displays};
+use autogamma_display::{Display, DisplayId, active_displays};
 use windows::Win32::UI::WindowsAndMessaging::SetTimer;
 
 use super::settle::{self, DisplayEvent};
@@ -75,10 +75,40 @@ impl App {
 
     /// Notes a display event and (re)starts the wait for the displays to settle.
     pub(super) fn display_event(&mut self, event: DisplayEvent) {
-        self.settle.note(event);
-        let wait = u32::try_from(settle::SETTLE.as_millis()).unwrap_or(u32::MAX);
-        // SAFETY: our window.
-        unsafe { SetTimer(Some(self.hwnd), TIMER_DISPLAYS, wait, None) };
+        if self.settle.note(event, Instant::now()) {
+            let wait = u32::try_from(settle::SETTLE.as_millis()).unwrap_or(u32::MAX);
+            // SAFETY: our window.
+            unsafe { SetTimer(Some(self.hwnd), TIMER_DISPLAYS, wait, None) };
+        }
+    }
+
+    /// Takes the correction off every managed display that has just left HDR, without waiting for
+    /// the displays to settle: a correction made for a PQ signal wrecks an SDR one. The settled
+    /// refresh does the rest. Each cached entry is marked SDR, so `managed` stays what the cache
+    /// implies and HDR coming back before then still reads as a change.
+    pub(super) fn release_displays_leaving_hdr(&mut self) {
+        let fresh = match active_displays() {
+            Ok(fresh) => fresh,
+            Err(e) => {
+                tracing::debug!("enumerating displays: {e}");
+                return;
+            }
+        };
+        let left: Vec<&Display> = left_hdr(&self.managed, &fresh).collect();
+        if left.is_empty() {
+            return;
+        }
+        for screen in left {
+            tracing::info!(display = screen.friendly_name, "HDR turned off; restoring identity");
+            if let Err(e) = self.corrector.release(screen) {
+                tracing::warn!(display = screen.friendly_name, "restoring identity: {e}");
+            }
+            self.managed.retain(|id| *id != screen.id);
+            if let Some(cached) = self.displays.iter_mut().find(|d| d.id == screen.id) {
+                cached.hdr = false;
+            }
+        }
+        self.evaluate();
     }
 
     /// The displays have settled after a display event: re-read them, and after a wake, unlock or
@@ -152,5 +182,38 @@ impl App {
                 tracing::warn!(display = screen.friendly_name, "restoring identity: {e}");
             }
         }
+    }
+}
+
+/// The managed displays that `fresh` shows out of HDR.
+fn left_hdr<'a>(managed: &[DisplayId], fresh: &'a [Display]) -> impl Iterator<Item = &'a Display> {
+    fresh.iter().filter(|display| !display.hdr && managed.contains(&display.id))
+}
+
+#[cfg(test)]
+mod tests {
+    use autogamma_display::{GpuVendor, Rect};
+
+    use super::*;
+
+    fn display(name: &str, hdr: bool) -> Display {
+        Display {
+            id: DisplayId(format!(r"\\?\DISPLAY#{name}")),
+            gdi_name: format!(r"\\.\{name}"),
+            friendly_name: name.to_owned(),
+            hmonitor: 1,
+            rect: Rect::default(),
+            hdr,
+            sdr_white_nits: 203.0,
+            gpu: GpuVendor::Nvidia,
+        }
+    }
+
+    #[test]
+    fn only_managed_displays_that_left_hdr_are_released() {
+        let fresh = [display("A", false), display("B", true), display("C", false)];
+        let managed = [fresh[0].id.clone(), fresh[1].id.clone()];
+        let left: Vec<&str> = left_hdr(&managed, &fresh).map(|d| d.friendly_name.as_str()).collect();
+        assert_eq!(left, ["A"], "C was never managed, B is still HDR");
     }
 }
