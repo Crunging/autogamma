@@ -12,6 +12,10 @@ use crate::{
     SwapChainDesc, SwapChainKey,
 };
 
+/// How recently a swapchain must have presented to count as on screen. Stream compaction forwards
+/// presents about once a second, so this stays comfortably above that.
+pub const ACTIVITY_WINDOW: Duration = Duration::from_secs(3);
+
 /// Whether a swapchain's whole life was observed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum History {
@@ -84,9 +88,10 @@ impl SwapChain {
         (self.desc.width, self.desc.height)
     }
 
+    /// Whether it counts as on screen at `now`: it presented within [`ACTIVITY_WINDOW`].
     #[must_use]
-    pub fn presented_within(&self, now: MonoTime, window: Duration) -> bool {
-        self.last_present.is_some_and(|t| now.saturating_since(t) <= window)
+    pub fn presenting_at(&self, now: MonoTime) -> bool {
+        self.last_present.is_some_and(|t| now.saturating_since(t) <= ACTIVITY_WINDOW)
     }
 }
 
@@ -134,7 +139,7 @@ pub struct DwmWindowLink {
 pub enum Effect {
     /// Nothing tracked was affected (e.g. destroying a swapchain we never saw).
     Ignored,
-    /// Only liveness moved: another present, the same DWM attributes again.
+    /// Only liveness moved: another present by a swapchain still on screen, the same DWM attributes again.
     Refreshed,
     /// Something a verdict can depend on changed.
     Changed,
@@ -214,11 +219,12 @@ impl PresentationState {
             }
             Observation::Presented { key } => {
                 let (sc, inserted) = self.swapchain_or_placeholder(key, t);
-                // Going from idle to presenting changes which swapchains count as on screen.
-                let was_active = sc.last_present.is_some();
+                // Going from idle to presenting changes which swapchains count as on screen: the first
+                // present, and the first after a gap the resolver already counted as idle.
+                let was_presenting = sc.presenting_at(t);
                 sc.last_present = Some(t);
                 sc.presents += 1;
-                Effect::changed_if(inserted || !was_active)
+                Effect::changed_if(inserted || !was_presenting)
             }
             Observation::DwmSurface { surface, format, color_space } => {
                 let fresh = DwmSurface { luid: surface, format, color_space, last_seen: t };
@@ -401,6 +407,24 @@ mod tests {
             apply(&mut s, T0, Observation::SwapChainDestroyed { key: SwapChainKey::new(1, 1) }),
             Effect::Ignored
         );
+    }
+
+    #[test]
+    fn a_present_after_an_idle_gap_is_a_change() {
+        let mut s = PresentationState::new();
+        apply(&mut s, T0, created(Format::B8G8R8A8_UNORM, false));
+        let mut present = |t| apply(&mut s, t, Observation::Presented { key: KEY });
+        assert_eq!(present(at(1)), Effect::Changed);
+        // Firefox presents a covered, playing video about once a second.
+        for secs in 2..10 {
+            assert_eq!(present(at(secs)), Effect::Refreshed);
+        }
+        // A gap of exactly the window never left the swapchain idle; a longer one did.
+        let edge = at(9) + ACTIVITY_WINDOW;
+        assert_eq!(present(edge), Effect::Refreshed);
+        let resumed = edge + ACTIVITY_WINDOW + Duration::from_millis(1);
+        assert_eq!(present(resumed), Effect::Changed);
+        assert_eq!(present(resumed + Duration::from_millis(16)), Effect::Refreshed);
     }
 
     #[test]
