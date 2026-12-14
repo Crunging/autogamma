@@ -1,5 +1,6 @@
 //! Terminal front end: diagnostics and setup with console output.
 
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -35,6 +36,9 @@ enum Command {
         /// Stop after this many seconds.
         #[arg(long)]
         seconds: Option<u64>,
+        /// Also save every message from the service to this file (the pipe's own framing), for replay.
+        #[arg(long)]
+        record: Option<PathBuf>,
     },
     /// List displays with their HDR state and SDR white level.
     Displays,
@@ -47,8 +51,8 @@ fn main() -> ExitCode {
         Command::Probe { apply, heartbeat } => {
             probe::run(ProbeOptions { apply, heartbeat: Duration::from_secs(heartbeat.max(1)) })
         }
-        Command::Inspect { exe, seconds } => {
-            inspect::run(&InspectOptions { exe, duration: seconds.map(Duration::from_secs) })
+        Command::Inspect { exe, seconds, record } => {
+            inspect::run(&InspectOptions { exe, duration: seconds.map(Duration::from_secs), record })
         }
         Command::Displays => list_displays(),
     };
