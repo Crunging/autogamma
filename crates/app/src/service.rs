@@ -8,6 +8,7 @@ use std::ffi::OsString;
 use std::sync::mpsc;
 use std::time::Duration;
 
+use autogamma_etw::ConsumerFailure;
 use windows_service::service::{
     ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState, ServiceStatus, ServiceType,
 };
@@ -24,6 +25,15 @@ pub const DESCRIPTION: &str = "Watches which apps present HDR or SDR (via ETW, l
 
 /// Exit code reported to the SCM when startup fails, so its failure actions (restart) kick in.
 const STARTUP_FAILED: u32 = 1;
+/// Exit code reported when detection stops working while running, for the same reason. Carrying on
+/// would leave the tray trusting a frozen picture of the desktop.
+const DETECTOR_FAILED: u32 = 2;
+
+/// Why the service stops.
+enum Stop {
+    Requested,
+    DetectorFailed(String),
+}
 
 define_windows_service!(ffi_service_main, service_main);
 
@@ -40,9 +50,10 @@ fn service_main(_arguments: Vec<OsString>) {
 
 fn run_service() -> anyhow::Result<()> {
     let (stop_tx, stop_rx) = mpsc::channel();
+    let failed_tx = stop_tx.clone();
     let handler = move |control| match control {
         ServiceControl::Stop | ServiceControl::Shutdown | ServiceControl::Preshutdown => {
-            let _ = stop_tx.send(());
+            let _ = stop_tx.send(Stop::Requested);
             ServiceControlHandlerResult::NoError
         }
         ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
@@ -51,7 +62,10 @@ fn run_service() -> anyhow::Result<()> {
     let status = service_control_handler::register(SERVICE_NAME, handler)?;
     report(status, ServiceState::StartPending, 0, Duration::from_secs(15))?;
 
-    let started = Pump::start(SERVICE_SESSION)
+    let on_failure = move |failure: ConsumerFailure| {
+        let _ = failed_tx.send(Stop::DetectorFailed(failure.to_string()));
+    };
+    let started = Pump::start(SERVICE_SESSION, on_failure)
         .map_err(anyhow::Error::from)
         .and_then(|pump| Ok((PipeServer::start(pump.hub().clone(), crate::VERSION)?, pump)));
     let (server, pump) = match started {
@@ -65,11 +79,17 @@ fn run_service() -> anyhow::Result<()> {
     report(status, ServiceState::Running, 0, Duration::ZERO)?;
     tracing::info!(version = crate::VERSION, "service running");
 
-    let _ = stop_rx.recv();
+    let exit = match stop_rx.recv() {
+        Ok(Stop::DetectorFailed(reason)) => {
+            tracing::error!("detection failed ({reason}); stopping so Windows restarts the service");
+            DETECTOR_FAILED
+        }
+        Ok(Stop::Requested) | Err(_) => 0,
+    };
     report(status, ServiceState::StopPending, 0, Duration::from_secs(10))?;
     drop(server);
     drop(pump);
-    report(status, ServiceState::Stopped, 0, Duration::ZERO)?;
+    report(status, ServiceState::Stopped, exit, Duration::ZERO)?;
     tracing::info!("service stopped");
     Ok(())
 }

@@ -82,7 +82,10 @@ impl Probe {
         );
         print_displays(&displays, &managed);
 
-        let pump = Pump::start(PROBE_SESSION).context("starting the ETW session")?;
+        let pump = Pump::start(PROBE_SESSION, |failure| {
+            eprintln!("ETW stopped delivering events ({failure}); restart the probe.");
+        })
+        .context("starting the ETW session")?;
         let rx = pump.subscribe();
         println!("ETW session '{PROBE_SESSION}' running; rundown requested.\n");
         Ok(Self {

@@ -3,7 +3,8 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use autogamma_core::protocol::ProtocolError;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -13,6 +14,10 @@ use crate::desktop::window_owner;
 use crate::install::{ServiceAvailability, service_availability};
 use crate::pipe::{Link, LinkError};
 use crate::replica::Replica;
+
+/// The service sends health every few seconds however quiet the desktop is, so this much silence on
+/// an open connection means it hung.
+pub(super) const SILENCE_LIMIT: Duration = Duration::from_secs(20);
 
 /// Where the connection stands, for the icon, tooltip and menu.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -38,6 +43,8 @@ pub(super) struct Shared {
     status: Mutex<LinkStatus>,
     /// Set while a state notification is queued, so a burst of events posts one message.
     state_posted: AtomicBool,
+    /// When the service was last heard from, or a connection attempt began. `None` between attempts.
+    heard: Mutex<Option<Instant>>,
 }
 
 impl Shared {
@@ -47,6 +54,7 @@ impl Shared {
             replica: Mutex::new(Replica::new()),
             status: Mutex::new(LinkStatus::Connecting),
             state_posted: AtomicBool::new(false),
+            heard: Mutex::new(None),
         })
     }
 
@@ -62,6 +70,21 @@ impl Shared {
     /// The UI thread calls this when it handles the state message, re-arming the next post.
     pub(super) fn state_seen(&self) {
         self.state_posted.store(false, Ordering::Release);
+    }
+
+    /// Whether an open connection (or an attempt) has gone [`SILENCE_LIMIT`] without a word. Each
+    /// `true` restarts the count, so a hang is reported once per limit.
+    pub(super) fn gone_silent(&self, now: Instant) -> bool {
+        let mut heard = self.heard.lock().unwrap_or_else(PoisonError::into_inner);
+        let silent = heard.is_some_and(|at| now.saturating_duration_since(at) > SILENCE_LIMIT);
+        if silent {
+            *heard = Some(now);
+        }
+        silent
+    }
+
+    fn set_heard(&self, at: Option<Instant>) {
+        *self.heard.lock().unwrap_or_else(PoisonError::into_inner) = at;
     }
 }
 
@@ -82,16 +105,22 @@ impl Notify {
     }
 }
 
-/// Starts the link thread. It runs for the life of the process.
-pub(super) fn spawn(shared: Arc<Shared>, notify: Notify) -> std::io::Result<()> {
-    std::thread::Builder::new().name("service-link".into()).spawn(move || run(&shared, notify))?;
-    Ok(())
+/// Starts the link thread. It runs for the life of the process. Cancelling its synchronous I/O (when
+/// [`Shared::gone_silent`]) drops the connection, and it reconnects.
+pub(super) fn spawn(shared: Arc<Shared>, notify: Notify) -> std::io::Result<JoinHandle<()>> {
+    std::thread::Builder::new().name("service-link".into()).spawn(move || run(&shared, notify))
 }
 
 fn run(shared: &Shared, notify: Notify) {
     let mut backoff = Duration::from_millis(500);
     loop {
-        match Link::connect() {
+        // A connection attempt that hangs counts as silence too.
+        shared.set_heard(Some(Instant::now()));
+        let connected = Link::connect();
+        if connected.is_err() {
+            shared.set_heard(None);
+        }
+        match connected {
             Ok(mut link) => {
                 backoff = Duration::from_millis(500);
                 tracing::info!(service = %link.service_version, "connected to the service");
@@ -101,6 +130,7 @@ fn run(shared: &Shared, notify: Notify) {
                     LinkStatus::Connected { service_version: link.service_version.clone() },
                 );
                 let ended = pump(shared, notify, &mut link);
+                shared.set_heard(None);
                 tracing::warn!("service connection lost: {ended}");
                 shared.replica().reset();
                 set_status(shared, notify, LinkStatus::Connecting);
@@ -133,6 +163,7 @@ fn pump(shared: &Shared, notify: Notify, link: &mut Link) -> ProtocolError {
             Ok(message) => message,
             Err(e) => return e,
         };
+        shared.set_heard(Some(Instant::now()));
         let changed = shared.replica().apply(message, window_owner);
         if changed && !shared.state_posted.swap(true, Ordering::AcqRel) {
             notify.post(notify.state_changed);
@@ -146,5 +177,24 @@ fn set_status(shared: &Shared, notify: Notify, status: LinkStatus) {
         *current = status;
         drop(current);
         notify.post(notify.status_changed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn silence_counts_only_on_an_open_connection_and_is_reported_once_per_limit() {
+        let shared = Shared::new();
+        let start = Instant::now();
+        assert!(!shared.gone_silent(start + Duration::from_secs(60)), "not connected");
+
+        shared.set_heard(Some(start));
+        assert!(!shared.gone_silent(start + SILENCE_LIMIT));
+        let late = start + SILENCE_LIMIT + Duration::from_secs(1);
+        assert!(shared.gone_silent(late));
+        assert!(!shared.gone_silent(late + Duration::from_secs(1)), "count restarted");
+        assert!(shared.gone_silent(late + SILENCE_LIMIT + Duration::from_secs(1)));
     }
 }
