@@ -1,0 +1,1326 @@
+# Brave, maximized, beside a second Brave window on an SDR display: an SDR YouTube video with RTX Video HDR (play, pause twice, seek, theater, fullscreen, navigate away), hover previews, then an HDR YouTube video drawn into the page.
+# Reduced by `cargo xtask replay-fixture`; ids are synthetic, times in ms from the capture's first event.
+window 3440x1438
+peer 1920x1078
+-2593330 create 1 87 1770x1052 flags=0x0 complete
+-2593330 color-space 1 0
+-71481 present 1
+-1039722 create 2 87 1920x1078 flags=0x0 complete
+-1039722 color-space 2 0
+-10752 present 2
+events
+962 present 2
+14838 present 1
+15089 present 2
+16101 present 2
+17157 present 2
+18215 present 2
+18342 create 3 87 640x23 flags=0x0 complete
+18342 color-space 3 0
+18342 present 3
+19257 present 2
+19897 create 4 87 262x142 flags=0x0 complete
+19897 color-space 4 0
+19897 present 4
+20311 present 2
+21113 present 4
+21265 create 5 87 262x142 flags=0x0 complete
+21265 color-space 5 0
+21265 present 5
+21281 destroy 4
+21284 create 4 87 262x142 flags=0x0 complete
+21284 color-space 4 0
+21284 present 4
+21297 destroy 5
+21315 present 2
+21491 destroy 4
+22330 present 2
+23388 present 2
+24430 present 2
+25485 present 2
+26542 present 2
+27581 present 2
+28419 destroy 3
+28638 present 2
+29690 present 2
+30731 present 2
+31493 present 1
+31787 present 2
+32506 present 1
+32520 create 3 10 1770x1052 flags=0x0 complete
+32520 color-space 3 1
+32521 present 3
+32522 destroy 1
+32843 present 2
+33522 present 3
+33884 present 2
+34523 present 3
+34937 present 2
+35526 present 3
+35878 create 1 87 1770x1052 flags=0x0 complete
+35878 color-space 1 0
+35878 present 1
+35880 destroy 3
+35994 present 2
+36909 present 1
+37032 present 2
+37934 present 1
+38089 present 2
+38788 create 3 87 430x23 flags=0x0 complete
+38788 color-space 3 0
+38788 present 3
+38935 present 1
+39145 present 2
+40170 present 1
+40186 present 2
+41241 present 2
+41870 present 1
+41940 create 4 87 430x23 flags=0x0 complete
+41940 color-space 4 0
+41940 present 4
+41943 destroy 3
+41985 create 3 87 1024x23 flags=0x0 complete
+41985 color-space 3 0
+41985 present 3
+41989 destroy 4
+42173 create 4 87 1024x23 flags=0x0 complete
+42173 color-space 4 0
+42174 present 4
+42176 destroy 3
+42282 present 2
+43337 present 2
+44192 present 1
+44338 present 2
+45373 present 2
+45409 present 1
+46413 present 2
+47469 present 2
+48524 present 2
+48832 present 1
+49563 present 2
+49567 create 3 87 3840x1792 flags=0x0 complete
+49567 color-space 3 0
+49567 present 3
+49593 destroy 1
+50618 present 2
+50706 create 1 87 3440x1438 flags=0x0 complete
+50706 color-space 1 0
+50706 present 1
+50708 destroy 3
+50983 create 3 87 3440x1438 flags=0x0 complete
+50983 color-space 3 0
+50983 present 3
+50999 destroy 1
+51672 present 2
+52124 create 1 87 1770x1052 flags=0x0 complete
+52125 color-space 1 0
+52125 present 1
+52154 destroy 3
+52433 destroy 4
+52712 present 2
+53376 create 3 87 640x23 flags=0x0 complete
+53376 color-space 3 0
+53376 present 3
+53766 present 2
+54820 present 2
+54991 present 1
+55624 create 4 87 3840x1792 flags=0x0 complete
+55624 color-space 4 0
+55624 present 4
+55644 destroy 1
+55873 present 2
+56912 present 2
+57966 present 2
+58757 create 1 87 3440x1438 flags=0x0 complete
+58757 color-space 1 0
+58758 present 1
+58763 destroy 4
+59020 present 2
+59121 create 4 103 2052x1154 flags=0x300 complete
+59121 color-space 4 8
+59121 present 4
+59142 destroy 1
+59144 create 1 24 2052x1154 flags=0x100 complete
+59144 color-space 1 12
+59144 present 1
+59145 destroy 4
+60074 present 2
+60146 present 1
+60429 destroy 1
+60701 create 1 87 3440x1438 flags=0x0 complete
+60701 color-space 1 0
+60701 present 1
+60728 create 4 103 1840x1036 flags=0x300 complete
+60728 color-space 4 8
+60728 present 4
+60734 destroy 1
+60735 create 1 24 1840x1036 flags=0x100 complete
+60735 color-space 1 12
+60735 present 1
+60736 destroy 4
+60745 create 4 87 281x23 flags=0x0 complete
+60745 color-space 4 0
+60745 present 4
+61115 present 2
+61745 present 1
+62173 present 2
+62745 present 1
+63214 present 2
+63579 destroy 3
+63779 present 1
+64271 present 2
+64780 present 1
+65313 present 2
+65812 present 1
+66368 present 2
+66846 present 1
+67425 present 2
+67846 present 1
+68467 present 2
+68846 present 1
+69521 present 2
+69846 present 1
+70563 present 2
+70813 destroy 4
+70846 present 1
+71619 present 2
+71846 present 1
+72675 present 2
+72846 present 1
+73714 present 2
+73846 present 1
+74769 present 2
+74846 present 1
+75815 present 2
+75847 present 1
+76847 present 1
+76868 present 2
+77880 present 1
+77924 present 2
+78880 present 1
+78965 present 2
+79880 present 1
+80022 present 2
+80880 present 1
+81061 present 2
+81881 present 1
+82117 present 2
+82881 present 1
+83173 present 2
+83333 destroy 1
+83341 create 3 103 1840x1036 flags=0x300 complete
+83341 color-space 3 8
+83341 present 3
+83345 create 1 24 1840x1036 flags=0x100 complete
+83345 color-space 1 12
+83345 present 1
+83347 destroy 3
+84213 present 2
+84348 present 1
+85271 present 2
+85666 destroy 1
+85670 create 3 103 1840x1036 flags=0x300 complete
+85670 color-space 3 8
+85670 present 3
+85691 create 1 24 1840x1036 flags=0x100 complete
+85691 color-space 1 12
+85691 present 1
+85693 destroy 3
+86312 present 2
+87369 present 2
+88411 present 2
+89466 present 2
+90511 present 2
+91564 present 2
+92621 present 2
+93661 present 2
+94720 present 2
+95771 present 2
+96284 destroy 1
+96289 create 3 103 1840x1036 flags=0x300 complete
+96289 color-space 3 8
+96289 present 3
+96292 create 1 24 1840x1036 flags=0x100 complete
+96293 color-space 1 12
+96293 present 1
+96295 destroy 3
+96809 present 2
+96892 destroy 1
+96897 create 3 103 1840x1036 flags=0x300 complete
+96897 color-space 3 8
+96897 present 3
+96901 create 1 24 1840x1036 flags=0x100 complete
+96901 color-space 1 12
+96901 present 1
+96905 destroy 3
+97865 present 2
+97920 present 1
+98920 present 1
+98921 present 2
+99954 present 1
+99962 present 2
+100987 present 1
+101014 present 2
+101987 present 1
+102071 present 2
+102987 present 1
+103111 present 2
+103987 present 1
+104166 present 2
+104987 present 1
+105224 present 2
+105987 present 1
+106264 present 2
+106987 present 1
+107319 present 2
+107988 present 1
+108107 destroy 1
+108351 create 3 87 3440x1438 flags=0x0 complete
+108351 color-space 3 0
+108352 present 3
+108374 present 2
+108439 create 1 103 1840x1036 flags=0x300 complete
+108439 color-space 1 8
+108439 present 1
+108455 destroy 3
+108455 create 4 24 1840x1036 flags=0x100 complete
+108455 color-space 4 12
+108455 present 4
+108457 destroy 1
+109176 destroy 4
+109186 create 3 103 1840x1036 flags=0x300 complete
+109186 color-space 3 8
+109186 present 3
+109189 create 1 24 1840x1036 flags=0x100 complete
+109189 color-space 1 12
+109189 present 1
+109191 destroy 3
+109414 present 2
+110470 present 2
+111510 present 2
+112566 present 2
+113620 present 2
+114664 present 2
+115716 present 2
+116773 present 2
+117815 present 2
+118873 present 2
+119675 destroy 1
+119679 create 3 103 1840x1036 flags=0x300 complete
+119679 color-space 3 8
+119680 present 3
+119683 create 1 24 1840x1036 flags=0x100 complete
+119683 color-space 1 12
+119683 present 1
+119687 destroy 3
+119911 present 2
+120109 destroy 1
+120160 create 3 103 1840x1036 flags=0x300 complete
+120160 color-space 3 8
+120160 present 3
+120164 create 1 24 1840x1036 flags=0x100 complete
+120164 color-space 1 12
+120164 present 1
+120166 destroy 3
+120966 present 2
+121177 present 1
+122023 present 2
+122177 present 1
+123062 present 2
+123177 present 1
+124118 present 2
+124177 present 1
+125175 present 2
+125177 present 1
+126177 present 1
+126214 present 2
+127177 present 1
+127272 present 2
+128177 present 1
+128312 present 2
+129177 present 1
+129368 present 2
+129668 destroy 1
+129672 create 3 103 1840x1036 flags=0x300 complete
+129672 color-space 3 8
+129672 present 3
+129676 create 1 24 1840x1036 flags=0x100 complete
+129676 color-space 1 12
+129676 present 1
+129679 destroy 3
+130423 present 2
+130633 destroy 1
+130643 create 3 103 1840x1036 flags=0x300 complete
+130643 color-space 3 8
+130643 present 3
+130648 create 1 24 1840x1036 flags=0x100 complete
+130648 color-space 1 12
+130648 present 1
+130650 destroy 3
+131462 present 2
+132517 present 2
+133573 present 2
+134613 present 2
+135669 present 2
+136712 present 2
+137766 present 2
+138822 present 2
+138836 destroy 1
+138864 create 3 103 1840x1036 flags=0x300 complete
+138864 color-space 3 8
+138864 present 3
+138870 create 1 24 1840x1036 flags=0x100 complete
+138870 color-space 1 12
+138871 present 1
+138873 destroy 3
+139455 destroy 1
+139534 create 3 103 1840x1036 flags=0x300 complete
+139534 color-space 3 8
+139534 present 3
+139541 create 1 24 1840x1036 flags=0x100 complete
+139541 color-space 1 12
+139541 present 1
+139545 destroy 3
+139863 present 2
+140562 present 1
+140918 present 2
+141562 present 1
+141973 present 2
+142562 present 1
+143013 present 2
+143562 present 1
+144070 present 2
+144596 present 1
+145110 present 2
+145629 present 1
+146166 present 2
+146629 present 1
+147221 present 2
+147629 present 1
+148263 present 2
+148663 present 1
+149316 present 2
+149663 present 1
+150371 present 2
+150664 present 1
+151004 destroy 1
+151248 create 3 87 3440x1438 flags=0x0 complete
+151248 color-space 3 0
+151248 present 3
+151253 create 1 103 1840x1036 flags=0x300 complete
+151253 color-space 1 8
+151253 present 1
+151263 destroy 3
+151266 create 3 24 1840x1036 flags=0x100 complete
+151266 color-space 3 12
+151266 present 3
+151269 destroy 1
+151425 present 2
+151639 destroy 3
+151882 create 3 87 3440x1438 flags=0x0 complete
+151882 color-space 3 0
+151882 present 3
+151988 create 1 103 1840x1036 flags=0x300 complete
+151988 color-space 1 8
+151988 present 1
+151995 destroy 3
+151999 create 3 24 1840x1036 flags=0x100 complete
+151999 color-space 3 12
+151999 present 3
+152004 destroy 1
+152465 present 2
+153013 present 3
+153522 present 2
+154013 present 3
+154562 present 2
+155013 present 3
+155618 present 2
+156014 present 3
+156673 present 2
+157014 present 3
+157714 present 2
+158014 present 3
+158770 present 2
+159014 present 3
+159810 present 2
+160015 present 3
+160427 destroy 3
+160670 create 3 87 3440x1438 flags=0x0 complete
+160670 color-space 3 0
+160670 present 3
+160709 create 1 103 1840x1036 flags=0x300 complete
+160709 color-space 1 8
+160709 present 1
+160712 destroy 3
+160713 create 3 24 1840x1036 flags=0x100 complete
+160713 color-space 3 12
+160716 destroy 1
+160803 destroy 3
+160870 present 2
+161050 create 3 87 3440x1438 flags=0x0 complete
+161050 color-space 3 0
+161136 create 1 103 1840x1036 flags=0x300 complete
+161136 color-space 1 8
+161136 present 1
+161141 destroy 3
+161143 create 3 24 1840x1036 flags=0x100 complete
+161143 color-space 3 12
+161143 present 3
+161143 destroy 1
+161920 present 2
+162147 present 3
+162975 present 2
+163148 present 3
+164017 present 2
+164148 present 3
+165071 present 2
+165148 present 3
+166111 present 2
+166148 present 3
+167168 present 2
+167181 present 3
+168184 present 3
+168209 present 2
+168234 destroy 3
+168237 create 3 103 1840x1036 flags=0x300 complete
+168237 color-space 3 8
+168237 present 3
+168241 create 1 24 1840x1036 flags=0x100 complete
+168241 color-space 1 12
+168241 present 1
+168242 destroy 3
+169158 destroy 1
+169265 present 2
+169404 create 3 87 3440x1438 flags=0x0 complete
+169404 color-space 3 0
+169404 present 3
+169410 create 1 103 1840x1036 flags=0x300 complete
+169410 color-space 1 8
+169410 present 1
+169416 destroy 3
+169417 create 3 24 1840x1036 flags=0x100 complete
+169417 color-space 3 12
+169417 present 3
+169419 destroy 1
+170183 destroy 3
+170192 create 3 103 1840x1036 flags=0x300 complete
+170192 color-space 3 8
+170192 present 3
+170196 create 1 24 1840x1036 flags=0x100 complete
+170196 color-space 1 12
+170196 present 1
+170197 destroy 3
+170320 present 2
+170479 destroy 1
+170725 create 3 87 3440x1438 flags=0x0 complete
+170725 color-space 3 0
+170726 present 3
+170735 create 1 103 1840x1036 flags=0x300 complete
+170735 color-space 1 8
+170735 present 1
+170739 destroy 3
+170751 create 3 24 1840x1036 flags=0x100 complete
+170751 color-space 3 12
+170753 destroy 1
+170882 destroy 3
+171125 create 3 87 3440x1438 flags=0x0 complete
+171125 color-space 3 0
+171126 present 3
+171130 create 1 103 1840x1036 flags=0x300 complete
+171130 color-space 1 8
+171130 present 1
+171149 destroy 3
+171149 create 4 24 1840x1036 flags=0x100 complete
+171149 color-space 4 12
+171149 present 4
+171151 destroy 1
+171361 present 2
+172151 present 4
+172417 present 2
+172998 destroy 4
+173251 create 3 103 1840x1036 flags=0x300 complete
+173251 color-space 3 8
+173251 present 3
+173270 create 1 24 1840x1036 flags=0x100 complete
+173270 color-space 1 12
+173270 present 1
+173271 destroy 3
+173473 present 2
+174230 destroy 1
+174481 create 3 103 1840x1036 flags=0x300 complete
+174481 color-space 3 8
+174481 present 3
+174504 create 1 24 1840x1036 flags=0x100 complete
+174504 color-space 1 12
+174504 present 1
+174505 destroy 3
+174512 present 2
+175359 destroy 1
+175568 present 2
+175614 create 3 103 1840x1036 flags=0x300 complete
+175614 color-space 3 8
+175614 present 3
+175637 create 1 24 1840x1036 flags=0x100 complete
+175637 color-space 1 12
+175637 present 1
+175638 destroy 3
+176610 present 2
+176670 present 1
+177667 present 2
+177670 present 1
+178670 present 1
+178723 present 2
+179617 destroy 1
+179763 present 2
+179863 create 3 87 3440x1438 flags=0x0 complete
+179863 color-space 3 0
+179864 present 3
+179907 create 1 103 1840x1036 flags=0x300 complete
+179907 color-space 1 8
+179907 present 1
+179939 destroy 3
+179939 create 4 24 1840x1036 flags=0x100 complete
+179939 color-space 4 12
+179939 present 4
+179940 destroy 1
+180042 destroy 4
+180291 create 3 103 1840x1036 flags=0x300 complete
+180291 color-space 3 8
+180291 present 3
+180304 create 1 24 1840x1036 flags=0x100 complete
+180305 color-space 1 12
+180305 present 1
+180305 destroy 3
+180816 present 2
+180988 destroy 1
+181238 create 3 87 3440x1438 flags=0x0 complete
+181238 color-space 3 0
+181238 present 3
+181243 create 1 103 1840x1036 flags=0x300 complete
+181243 color-space 1 8
+181243 present 1
+181245 destroy 3
+181247 create 3 24 1840x1036 flags=0x100 complete
+181247 color-space 3 12
+181247 present 3
+181248 destroy 1
+181871 present 2
+182279 present 3
+182923 present 2
+183279 present 3
+183963 present 2
+184279 present 3
+185018 present 2
+185279 present 3
+186070 present 2
+186279 present 3
+186925 destroy 3
+187114 present 2
+187181 create 3 87 3440x1438 flags=0x0 complete
+187181 color-space 3 0
+187181 present 3
+187212 create 1 103 2052x1154 flags=0x300 complete
+187213 color-space 1 8
+187213 present 1
+187215 destroy 3
+187222 create 3 24 2052x1154 flags=0x100 complete
+187222 color-space 3 12
+187222 present 3
+187224 destroy 1
+188166 present 2
+188256 present 3
+189220 present 2
+189288 present 3
+190275 present 2
+190289 present 3
+191315 present 2
+191322 present 3
+192322 present 3
+192371 present 2
+193322 present 3
+193422 present 2
+194322 present 3
+194464 present 2
+195355 present 3
+195516 present 2
+196355 present 3
+196570 present 2
+197356 present 3
+197624 present 2
+198389 present 3
+198664 present 2
+199390 present 3
+199719 present 2
+200390 present 3
+200773 present 2
+201083 create 1 87 422x50 flags=0x0 complete
+201083 color-space 1 0
+201083 present 1
+201204 create 4 24 2560x1440 flags=0x100 complete
+201215 color-space 4 12
+201215 present 4
+201222 destroy 3
+201815 present 2
+202223 present 4
+202867 present 2
+203223 present 4
+203924 present 2
+204256 present 4
+204934 present 1
+204965 present 2
+205256 present 4
+206021 present 2
+206256 present 4
+207061 present 2
+207257 present 4
+208117 present 2
+208257 present 4
+209171 present 2
+209257 present 4
+210211 present 2
+210257 present 4
+211257 present 4
+211267 present 2
+212122 destroy 1
+212242 create 3 24 2052x1154 flags=0x100 complete
+212242 color-space 3 12
+212242 present 3
+212244 destroy 4
+212323 present 2
+213262 present 3
+213364 present 2
+213675 create 1 87 150x23 flags=0x0 complete
+213675 color-space 1 0
+213675 present 1
+214262 present 3
+214422 present 2
+215361 destroy 3
+215463 present 2
+216050 present 1
+216130 create 3 87 3440x1438 flags=0x0 complete
+216130 color-space 3 0
+216131 present 3
+216517 present 2
+217133 present 3
+217570 present 2
+218134 present 3
+218624 present 2
+219019 present 1
+219023 create 4 87 768x23 flags=0x0 complete
+219023 color-space 4 0
+219023 present 4
+219025 destroy 1
+219137 present 3
+219663 present 2
+219768 create 1 103 706x396 flags=0x300 complete
+219768 color-space 1 8
+219768 present 1
+219777 destroy 3
+219778 create 5 24 706x396 flags=0x100 complete
+219778 color-space 5 12
+219778 present 5
+219779 destroy 1
+220716 present 2
+220808 present 5
+221770 present 2
+221809 present 5
+222825 present 2
+222842 present 5
+223842 present 5
+223863 present 2
+224875 present 5
+224918 present 2
+225909 present 5
+225972 present 2
+226909 present 5
+227014 present 2
+227816 destroy 5
+228054 create 3 87 281x23 flags=0x0 complete
+228054 color-space 3 0
+228054 present 3
+228055 destroy 4
+228060 create 1 87 3440x1438 flags=0x0 complete
+228060 color-space 1 0
+228061 present 1
+228065 present 2
+229120 present 2
+230164 present 2
+231215 present 2
+232270 present 2
+233324 present 2
+234369 present 2
+235417 present 2
+236318 present 1
+236472 present 2
+236671 present 3
+237515 present 2
+238564 present 2
+238786 create 4 87 268x23 flags=0x0 complete
+238786 color-space 4 0
+238787 present 4
+238787 destroy 3
+238787 present 1
+239028 create 3 87 1024x23 flags=0x0 complete
+239028 color-space 3 0
+239029 present 3
+239029 destroy 4
+239617 present 2
+239789 present 1
+239962 create 4 103 706x396 flags=0x300 complete
+239962 color-space 4 8
+239962 present 4
+239973 destroy 1
+239998 create 1 24 706x396 flags=0x100 complete
+239998 color-space 1 12
+239998 present 1
+239998 destroy 4
+240670 present 2
+241035 present 1
+241725 present 2
+242035 present 1
+242764 present 2
+243035 present 1
+243818 present 2
+244036 present 1
+244872 present 2
+245036 present 1
+245911 present 2
+246036 present 1
+246966 present 2
+247036 present 1
+248020 present 2
+248036 present 1
+249036 present 1
+249062 present 2
+250036 present 1
+250115 present 2
+250459 present 3
+250481 destroy 1
+250725 create 1 87 3440x1438 flags=0x0 complete
+250725 color-space 1 0
+250726 present 1
+251169 present 2
+251509 create 4 103 706x396 flags=0x300 complete
+251509 color-space 4 8
+251509 present 4
+251510 destroy 1
+251521 create 1 24 706x396 flags=0x100 complete
+251521 color-space 1 12
+251521 present 1
+251521 destroy 4
+252223 present 2
+252553 present 1
+253263 present 2
+253553 present 1
+254316 present 2
+254587 present 1
+255369 present 2
+255587 present 1
+256423 present 2
+256620 present 1
+257463 present 2
+257620 present 1
+258517 present 2
+258620 present 1
+259572 present 2
+259621 present 1
+260613 present 2
+260621 present 1
+261654 present 1
+261665 present 2
+262214 destroy 1
+262219 present 3
+262458 create 1 87 3440x1438 flags=0x0 complete
+262458 color-space 1 0
+262458 present 1
+262718 present 2
+263771 present 2
+263918 present 1
+264813 present 2
+264972 present 1
+265863 present 2
+266034 present 1
+266918 present 2
+267046 present 1
+267973 present 2
+268060 present 1
+268550 present 3
+269014 present 2
+269063 present 1
+269730 create 4 10 3440x1438 flags=0x0 complete
+269730 color-space 4 1
+270398 present 4
+270400 destroy 1
+270402 present 2
+271402 present 4
+271464 present 2
+272405 present 4
+272519 present 2
+273418 present 4
+273575 present 2
+274418 present 4
+274615 present 2
+275435 present 4
+275669 present 2
+276435 present 4
+276722 present 2
+277435 present 4
+277760 present 2
+278436 present 4
+278818 present 2
+279452 present 4
+279519 destroy 3
+279873 present 2
+280452 present 4
+280916 present 2
+281452 present 4
+281966 present 2
+282469 present 4
+283021 present 2
+283469 present 4
+284060 present 2
+284469 present 4
+285118 present 2
+285469 present 4
+286161 present 2
+286469 present 4
+287216 present 2
+287470 present 4
+288272 present 2
+288470 present 4
+289313 present 2
+289470 present 4
+290371 present 2
+290470 present 4
+291412 present 2
+291470 present 4
+292466 present 2
+292470 present 4
+293470 present 4
+293520 present 2
+294470 present 4
+294562 present 2
+295470 present 4
+295613 present 2
+296471 present 4
+296669 present 2
+297471 present 4
+297711 present 2
+298475 present 4
+298767 present 2
+299574 present 4
+299824 present 2
+300664 present 4
+300864 present 2
+301918 present 2
+302973 present 2
+304012 present 2
+305066 present 2
+306121 present 2
+307162 present 2
+308220 present 2
+309274 present 2
+309338 present 4
+310314 present 2
+310340 present 4
+311347 present 4
+311368 present 2
+312348 present 4
+312424 present 2
+313364 present 4
+313465 present 2
+314368 present 4
+314523 present 2
+315369 present 4
+315561 present 2
+316385 present 4
+316618 present 2
+317385 present 4
+317676 present 2
+318390 present 4
+318715 present 2
+319390 present 4
+319771 present 2
+320390 present 4
+320813 present 2
+321390 present 4
+321869 present 2
+322390 present 4
+322922 present 2
+323394 present 4
+323962 present 2
+324394 present 4
+325020 present 2
+325395 present 4
+326063 present 2
+326395 present 4
+327118 present 2
+327400 present 4
+328158 present 2
+328404 present 4
+329216 present 2
+329573 present 4
+330272 present 2
+330574 present 4
+331313 present 2
+332369 present 2
+333411 present 2
+334468 present 2
+335523 present 2
+336564 present 2
+337619 present 2
+338660 present 2
+339716 present 2
+340770 present 2
+341034 present 4
+341824 present 2
+342035 present 4
+342865 present 2
+343038 present 4
+343923 present 2
+344043 present 4
+344964 present 2
+345043 present 4
+346021 present 2
+346059 present 4
+347059 present 4
+347064 present 2
+348060 present 4
+348119 present 2
+349064 present 4
+349161 present 2
+350064 present 4
+350216 present 2
+351064 present 4
+351273 present 2
+352081 present 4
+352312 present 2
+353086 present 4
+353367 present 2
+354089 present 4
+354419 present 2
+355105 present 4
+355475 present 2
+356106 present 4
+356514 present 2
+357107 present 4
+357570 present 2
+358111 present 4
+358611 present 2
+359123 present 4
+359663 present 2
+360123 present 4
+360718 present 2
+361127 present 4
+361772 present 2
+362128 present 4
+362811 present 2
+363136 present 4
+363867 present 2
+364908 present 2
+364931 present 4
+365963 present 2
+367018 present 2
+368073 present 2
+369085 present 4
+369113 present 2
+370169 present 2
+370266 present 4
+371222 present 2
+371276 present 4
+372262 present 2
+372291 present 4
+373291 present 4
+373318 present 2
+374294 present 4
+374373 present 2
+375296 present 4
+375415 present 2
+376296 present 4
+376471 present 2
+377296 present 4
+377512 present 2
+378296 present 4
+378566 present 2
+379296 present 4
+379620 present 2
+380297 present 4
+380674 present 2
+381301 present 4
+381713 present 2
+382301 present 4
+382768 present 2
+383305 present 4
+383823 present 2
+384310 present 4
+384863 present 2
+385314 present 4
+385920 present 2
+386316 present 4
+386975 present 2
+387326 present 4
+388017 present 2
+388327 present 4
+389073 present 2
+389327 present 4
+390114 present 2
+390327 present 4
+391168 present 2
+391343 present 4
+392224 present 2
+392344 present 4
+393264 present 2
+393344 present 4
+394319 present 2
+394344 present 4
+395348 present 4
+395374 present 2
+396352 present 4
+396415 present 2
+397353 present 4
+397468 present 2
+398356 present 4
+398508 present 2
+399365 present 4
+399567 present 2
+400365 present 4
+400622 present 2
+401365 present 4
+401661 present 2
+402365 present 4
+402718 present 2
+403382 present 4
+403772 present 2
+404382 present 4
+404812 present 2
+405382 present 4
+405868 present 2
+406383 present 4
+406923 present 2
+407387 present 4
+407963 present 2
+408387 present 4
+409018 present 2
+409387 present 4
+410072 present 2
+410391 present 4
+411113 present 2
+411392 present 4
+412170 present 2
+412392 present 4
+413213 present 2
+413392 present 4
+414267 present 2
+414392 present 4
+415321 present 2
+415392 present 4
+416375 present 2
+416693 present 4
+416851 destroy 4
+417414 present 2
+418468 present 2
+419524 present 2
+420562 present 2
+421617 present 2
+422671 present 2
+423725 present 2
+424765 present 2
+425821 present 2
+426875 present 2
+427913 present 2
+428966 present 2
+430021 present 2
+431073 present 2
+432127 present 2
+433163 present 2
+434217 present 2
+435269 present 2
+436311 present 2
+437361 present 2
+438414 present 2
+439468 present 2
+440522 present 2
+441562 present 2
+442616 present 2
+443670 present 2
+444709 present 2
+445763 present 2
+446818 present 2
+447872 present 2
+448913 present 2
+449966 present 2
+451021 present 2
+452063 present 2
+453116 present 2
+454173 present 2
+455215 present 2
+456273 present 2
+457315 present 2
+458373 present 2
+459416 present 2
+460465 present 2
+461514 present 2
+462563 present 2
+463615 present 2
+464676 present 2
+465724 present 2
+466778 present 2
+467814 present 2
+468871 present 2
+469915 present 2
+470966 present 2
+472021 present 2
+473062 present 2
+474115 present 2
+475168 present 2
+476221 present 2
+477266 present 2
+478315 present 2
+479364 present 2
+480415 present 2
+481462 present 2
+482510 present 2
+483569 present 2
+484615 present 2
+485670 present 2
+486716 present 2
+487775 present 2
+488820 present 2
+489873 present 2
+490917 present 2
+491983 present 2
+493024 present 2
+494072 present 2
+495120 present 2
+496183 present 2
+497222 present 2
+498292 present 2
+499319 present 2
+500374 present 2
+501424 present 2
+502461 present 2
+503466 present 2
+504495 present 2
+505556 present 2
+506600 present 2
+507649 present 2
+508697 present 2
+509756 present 2
+510791 present 2
+511853 present 2
+512904 present 2
+513947 present 2
+515000 present 2
+516052 present 2
+517099 present 2
+518162 present 2
+519194 present 2
+520252 present 2
+521301 present 2
+522345 present 2
+523397 present 2
+524445 present 2
+525495 present 2
+526538 present 2
+527605 present 2
+528640 present 2
+529689 present 2
+530747 present 2
+531795 present 2
+532844 present 2
+533907 present 2
+534955 present 2
+535994 present 2
+537040 present 2
+538096 present 2
+539156 present 2
+540197 present 2
+541242 present 2
+542301 present 2
+543345 present 2
+544398 present 2
+545448 present 2
+546493 present 2
+547543 present 2
+548611 present 2
+549649 present 2
+550695 present 2
+551751 present 2
+552802 present 2
+553851 present 2
+554892 present 2
+555949 present 2
+556992 present 2
+558046 present 2
+559104 present 2
+560146 present 2
+561201 present 2
+562252 present 2
+563293 present 2
+564348 present 2
+565402 present 2
+566451 present 2
+567501 present 2
+568554 present 2
+569608 present 2
+570639 present 2
+571705 present 2
+572749 present 2
+573796 present 2
+574851 present 2
+575907 present 2
+576950 present 2
+577992 present 2
+579045 present 2
+580098 present 2
+581150 present 2
+582207 present 2
+583253 present 2
+584296 present 2
+585345 present 2
+586405 present 2
+587454 present 2
+588492 present 2
+589546 present 2
+590601 present 2
+591642 present 2
+592694 present 2
+593748 present 2
+594801 present 2
+595843 present 2
+596894 present 2
+597948 present 2
+599002 present 2
+600043 present 2
+601095 present 2
+602151 present 2
+603205 present 2
+604249 present 2
+605298 present 2
+606352 present 2
+607394 present 2
+608445 present 2
+609500 present 2
+610554 present 2
+611594 present 2
+612647 present 2
+613702 present 2
+614741 present 2
+615796 present 2
+616850 present 2
+617889 present 2
+618944 present 2
+619998 present 2
+621038 present 2
+622092 present 2
+623147 present 2
+624201 present 2
+625247 present 2
+626294 present 2
+627349 present 2
+628403 present 2
+629442 present 2
+630497 present 2
+631552 present 2
+632590 present 2
+633644 present 2

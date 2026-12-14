@@ -1,10 +1,15 @@
-//! autogamma's release tooling, run as `cargo xtask <command>`.
+//! autogamma's developer tooling, run as `cargo xtask <command>`.
 //!
 //! - `keygen --secret-key <file>`: creates the release signing key once. Prints the public key to
 //!   compile into `autogamma_release::RELEASE_PUBLIC_KEY`; the secret file becomes the
 //!   `AUTOGAMMA_RELEASE_KEY` Actions secret and an offline backup, and nothing else.
 //! - `sign-release --dir <dist> [--tag vX.Y.Z]`: writes and signs the manifest for the binaries in
 //!   `<dist>`, then verifies the result exactly as an installed autogamma would.
+//! - `replay-fixture <capture> --window <hwnd> --gpu-pid <pid> --size WxH [--peer WxH]...`: reduces an
+//!   `autogamma-cli inspect --record` capture of one browser window to a sanitized replay test fixture
+//!   (see `replay_fixture`).
+
+mod replay_fixture;
 
 use std::fs;
 use std::io::Write as _;
@@ -21,7 +26,7 @@ const KEY_ENV: &str = "AUTOGAMMA_RELEASE_KEY";
 const UNTRUSTED_COMMENT: &str = "autogamma release signature";
 
 #[derive(Parser, Debug)]
-#[command(name = "cargo xtask", about = "autogamma release tooling")]
+#[command(name = "cargo xtask", about = "autogamma developer tooling")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -47,6 +52,38 @@ enum Command {
         #[arg(long)]
         secret_key: Option<PathBuf>,
     },
+    /// Reduce an `inspect --record` capture of one browser window to a replay test fixture.
+    ReplayFixture {
+        /// The capture file.
+        capture: PathBuf,
+        /// The browser window, as `inspect` prints it (`0x3309f4`).
+        #[arg(long, value_parser = parse_hwnd)]
+        window: u64,
+        /// The browser's GPU process, from the `sc=<pid>:...` lines `inspect` prints.
+        #[arg(long)]
+        gpu_pid: u32,
+        /// The window's client area, `WxH`.
+        #[arg(long, value_parser = parse_size)]
+        size: (u32, u32),
+        /// The client area of another on-screen window of the browser, `WxH`. Repeat for each.
+        #[arg(long, value_parser = parse_size)]
+        peer: Vec<(u32, u32)>,
+        /// What the capture shows, for the fixture's first line.
+        #[arg(long)]
+        note: String,
+        /// Where to write the fixture; standard output if omitted.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+}
+
+fn parse_hwnd(s: &str) -> Result<u64, String> {
+    u64::from_str_radix(s.trim_start_matches("0x"), 16).map_err(|e| e.to_string())
+}
+
+fn parse_size(s: &str) -> Result<(u32, u32), String> {
+    let (w, h) = s.split_once('x').ok_or("expected WxH")?;
+    Ok((w.parse().map_err(|e| format!("{e}"))?, h.parse().map_err(|e| format!("{e}"))?))
 }
 
 fn main() -> anyhow::Result<()> {
@@ -54,6 +91,22 @@ fn main() -> anyhow::Result<()> {
         Command::Keygen { secret_key } => keygen(&secret_key),
         Command::SignRelease { dir, tag, secret_key } => {
             sign_release(&dir, tag.as_deref(), secret_key.as_deref())
+        }
+        Command::ReplayFixture { capture, window, gpu_pid, size, peer, note, out } => {
+            let fixture = replay_fixture::run(&replay_fixture::Options {
+                capture: &capture,
+                window: autogamma_core::Hwnd(window),
+                gpu: autogamma_core::Pid(gpu_pid),
+                size,
+                peers: &peer,
+                note: &note,
+            })?;
+            match out {
+                Some(path) => {
+                    fs::write(&path, fixture).with_context(|| format!("writing {}", path.display()))
+                }
+                None => std::io::stdout().write_all(fixture.as_bytes()).context("writing the fixture"),
+            }
         }
     }
 }
