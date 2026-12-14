@@ -3,8 +3,11 @@
 use std::fmt;
 use std::ops::RangeInclusive;
 
-use super::transfer::clamp_finite;
-use super::{GammaTarget, RampDomain, hdr_correction_lut, sdr_signal_correction_lut};
+use super::transfer::{clamp_finite, pq_eotf, pq_inverse_eotf};
+use super::{
+    GammaTarget, MAX_SDR_WHITE_NITS, MIN_SDR_WHITE_NITS, RampDomain, hdr_correction_lut,
+    sdr_signal_correction_lut,
+};
 
 /// Entries per channel in a GDI hardware gamma ramp.
 pub const RAMP_SIZE: usize = 256;
@@ -18,6 +21,12 @@ pub const RAMP_MATCH_TOLERANCE: u16 = 512;
 /// Without the `GdiIcmGammaRange` registry unlock, Windows rejects any `SetDeviceGammaRamp`
 /// call in which some entry's high byte is more than this far from the entry's index.
 pub const GDI_ENVELOPE_HALF_RANGE: u8 = 128;
+
+/// How many SDR white levels [`GammaRamp::is_hdr_correction`] tries, evenly spaced in PQ signal
+/// from [`MIN_SDR_WHITE_NITS`] to [`MAX_SDR_WHITE_NITS`] (about 0.004 apart). Corrections change
+/// smoothly with the white level, and at this spacing one for any level in between is within
+/// 70 counts of a correction tried.
+const WHITE_GRID_POINTS: u16 = 85;
 
 /// A display's hardware gamma ramp: for each channel, the 16-bit output for each of 256 evenly
 /// spaced input levels.
@@ -79,6 +88,26 @@ impl GammaRamp {
     #[must_use]
     pub fn hdr_correction(target: GammaTarget, sdr_white_nits: f64, envelope: bool) -> Self {
         Self::from_lut(&hdr_correction_lut(target, sdr_white_nits), envelope)
+    }
+
+    /// Whether this is, within `tolerance` counts, a ramp [`GammaRamp::hdr_correction`] builds for
+    /// either target at any SDR white level Windows allows, with or without the envelope: a
+    /// correction of ours, even one an earlier run wrote at a white level since changed. Pass
+    /// [`RAMP_MATCH_TOLERANCE`]: white levels are tried on a grid, which uses up to 70 counts of
+    /// it, and a correction is thousands of counts from identity or a calibration curve.
+    ///
+    /// This builds up to 170 corrections (about 20 ms), so it is for a one-off check, not for
+    /// every read-back.
+    #[must_use]
+    pub fn is_hdr_correction(&self, tolerance: u16) -> bool {
+        white_grid().any(|white| {
+            [GammaTarget::Gamma22, GammaTarget::Gamma24].into_iter().any(|target| {
+                let lut = hdr_correction_lut(target, white);
+                [false, true]
+                    .into_iter()
+                    .any(|envelope| Self::from_lut(&lut, envelope).matches(self, tolerance))
+            })
+        })
     }
 
     /// The correction to `target` for a driver that applies ramps in `domain`, on a display
@@ -195,6 +224,13 @@ pub fn gdi_envelope(index: u8) -> RangeInclusive<u16> {
     let past_highest = u16::from(index) + u16::from(GDI_ENVELOPE_HALF_RANGE) + 1;
     let upper = past_highest.checked_mul(256).map_or(u16::MAX, |end| end - 1);
     lower..=upper
+}
+
+/// The SDR white levels [`GammaRamp::is_hdr_correction`] tries, in nits, lowest first.
+fn white_grid() -> impl Iterator<Item = f64> {
+    let (lowest, highest) = (pq_inverse_eotf(MIN_SDR_WHITE_NITS), pq_inverse_eotf(MAX_SDR_WHITE_NITS));
+    let last = f64::from(WHITE_GRID_POINTS - 1);
+    (0..WHITE_GRID_POINTS).map(move |point| pq_eotf(lowest + (highest - lowest) * f64::from(point) / last))
 }
 
 const fn identity_channel() -> [u16; RAMP_SIZE] {
@@ -355,6 +391,63 @@ mod tests {
                 assert!(raw.fits_gdi_envelope(), "{target} @ {white}");
                 assert_eq!(raw, GammaRamp::hdr_correction(target, white, true));
             }
+        }
+    }
+
+    #[test]
+    fn white_grid_spans_every_white_level_windows_allows() {
+        let whites: Vec<f64> = white_grid().collect();
+        assert!((whites[0] - MIN_SDR_WHITE_NITS).abs() < 1e-6, "{}", whites[0]);
+        assert!((whites[whites.len() - 1] - MAX_SDR_WHITE_NITS).abs() < 1e-6, "{}", whites[whites.len() - 1]);
+        assert!(whites.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+
+    #[test]
+    fn a_correction_between_two_grid_whites_is_close_to_one_of_them() {
+        let whites: Vec<f64> = white_grid().collect();
+        for target in [GammaTarget::Gamma22, GammaTarget::Gamma24] {
+            let mut worst = 0;
+            for pair in whites.windows(2) {
+                let between = pq_eotf(f64::midpoint(pq_inverse_eotf(pair[0]), pq_inverse_eotf(pair[1])));
+                let ramp = GammaRamp::hdr_correction(target, between, false);
+                let nearest = pair
+                    .iter()
+                    .map(|&white| ramp.max_abs_diff(&GammaRamp::hdr_correction(target, white, false)))
+                    .min()
+                    .unwrap_or(u16::MAX);
+                worst = worst.max(nearest);
+            }
+            assert!(worst <= 70, "{target}: {worst} counts between grid points");
+        }
+    }
+
+    #[test]
+    fn recognizes_our_corrections_at_any_white_level() {
+        for target in [GammaTarget::Gamma22, GammaTarget::Gamma24] {
+            for white in [MIN_SDR_WHITE_NITS, 97.3, 203.0, 311.7, 642.9, MAX_SDR_WHITE_NITS] {
+                for envelope in [false, true] {
+                    let ramp = GammaRamp::hdr_correction(target, white, envelope);
+                    assert!(ramp.is_hdr_correction(RAMP_MATCH_TOLERANCE), "{target} @ {white}, {envelope}");
+                }
+            }
+        }
+        // Read back through a driver that keeps 10 bits per entry.
+        let mut quantized = GammaRamp::hdr_correction(GammaTarget::Gamma24, 158.4, true);
+        for word in quantized.red.iter_mut().chain(&mut quantized.green).chain(&mut quantized.blue) {
+            *word &= !0x3f;
+        }
+        assert!(quantized.is_hdr_correction(RAMP_MATCH_TOLERANCE));
+    }
+
+    #[test]
+    fn does_not_take_other_ramps_for_ours() {
+        let calibration = GammaRamp::from_lut(&[0.02, 0.95], false);
+        let night_light = GammaRamp {
+            blue: GammaRamp::from_lut(&[0.0, 0.6], false).blue,
+            ..GammaRamp::hdr_correction(GammaTarget::Gamma22, 203.0, false)
+        };
+        for ramp in [GammaRamp::IDENTITY, calibration, night_light] {
+            assert!(!ramp.is_hdr_correction(RAMP_MATCH_TOLERANCE), "{ramp:?}");
         }
     }
 
