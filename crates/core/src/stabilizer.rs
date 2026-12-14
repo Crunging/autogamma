@@ -1,8 +1,11 @@
 //! Debouncing raw verdicts into a stable mode.
 //!
 //! - A new owner (alt-tab) applies after a short settle, so switching feels instant.
-//! - The same owner changing mode must hold for longer: rides out swapchain re-creation, loading
-//!   screens that briefly drop to SDR, and Chromium recreating its swapchain when a video pauses.
+//! - The same owner starting native HDR (a video starting to play, a game turning HDR on) applies
+//!   almost as fast: until it does, the correction darkens the HDR picture.
+//! - Any other change by the same owner must hold for longer: rides out swapchain re-creation, loading
+//!   screens that briefly drop to SDR, and Chromium rebuilding a video's swapchain on play, seek or a
+//!   player resize (0.3 to 0.8 s of SDR in recordings).
 //! - `Unknown` maps to a configured mode (no DXGI presenter means GDI or composed desktop content).
 
 use std::time::Duration;
@@ -11,7 +14,11 @@ use crate::{MonoTime, PresentationMode};
 
 #[derive(Clone, Copy, Debug)]
 pub struct StabilizerConfig {
+    /// A different owner's mode applies after this.
     pub settle_new_owner: Duration,
+    /// The same owner moving into native HDR applies after this.
+    pub enter_native_hdr: Duration,
+    /// Any other change by the same owner applies after this.
     pub hold_same_owner: Duration,
     pub unknown_as: PresentationMode,
 }
@@ -20,6 +27,7 @@ impl Default for StabilizerConfig {
     fn default() -> Self {
         Self {
             settle_new_owner: Duration::from_millis(250),
+            enter_native_hdr: Duration::from_millis(500),
             hold_same_owner: Duration::from_secs(2),
             unknown_as: PresentationMode::Sdr,
         }
@@ -63,7 +71,7 @@ impl<K: Copy + Eq> Stabilizer<K> {
         if self.stable == Some((owner, mode)) {
             return None;
         }
-        if now.saturating_since(since) < self.required_hold(owner) {
+        if now.saturating_since(since) < self.required_hold(owner, mode) {
             return None;
         }
         self.stable = Some((owner, mode));
@@ -74,7 +82,7 @@ impl<K: Copy + Eq> Stabilizer<K> {
     #[must_use]
     pub fn deadline(&self) -> Option<MonoTime> {
         let (owner, mode, since) = self.pending?;
-        (self.stable != Some((owner, mode))).then(|| since + self.required_hold(owner))
+        (self.stable != Some((owner, mode))).then(|| since + self.required_hold(owner, mode))
     }
 
     /// Forgets everything, e.g. when the display stops being managed.
@@ -83,9 +91,15 @@ impl<K: Copy + Eq> Stabilizer<K> {
         self.pending = None;
     }
 
-    fn required_hold(&self, owner: K) -> Duration {
+    fn required_hold(&self, owner: K, mode: PresentationMode) -> Duration {
         match self.stable {
-            Some((k, _)) if k == owner => self.cfg.hold_same_owner,
+            Some((k, stable)) if k == owner => {
+                if mode.is_native_hdr() && !stable.is_native_hdr() {
+                    self.cfg.enter_native_hdr
+                } else {
+                    self.cfg.hold_same_owner
+                }
+            }
             _ => self.cfg.settle_new_owner,
         }
     }
@@ -138,6 +152,57 @@ mod tests {
         s.update(2, Sdr, at(2.0));
         assert_eq!(s.stable(), Some((2, Hdr10)));
         assert_eq!(s.update(2, Sdr, at(4.1)), Some((2, Sdr)));
+    }
+
+    #[test]
+    fn starting_native_hdr_applies_sooner_than_leaving_it() {
+        let mut s = new();
+        s.update(2, Sdr, T0);
+        s.update(2, Sdr, at(1.0));
+        assert_eq!(s.update(2, Hdr10, at(2.0)), None);
+        assert_eq!(s.deadline(), Some(at(2.5)));
+        assert_eq!(s.update(2, Hdr10, at(2.5)), Some((2, Hdr10)));
+        assert_eq!(s.update(2, Sdr, at(3.0)), None);
+        assert_eq!(s.deadline(), Some(at(5.0)));
+        assert_eq!(s.update(2, Sdr, at(4.9)), None);
+        assert_eq!(s.update(2, Sdr, at(5.0)), Some((2, Sdr)));
+    }
+
+    #[test]
+    fn a_shorter_hdr_blip_is_ignored() {
+        let mut s = new();
+        s.update(2, Sdr, T0);
+        s.update(2, Sdr, at(1.0));
+        assert_eq!(s.update(2, Hdr10, at(2.0)), None);
+        assert_eq!(s.update(2, Hdr10, at(2.4)), None);
+        assert_eq!(s.update(2, Sdr, at(2.45)), None);
+        assert_eq!(s.update(2, Sdr, at(5.0)), None);
+        assert_eq!(s.stable(), Some((2, Sdr)));
+    }
+
+    #[test]
+    fn video_swapchain_rebuilds_do_not_reach_the_display() {
+        // SDR gaps measured while Brave rebuilt an RTX Video HDR swapchain (play, seek, theater mode).
+        let mut s = new();
+        s.update(2, Hdr10, T0);
+        s.update(2, Hdr10, at(1.0));
+        let mut t = 2.0;
+        for gap in [0.26, 0.31, 0.38, 0.65, 0.79] {
+            assert_eq!(s.update(2, Sdr, at(t)), None);
+            assert_eq!(s.update(2, Sdr, at(t + gap - 0.01)), None);
+            assert_eq!(s.update(2, Hdr10, at(t + gap)), None);
+            t += gap + 5.0;
+        }
+        assert_eq!(s.stable(), Some((2, Hdr10)));
+    }
+
+    #[test]
+    fn moving_between_kinds_of_hdr_waits_the_full_hold() {
+        let mut s = new();
+        s.update(2, ScRgb, T0);
+        s.update(2, ScRgb, at(1.0));
+        assert_eq!(s.update(2, Hdr10, at(2.0)), None);
+        assert_eq!(s.deadline(), Some(at(4.0)));
     }
 
     #[test]
