@@ -96,10 +96,40 @@ pub struct ConfigFile {
 pub enum ConfigError {
     #[error("reading {path}: {source}")]
     Read { path: PathBuf, source: io::Error },
+    /// `line`: where the error is, counting from 1, when the parser can tell.
     #[error("{path} is not valid: {source}")]
-    Parse { path: PathBuf, source: Box<toml::de::Error> },
+    Parse { path: PathBuf, line: Option<usize>, source: Box<toml::de::Error> },
     #[error("writing {path}: {source}")]
     Write { path: PathBuf, source: io::Error },
+}
+
+impl ConfigError {
+    /// What is wrong, in a few words for the tray's status line.
+    #[must_use]
+    pub fn summary(&self) -> String {
+        match self {
+            Self::Read { .. } => "Settings file cannot be read".to_owned(),
+            Self::Parse { line: Some(line), .. } => format!("Settings file has an error on line {line}"),
+            Self::Parse { line: None, .. } => "Settings file has an error".to_owned(),
+            Self::Write { .. } => "Settings file cannot be saved".to_owned(),
+        }
+    }
+
+    /// What the parser or the system said about it, without the path: the detail that goes under
+    /// [`summary`](Self::summary) in a notification.
+    #[must_use]
+    pub fn reason(&self) -> String {
+        match self {
+            Self::Read { source, .. } | Self::Write { source, .. } => source.to_string(),
+            Self::Parse { source, .. } => source.message().to_owned(),
+        }
+    }
+
+    /// Whether `other` reports the same problem: the file saved again with the mistake still in it.
+    #[must_use]
+    pub fn same_as(&self, other: &Self) -> bool {
+        self.to_string() == other.to_string()
+    }
 }
 
 impl ConfigFile {
@@ -121,28 +151,20 @@ impl ConfigFile {
     /// Reads the file; a missing file is the default config.
     pub fn load(&mut self) -> Result<Config, ConfigError> {
         self.seen = modified(&self.path);
-        let text = match fs::read_to_string(&self.path) {
-            Ok(text) => text,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Config::default()),
-            Err(source) => return Err(ConfigError::Read { path: self.path.clone(), source }),
-        };
-        toml::from_str(&text).map_err(|e| ConfigError::Parse { path: self.path.clone(), source: Box::new(e) })
+        Ok(self.read()?.unwrap_or_default())
     }
 
-    /// Writes atomically (temp file + rename), so a crash never leaves a truncated config.
+    /// Writes atomically (see [`write_atomically`]), so a crash never leaves a truncated config.
+    ///
+    /// Writes nothing while the file there does not load, and fails with the error loading it gives:
+    /// it holds the user's settings, typo and all, and every one of them comes back once they fix it.
+    /// Checked on every save, since the file can break after it was last loaded.
     pub fn save(&mut self, config: &Config) -> Result<(), ConfigError> {
+        self.read()?;
         let write_err = |source| ConfigError::Write { path: self.path.clone(), source };
         let text = toml::to_string_pretty(config).map_err(|e| write_err(io::Error::other(e)))?;
-        if let Some(dir) = self.path.parent() {
-            fs::create_dir_all(dir).map_err(write_err)?;
-        }
-        let tmp = self.path.with_extension("toml.tmp");
-        fs::write(
-            &tmp,
-            format!("# autogamma settings. Edited by the tray menu; comments are not kept.\n{text}"),
-        )
-        .and_then(|()| fs::rename(&tmp, &self.path))
-        .map_err(write_err)?;
+        let text = format!("# autogamma settings. Edited by the tray menu; comments are not kept.\n{text}");
+        write_atomically(&self.path, &text).map_err(write_err)?;
         self.seen = modified(&self.path);
         Ok(())
     }
@@ -152,10 +174,33 @@ impl ConfigFile {
     pub fn changed_on_disk(&self) -> bool {
         modified(&self.path) != self.seen
     }
+
+    /// The settings in the file; `None` if there is no file.
+    fn read(&self) -> Result<Option<Config>, ConfigError> {
+        let text = match fs::read_to_string(&self.path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(source) => return Err(ConfigError::Read { path: self.path.clone(), source }),
+        };
+        toml::from_str(&text).map(Some).map_err(|e| {
+            let line = e.span().map(|span| 1 + text.bytes().take(span.start).filter(|&b| b == b'\n').count());
+            ConfigError::Parse { path: self.path.clone(), line, source: Box::new(e) }
+        })
+    }
 }
 
 fn modified(path: &Path) -> Option<SystemTime> {
     fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+/// Replaces `path` with `text` through a temporary file beside it and a rename, so the file is always
+/// either the old text or the new, never half written. Creates the folder if needed.
+pub(crate) fn write_atomically(path: &Path, text: &str) -> io::Result<()> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_added_extension("tmp");
+    fs::write(&tmp, text).and_then(|()| fs::rename(&tmp, path))
 }
 
 /// Where the tray writes its logs: `%LOCALAPPDATA%\autogamma\logs`.
@@ -218,5 +263,118 @@ mod tests {
         assert!(!file.changed_on_disk());
         assert_eq!(ConfigFile::at(file.path().to_owned()).load().unwrap(), config);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A temporary folder, removed on drop.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("autogamma-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Per-app choices with a typo in the last one.
+    const TYPO: &str = "gamma = \"2.4\"\n\n[policy.apps]\n\"game.exe\" = \"off\"\n\"video.exe\" = \"of\"\n";
+
+    /// What the tray falls back to and saves from its menu.
+    fn paused_defaults() -> Config {
+        Config { paused: true, ..Config::default() }
+    }
+
+    #[test]
+    fn a_file_that_does_not_parse_is_never_replaced() {
+        let dir = Scratch::new("config-typo");
+        let path = dir.0.join("config.toml");
+        fs::write(&path, TYPO).unwrap();
+        let mut file = ConfigFile::at(path.clone());
+        let error = file.load().unwrap_err();
+        assert!(matches!(error, ConfigError::Parse { line: Some(5), .. }), "{error}");
+        assert_eq!(error.summary(), "Settings file has an error on line 5");
+
+        let refused = file.save(&paused_defaults()).unwrap_err();
+        assert!(matches!(refused, ConfigError::Parse { line: Some(5), .. }), "{refused}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), TYPO);
+    }
+
+    #[test]
+    fn an_error_names_its_cause_and_is_told_apart_from_another() {
+        let dir = Scratch::new("config-error-detail");
+        let path = dir.0.join("config.toml");
+        fs::write(&path, TYPO).unwrap();
+        let mut file = ConfigFile::at(path.clone());
+        let error = file.load().unwrap_err();
+        let reason = error.reason();
+        assert!(
+            reason.contains("`of`") && !reason.contains("config.toml") && !reason.contains('\n'),
+            "{reason}"
+        );
+
+        // Saved again as it is, the mistake is the same one; a different mistake is not.
+        assert!(file.load().unwrap_err().same_as(&error));
+        fs::write(&path, TYPO.replace("\"2.4\"", "2.4")).unwrap();
+        let other = file.load().unwrap_err();
+        assert!(matches!(other, ConfigError::Parse { line: Some(1), .. }), "{other}");
+        assert!(!other.same_as(&error));
+    }
+
+    #[test]
+    fn a_file_that_breaks_after_loading_is_not_replaced_either() {
+        let dir = Scratch::new("config-breaks");
+        let path = dir.0.join("config.toml");
+        let mut file = ConfigFile::at(path.clone());
+        file.save(&Config::default()).unwrap();
+        assert_eq!(file.load().unwrap(), Config::default());
+
+        // Edited while the tray runs, and a menu change arrives before the reload has looked.
+        fs::write(&path, TYPO).unwrap();
+        assert!(matches!(file.save(&paused_defaults()), Err(ConfigError::Parse { .. })));
+        assert_eq!(fs::read_to_string(&path).unwrap(), TYPO);
+    }
+
+    #[test]
+    fn a_file_that_is_not_utf8_is_not_replaced() {
+        let dir = Scratch::new("config-utf16");
+        let path = dir.0.join("config.toml");
+        // As Notepad writes it with "UTF-16 LE" chosen.
+        let utf16: Vec<u8> = "\u{feff}paused = true\n".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        fs::write(&path, &utf16).unwrap();
+        let mut file = ConfigFile::at(path.clone());
+        let error = file.load().unwrap_err();
+        assert_eq!(error.summary(), "Settings file cannot be read", "{error}");
+        assert!(matches!(file.save(&paused_defaults()), Err(ConfigError::Read { .. })));
+        assert_eq!(fs::read(&path).unwrap(), utf16);
+    }
+
+    #[test]
+    fn fixing_the_file_is_picked_up_and_saving_works_again() {
+        let dir = Scratch::new("config-fixed");
+        let path = dir.0.join("config.toml");
+        fs::write(&path, TYPO).unwrap();
+        // Long ago, so the fix below is a change whatever the clock's resolution.
+        fs::File::options().write(true).open(&path).unwrap().set_modified(SystemTime::UNIX_EPOCH).unwrap();
+        let mut file = ConfigFile::at(path.clone());
+        assert!(file.load().is_err());
+        assert!(!file.changed_on_disk());
+
+        fs::write(&path, TYPO.replace("\"of\"", "\"off\"")).unwrap();
+        assert!(file.changed_on_disk());
+        let mut config = file.load().unwrap();
+        assert_eq!(
+            (config.gamma, config.policy.app_override("video.exe")),
+            (Gamma::G24, Some(Correction::Off))
+        );
+        config.paused = true;
+        file.save(&config).unwrap();
+        assert_eq!(ConfigFile::at(path).load().unwrap(), config);
     }
 }

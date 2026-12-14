@@ -15,8 +15,10 @@ mod icon;
 mod link;
 mod menu;
 mod outage;
+mod settle;
 mod setup;
 mod shell;
+mod state;
 mod theme;
 mod updates;
 
@@ -30,6 +32,7 @@ use std::thread::JoinHandle;
 use std::time::Instant;
 
 use anyhow::Context as _;
+use autogamma_core::Hwnd;
 use autogamma_core::policy::Correction;
 use autogamma_display::{Display, DisplayId, active_displays};
 use windows::Win32::Foundation::{
@@ -37,19 +40,22 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::System::IO::CancelSynchronousIo;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Power::{HPOWERNOTIFY, POWERBROADCAST_SETTING, RegisterPowerSettingNotification};
 use windows::Win32::System::RemoteDesktop::{NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification};
+use windows::Win32::System::SystemServices::GUID_SESSION_DISPLAY_STATUS;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
 use windows::Win32::UI::Shell::{NIN_BALLOONUSERCLICK, NIN_SELECT, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EVENT_OBJECT_CLOAKED,
-    EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART,
-    EVENT_SYSTEM_MOVESIZEEND, FindWindowW, GetMessageW, HICON, IDOK, KillTimer, MB_ICONWARNING, MB_OKCANCEL,
-    MSG, MessageBoxW, PBT_APMRESUMEAUTOMATIC, PostMessageW, PostQuitMessage, RegisterClassExW,
-    RegisterWindowMessageW, SW_SHOWNORMAL, SetTimer, TranslateMessage, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION,
-    WM_POWERBROADCAST, WM_SETTINGCHANGE, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_EX_TOOLWINDOW,
-    WS_OVERLAPPED, WTS_CONSOLE_CONNECT, WTS_REMOTE_CONNECT, WTS_SESSION_UNLOCK,
+    CreateWindowExW, DEVICE_NOTIFY_WINDOW_HANDLE, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
+    EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, FindWindowW, GetMessageW, HICON, IDOK, KillTimer,
+    MB_ICONWARNING, MB_OKCANCEL, MSG, MessageBoxW, PBT_APMRESUMEAUTOMATIC, PBT_POWERSETTINGCHANGE,
+    PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SW_SHOWNORMAL, SetTimer,
+    TranslateMessage, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CLOSE, WM_CONTEXTMENU,
+    WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_POWERBROADCAST, WM_SETTINGCHANGE, WM_TIMER,
+    WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_OVERLAPPED, WTS_CONSOLE_CONNECT,
+    WTS_REMOTE_CONNECT, WTS_SESSION_UNLOCK,
 };
 use windows::core::{HSTRING, Owned, PCWSTR, w};
 
@@ -57,9 +63,11 @@ use self::icon::IconSpec;
 use self::link::{LinkStatus, Notify, Shared};
 use self::menu::{Command, MenuState};
 use self::outage::Outage;
+use self::settle::{DisplayEvent, DisplayPower, Settle};
 use self::setup::{HelperOutcome, HelperTask};
+use self::state::StateFile;
 use self::updates::{UpdateDone, Updates};
-use crate::config::{self, Config, ConfigFile};
+use crate::config::{self, Config, ConfigError, ConfigFile};
 use crate::controller::{Assessment, Controller, ControllerConfig};
 use crate::corrector::Corrector;
 use crate::desktop::Win32Desktop;
@@ -95,7 +103,8 @@ static FOCUS_POSTED: AtomicBool = AtomicBool::new(false);
 static TASKBAR_CREATED: AtomicUsize = AtomicUsize::new(0);
 
 /// Runs the tray until the user exits. Returns the process exit code. `after_update`: started by the
-/// previous version once it installed this one.
+/// previous version once it installed this one. Only logged: like Windows' own updates, a successful
+/// one says nothing, and the previous version has already reported any failure.
 pub fn run(after_update: bool) -> anyhow::Result<i32> {
     let Some(mutex) = claim_instance()? else {
         // SAFETY: valid class name.
@@ -217,6 +226,24 @@ unsafe extern "system" fn on_win_event(
     }
 }
 
+/// The new state of the session's display, if `lparam` of a `PBT_POWERSETTINGCHANGE` reports
+/// `GUID_SESSION_DISPLAY_STATUS`.
+fn session_display_state(lparam: LPARAM) -> Option<u32> {
+    let setting = std::ptr::with_exposed_provenance::<POWERBROADCAST_SETTING>(lparam.0.cast_unsigned());
+    if setting.is_null() {
+        return None;
+    }
+    // SAFETY: for PBT_POWERSETTINGCHANGE, lParam points to a POWERBROADCAST_SETTING that stays
+    // valid while the message is handled.
+    let header = unsafe { setting.read_unaligned() };
+    if header.PowerSetting != GUID_SESSION_DISPLAY_STATUS || header.DataLength != size_u32::<u32>() {
+        return None;
+    }
+    let data = setting.wrapping_byte_add(std::mem::offset_of!(POWERBROADCAST_SETTING, Data)).cast::<u32>();
+    // SAFETY: `Data` holds `DataLength` (4) bytes: the DWORD state.
+    Some(unsafe { data.read_unaligned() })
+}
+
 /// A worker thread's result.
 #[derive(Debug)]
 enum Done {
@@ -231,8 +258,16 @@ struct App {
     shared: Arc<Shared>,
     /// The service link's thread, for cancelling a read the service never answers.
     link_thread: Option<JoinHandle<()>>,
+    /// Display events waiting for the displays to settle.
+    settle: Settle,
+    /// Whether the session's display is powered, to notice it coming back on.
+    display_power: DisplayPower,
+    /// The `GUID_SESSION_DISPLAY_STATUS` registration, undone on drop.
+    display_power_notify: Option<Owned<HPOWERNOTIFY>>,
     status: LinkStatus,
     desktop: Win32Desktop,
+    /// The foreground window last seen, to notice a switch.
+    foreground: Option<Hwnd>,
     displays: Vec<Display>,
     managed: Vec<DisplayId>,
     controller: Controller<DisplayId>,
@@ -242,6 +277,9 @@ struct App {
     corrector: Corrector,
     config_file: Option<ConfigFile>,
     config: Config,
+    /// Why the settings file does not load, until it does. The menu and tooltip say so, and nothing
+    /// replaces the file meanwhile (see [`ConfigFile::save`]).
+    config_error: Option<ConfigError>,
     assessments: Vec<Assessment<DisplayId>>,
     icon: Option<(IconSpec, Owned<HICON>)>,
     icon_added: bool,
@@ -260,10 +298,12 @@ struct App {
 
 impl App {
     fn new(hwnd: HWND, instance: Owned<HANDLE>) -> Self {
+        let mut config_error = None;
         let (config_file, config) = match ConfigFile::user() {
             Ok(mut file) => {
                 let config = file.load().unwrap_or_else(|e| {
                     tracing::error!("{e}; using defaults until it is fixed");
+                    config_error = Some(e);
                     Config::default()
                 });
                 (Some(file), config)
@@ -283,8 +323,12 @@ impl App {
             instance_mutex: Some(instance),
             shared: Shared::new(),
             link_thread: None,
+            settle: Settle::default(),
+            display_power: DisplayPower::default(),
+            display_power_notify: None,
             status: LinkStatus::Connecting,
             desktop: Win32Desktop::new(),
+            foreground: None,
             corrector: Corrector::new(config.gamma.into()),
             displays,
             managed,
@@ -292,6 +336,7 @@ impl App {
             snapshots: 0,
             config_file,
             config,
+            config_error,
             assessments: Vec::new(),
             icon: None,
             icon_added: false,
@@ -299,7 +344,11 @@ impl App {
             hooks: Vec::new(),
             done: mpsc::channel(),
             helper: None,
-            updates: Updates::new(),
+            updates: Updates::new(
+                StateFile::user()
+                    .inspect_err(|e| tracing::warn!("no place to remember announced updates: {e}"))
+                    .ok(),
+            ),
             setup_hint_shown: false,
             beats: 0,
             outage: Outage::default(),
@@ -319,23 +368,30 @@ impl App {
         }
         self.install_hooks();
         if self.config.paused {
-            // Paused means untouched: clear anything a previous run (or another tool) left behind.
-            self.release_managed();
+            self.release_leftovers();
         }
         // SAFETY: our window; session notifications are unregistered automatically when it is destroyed.
         if let Err(e) = unsafe { WTSRegisterSessionNotification(self.hwnd, NOTIFY_FOR_THIS_SESSION) } {
             tracing::warn!("session notifications unavailable: {e}");
         }
+        // A monitor powering back on without a system resume sends nothing else. The session's
+        // display (not the console's) is the one this tray's ramps are on.
+        // SAFETY: our window, and a GUID that outlives the call.
+        let registered = unsafe {
+            RegisterPowerSettingNotification(
+                HANDLE(self.hwnd.0),
+                &GUID_SESSION_DISPLAY_STATUS,
+                DEVICE_NOTIFY_WINDOW_HANDLE,
+            )
+        };
+        match registered {
+            // SAFETY: a fresh registration we own (unregistered on drop).
+            Ok(handle) => self.display_power_notify = Some(unsafe { Owned::new(handle) }),
+            Err(e) => tracing::warn!("display power notifications unavailable: {e}"),
+        }
         // SAFETY: our window; no callback (WM_TIMER is delivered to the window procedure).
         unsafe { SetTimer(Some(self.hwnd), TIMER_HEARTBEAT, 1_000, None) };
         self.refresh_shell_icon();
-        if after_update {
-            self.balloon(
-                "autogamma is up to date",
-                &format!("Now running version {}.", crate::VERSION),
-                false,
-            );
-        }
     }
 
     fn install_hooks(&mut self) {
@@ -385,6 +441,7 @@ impl App {
             }
             WM_APP_FOCUS => {
                 FOCUS_POSTED.store(false, Ordering::Release);
+                self.note_foreground();
                 self.evaluate();
             }
             WM_APP_LINK => self.on_link_status(),
@@ -401,23 +458,37 @@ impl App {
                 }
                 TIMER_DISPLAYS => {
                     self.kill_timer(TIMER_DISPLAYS);
-                    self.refresh_displays(false);
+                    self.settle_displays();
                 }
                 _ => return None,
             },
             // Topology, resolution, HDR toggles and SDR white level changes: let them settle first.
-            WM_DISPLAYCHANGE | WM_SETTINGCHANGE => self.schedule_display_refresh(),
+            WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
+                self.release_displays_leaving_hdr();
+                self.display_event(DisplayEvent::Changed);
+            }
             WM_POWERBROADCAST => {
-                if wparam.0 == PBT_APMRESUMEAUTOMATIC as usize {
-                    tracing::info!("resumed from sleep");
-                    self.schedule_display_refresh();
+                match u32::try_from(wparam.0).unwrap_or(0) {
+                    PBT_APMRESUMEAUTOMATIC => {
+                        tracing::info!("resumed from sleep");
+                        self.display_event(DisplayEvent::Resumed);
+                    }
+                    PBT_POWERSETTINGCHANGE => {
+                        if let Some(state) = session_display_state(lparam)
+                            && self.display_power.update(state)
+                        {
+                            tracing::info!("display powered on");
+                            self.display_event(DisplayEvent::DisplayOn);
+                        }
+                    }
+                    _ => {}
                 }
                 return None;
             }
             WM_WTSSESSION_CHANGE => {
                 let event = u32::try_from(wparam.0).unwrap_or(0);
                 if [WTS_SESSION_UNLOCK, WTS_CONSOLE_CONNECT, WTS_REMOTE_CONNECT].contains(&event) {
-                    self.schedule_display_refresh();
+                    self.display_event(DisplayEvent::Unlocked);
                 }
             }
             // `taskkill` without /F, or anything else asking us to close: leave cleanly.
@@ -447,8 +518,12 @@ impl App {
         self.shared.state_seen();
         self.unstick_link();
         FOCUS_POSTED.store(false, Ordering::Release);
-        if self.beats.is_multiple_of(2) {
+        self.note_foreground();
+        let beat = self.settle.beat();
+        if beat.refresh {
             self.refresh_displays(false);
+        }
+        if self.beats.is_multiple_of(2) {
             self.reload_config_if_changed();
         }
         if self.beats.is_multiple_of(replica::PRUNE_INTERVAL.as_secs()) {
@@ -456,9 +531,11 @@ impl App {
         }
         // Also while paused or disconnected: nothing is guarded then, but a correction whose removal
         // failed is retried until it is gone.
-        let restored = self.corrector.verify_and_restore();
-        if restored > 0 {
-            tracing::info!(restored, "re-applied gamma ramps something else overwrote");
+        if beat.guard {
+            let restored = self.corrector.verify_and_restore();
+            if restored > 0 {
+                tracing::info!(restored, "re-applied gamma ramps something else overwrote");
+            }
         }
         self.drain_work();
         self.update_tick();
@@ -490,11 +567,20 @@ impl App {
         match file.load() {
             Ok(config) => {
                 tracing::info!("settings file changed; reloading");
+                self.config_error = None;
                 self.set_config(config);
             }
+            // The settings in effect stay, and the icon, tooltip and menu say what is wrong. Whoever
+            // just saved the file is also told, once per mistake: not again for a save that leaves it
+            // in, and not at startup, where nobody is editing.
             Err(e) => {
                 tracing::error!("{e}");
-                self.balloon("autogamma settings not applied", &e.to_string(), true);
+                if !self.config_error.as_ref().is_some_and(|known| known.same_as(&e)) {
+                    let text = format!("{}: {}", e.summary(), e.reason());
+                    self.balloon("autogamma settings not applied", &text, true);
+                }
+                self.config_error = Some(e);
+                self.refresh_shell_icon();
             }
         }
     }
@@ -519,13 +605,26 @@ impl App {
     }
 
     fn update_config(&mut self, change: impl FnOnce(&mut Config)) {
+        // Start from what the file says now, not from before an edit the heartbeat has yet to pick up:
+        // saving would lose that edit, and a fix to a file that did not load would make way for the
+        // defaults used meanwhile.
+        self.reload_config_if_changed();
         let mut config = self.config.clone();
         change(&mut config);
-        if let Some(file) = &mut self.config_file
-            && let Err(e) = file.save(&config)
-        {
-            tracing::error!("{e}");
-            self.balloon("Could not save settings", &e.to_string(), true);
+        if let Some(file) = &mut self.config_file {
+            match file.save(&config) {
+                Ok(()) => self.config_error = None,
+                Err(e @ ConfigError::Write { .. }) => {
+                    tracing::error!("{e}");
+                    self.balloon("Could not save settings", &e.to_string(), true);
+                }
+                // The file does not load, so it stays as the user wrote it: the change lasts until the
+                // fixed file is reloaded or the tray exits, and the menu says it is not saved.
+                Err(e) => {
+                    tracing::warn!("{e}; not saving the change");
+                    self.config_error = Some(e);
+                }
+            }
         }
         self.set_config(config);
     }

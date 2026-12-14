@@ -2,7 +2,8 @@
 //!
 //! A rounded tile with a transfer curve on it: blue with a bowed gamma curve while SDR is being
 //! corrected, gold with a straight line while a native HDR app passes through untouched, grey when
-//! paused or idle. A red badge flags a problem (no service). Supersampled, so it stays crisp at any DPI.
+//! paused or idle. A red badge flags a problem (no service, or a settings file that does not load).
+//! Supersampled, so it stays crisp at any DPI.
 //!
 //! Pixels only, no Windows calls: `build.rs` compiles this same file to draw the executables'
 //! application icon (the correcting glyph), so it cannot drift from the tray's.

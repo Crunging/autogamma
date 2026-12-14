@@ -49,6 +49,16 @@ impl Offer {
     pub fn notes_url(&self) -> String {
         format!("{RELEASES_URL}/tag/v{}", self.version())
     }
+
+    /// An offer of `version` without files, for tests of what the tray does with one.
+    #[cfg(test)]
+    pub(crate) fn of(version: Version) -> Self {
+        Self {
+            manifest: Manifest::describe(version, []),
+            manifest_bytes: Vec::new(),
+            signature: String::new(),
+        }
+    }
 }
 
 /// Fetches the latest release's signed manifest. `Some` if it is newer than this build; `None` if
