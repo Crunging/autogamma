@@ -12,7 +12,7 @@
 //! 4. **The process's other windows**: their swapchains, when nothing above knows this window.
 //!
 //! HDR presented by a child process of the window's owner is a browser compositor's output encoding,
-//! not evidence of HDR content, and resolves to [`PresentationMode::BrowserHdr`]. Its video swapchains
+//! not proof of HDR content, and resolves to [`PresentationMode::BrowserHdr`]. Its video swapchains
 //! are the exception: their HDR signal comes from the GPU's video processor, which passes HDR video
 //! through or, on NVIDIA, expands SDR video itself (RTX Video HDR, which Chromium and Firefox request for
 //! every SDR video on an HDR display). Windows' SDR curve never touches that video, so it stays native.
