@@ -133,6 +133,12 @@ impl ColorSpace {
             Self(n) => COLOR_SPACE_NAMES.get(usize::try_from(n).ok()?).copied(),
         }
     }
+
+    /// Whether `DXGI_COLOR_SPACE_TYPE` defines this value.
+    #[must_use]
+    pub fn is_defined(self) -> bool {
+        self.name().is_some()
+    }
 }
 
 impl fmt::Display for ColorSpace {
@@ -177,6 +183,12 @@ impl Format {
             10 => FormatKind::Fp16,
             _ => FormatKind::Other,
         }
+    }
+
+    /// Whether `DXGI_FORMAT` defines this value (Windows 11 SDK).
+    #[must_use]
+    pub const fn is_defined(self) -> bool {
+        matches!(self.0, 0..=115 | 130..=132 | 189..=191)
     }
 
     #[must_use]
@@ -251,6 +263,19 @@ mod tests {
         assert!(AutoHdr.is_hdr() && !AutoHdr.is_native_hdr());
         assert!(Hdr10.is_native_hdr() && ScRgb.is_native_hdr() && Hlg.is_native_hdr());
         assert!(!Sdr.is_hdr() && !Unknown.is_hdr());
+    }
+
+    #[test]
+    fn defined_values_follow_the_dxgi_enums() {
+        for (n, defined) in [(0, true), (24, true), (25, false), (u32::MAX, true)] {
+            assert_eq!(ColorSpace(n).is_defined(), defined, "color space {n}");
+        }
+        for (n, defined) in [(0, true), (115, true), (116, false), (130, true), (132, true), (133, false)] {
+            assert_eq!(Format(n).is_defined(), defined, "format {n}");
+        }
+        for (n, defined) in [(188, false), (189, true), (191, true), (192, false), (u32::MAX, false)] {
+            assert_eq!(Format(n).is_defined(), defined, "format {n}");
+        }
     }
 
     #[test]

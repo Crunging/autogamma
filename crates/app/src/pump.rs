@@ -11,7 +11,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use autogamma_core::compact::{Compactor, CompactorConfig};
-use autogamma_core::decode::{Provider, decode};
+use autogamma_core::decode::{Provider, RawEvent, decode};
 use autogamma_core::protocol::{Health, ServerMessage};
 use autogamma_core::{MonoTime, PresentationState, Stamped};
 use autogamma_etw::{Consumer, ConsumerFailure, EtwError, EventRecord, Session, SessionConfig};
@@ -71,12 +71,17 @@ impl Hub {
     /// Feeds one ETW event. Runs on the consumer thread for every event, so it stays allocation-free on
     /// the hot path (presents and DWM heartbeats).
     pub fn on_event(&self, record: &EventRecord<'_>) {
-        let Some(raw) = record.as_raw_event() else { return };
-        let decoded = decode(&raw);
+        if let Some(raw) = record.as_raw_event() {
+            self.on_raw(&raw, record.time());
+        }
+    }
+
+    fn on_raw(&self, raw: &RawEvent<'_>, time: MonoTime) {
+        let decoded = decode(raw);
         let mut inner = self.lock();
         inner.health.events += 1;
         match decoded {
-            Ok(Some(observation)) => inner.ingest(Stamped::new(record.time(), observation)),
+            Ok(Some(observation)) => inner.ingest(Stamped::new(time, observation)),
             Ok(None) => {}
             Err(e) => {
                 inner.health.decode_errors += 1;
@@ -275,7 +280,8 @@ fn maintenance_loop(hub: &Hub, session: &Session, stop: &(Mutex<bool>, Condvar))
 
 #[cfg(test)]
 mod tests {
-    use autogamma_core::{Format, Hwnd, Observation, SwapChainDesc, SwapChainKey};
+    use autogamma_core::decode::{PointerSize, dwm};
+    use autogamma_core::{Format, Hwnd, Observation, SurfaceLuid, SwapChainDesc, SwapChainKey};
 
     use super::*;
 
@@ -306,6 +312,32 @@ mod tests {
         let forwarded = rx.try_iter().count();
         assert_eq!(forwarded, 3, "first present, then 1 s heartbeats");
         assert_eq!(hub.health().forwarded, 4);
+    }
+
+    #[test]
+    fn dwm_events_in_an_unverified_layout_are_counted_and_logged_once_per_version() {
+        let hub = Hub::default();
+        let mut flip = [0u8; 44];
+        flip[..8].copy_from_slice(&0x30596u64.to_le_bytes());
+        flip[36..].copy_from_slice(&0x0E63_3660u64.to_le_bytes());
+        let event = |version| RawEvent {
+            provider: Provider::DwmCore,
+            id: dwm::WINDOWED_FLIP_CONSUMED,
+            version,
+            pid: autogamma_core::Pid(1),
+            pointer_size: PointerSize::Eight,
+            data: &flip,
+        };
+        for version in [1, 1, 2, 1, 0] {
+            hub.on_raw(&event(version), at(0));
+        }
+        let inner = hub.lock();
+        assert_eq!((inner.health.events, inner.health.decode_errors), (5, 4));
+        let logged: HashSet<_> = [1, 2].map(|v| (Provider::DwmCore, dwm::WINDOWED_FLIP_CONSUMED, v)).into();
+        assert_eq!(inner.bad_layouts, logged);
+        assert!(
+            inner.state.window_link(Hwnd(0x30596)).is_some_and(|l| l.surface == SurfaceLuid(0x0E63_3660))
+        );
     }
 
     #[test]
