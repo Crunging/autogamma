@@ -213,9 +213,9 @@ struct Retry {
     misses: u32,
     /// No write before this. `None`: at the next check.
     not_before: Option<Instant>,
-    /// What read-back showed after a write that changed the display, though not to our ramp. A
-    /// write [`TRANSFORM_SPAN`] later that reads back the same shows that the driver transforms
-    /// ramps.
+    /// What read-back showed after a write that changed the display, though not to our ramp, and
+    /// not to identity either (that is a reset). A write [`TRANSFORM_SPAN`] later that reads back
+    /// the same shows that the driver transforms ramps.
     transformed: Option<Sighting>,
 }
 
@@ -266,7 +266,12 @@ impl Guard {
                     return false;
                 }
             }
-            transformed if changed => *transformed = Some(Sighting { ramp: *after, since: now }),
+            // Identity is what a reset leaves, not what a driver makes of a correction: a display
+            // that shows it has not taken the write, however long that lasts.
+            transformed if changed => {
+                let reset = after.matches(&GammaRamp::IDENTITY, RAMP_MATCH_TOLERANCE);
+                *transformed = (!reset).then_some(Sighting { ramp: *after, since: now });
+            }
             _ => {}
         }
         retry.miss(now);
@@ -1111,6 +1116,26 @@ mod tests {
         let restored: Vec<usize> = (1..=10).map(|second| ctl.verify_and_restore(at(second))).collect();
         assert_eq!(restored, [0, 0, 0, 0, 0, 0, 1, 0, 0, 0], "retried at 1 s, 3 s and 7 s");
         assert_eq!(ctl.is_verifiable(&d1.id), Some(true));
+        assert_eq!(ctl.device().on(&d1.gdi_name), &correction());
+    }
+
+    #[test]
+    fn a_display_that_stays_reset_is_retried_however_long_it_ignores_writes() {
+        let (mut ctl, d1) = (controller(), display(1));
+        ctl.set(&d1, Some(&correction())).unwrap();
+        // As above, but the display goes on ignoring writes for a minute.
+        ctl.device_mut().hardware.insert(d1.gdi_name.clone(), theirs());
+        ctl.device_mut().garble_next = Some(GammaRamp::IDENTITY);
+        assert_eq!(ctl.verify_and_restore(at(0)), 0);
+        ctl.device_mut().ignore_writes = usize::MAX;
+        for second in 1..=60 {
+            assert_eq!(ctl.verify_and_restore(at(second)), 0);
+            assert_eq!(ctl.is_verifiable(&d1.id), Some(true), "at {second} s");
+        }
+        // Identity is no transform of a correction, so the write that finally lands is seen to.
+        ctl.device_mut().ignore_writes = 0;
+        let restored: usize = (61..=91).map(|second| ctl.verify_and_restore(at(second))).sum();
+        assert_eq!(restored, 1);
         assert_eq!(ctl.device().on(&d1.gdi_name), &correction());
     }
 
