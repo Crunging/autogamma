@@ -33,6 +33,10 @@ impl Desktop for LiveEnvironment<'_> {
     fn children_of(&self, pid: Pid) -> Vec<Pid> {
         self.desktop.children_of(pid)
     }
+
+    fn client_size(&self, hwnd: Hwnd) -> Option<(u32, u32)> {
+        self.desktop.client_size(hwnd)
+    }
 }
 
 impl Environment for LiveEnvironment<'_> {

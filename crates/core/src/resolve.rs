@@ -16,6 +16,10 @@
 //! are the exception: their HDR signal comes from the GPU's video processor, which passes HDR video
 //! through or, on NVIDIA, expands SDR video itself (RTX Video HDR, which Chromium and Firefox request for
 //! every SDR video on an HDR display). Windows' SDR curve never touches that video, so it stays native.
+//!
+//! A video swapchain counts while it exists, presenting or not: Chromium keeps it while the video is
+//! paused and destroys it once the video leaves the page. It must cover a fair share of the window,
+//! so a hover preview or a small embed leaves the page in charge.
 
 use std::fmt;
 use std::time::Duration;
@@ -31,6 +35,8 @@ pub trait Desktop {
     fn owner_of(&self, hwnd: Hwnd) -> Option<Pid>;
     /// Direct child processes of `pid` (browsers present from a GPU child process).
     fn children_of(&self, pid: Pid) -> Vec<Pid>;
+    /// The size of `hwnd`'s client area in physical pixels, if it is a live, non-empty window.
+    fn client_size(&self, hwnd: Hwnd) -> Option<(u32, u32)>;
 }
 
 /// The top-level window being asked about, and its owning process.
@@ -48,14 +54,15 @@ pub struct ResolveConfig {
     /// Swapchains smaller than `1 / aux_area_divisor` of the largest candidate are auxiliary
     /// (Chromium tooltips and URL bubbles) and cannot outvote the main surface.
     pub aux_area_divisor: u64,
-    /// The same bar for video swapchains, lower because a page's player is much smaller than the page
-    /// around it. A thumbnail preview or a small embed still falls under it.
+    /// Video swapchains smaller than `1 / video_area_divisor` of the window's client area (else of the
+    /// largest candidate) cannot outvote the page. On a maximized 3440x1440 window a watch page's player is
+    /// about 1/3 and a hover preview 1/18; a 640x360 embed in a 1920x1080 window is 1/9.
     pub video_area_divisor: u64,
 }
 
 impl Default for ResolveConfig {
     fn default() -> Self {
-        Self { activity_window: Duration::from_secs(3), aux_area_divisor: 4, video_area_divisor: 16 }
+        Self { activity_window: Duration::from_secs(3), aux_area_divisor: 4, video_area_divisor: 8 }
     }
 }
 
@@ -142,7 +149,8 @@ pub fn resolve(
         candidates =
             state.swapchains().filter(|s| s.desc.hwnd.is_none() && children.contains(&s.key.pid)).collect();
     }
-    let dxgi = pick_dxgi(candidates, matched_by, &compositor, now, cfg);
+    let window_area = desktop.client_size(target.window).map(|(w, h)| u64::from(w) * u64::from(h));
+    let dxgi = pick_dxgi(candidates, matched_by, window_area, &compositor, now, cfg);
 
     // 4) DWM: the surface last consumed for a window in the tree. Not age-limited (DWM is quiet while a
     //    game is independently flipped). DWM sees the upgraded FP16 buffer under Auto HDR, so the app's
@@ -174,7 +182,7 @@ pub fn resolve(
         // process's other windows. Step 1 found nothing in the tree, so every bound swapchain is elsewhere.
         let elsewhere =
             state.swapchains().filter(|s| s.key.pid == target.pid && s.desc.hwnd.is_some()).collect();
-        let fallback = pick_dxgi(elsewhere, MatchedBy::OtherWindow, &compositor, now, cfg);
+        let fallback = pick_dxgi(elsewhere, MatchedBy::OtherWindow, None, &compositor, now, cfg);
         ranked = [fallback.definitive, fallback.tentative].into_iter().flatten().collect();
     }
     if ranked.is_empty() {
@@ -199,25 +207,35 @@ struct DxgiPick {
     app_format: Option<Format>,
 }
 
+/// `window_area` is the target's client area, when the candidates present into the target.
 fn pick_dxgi(
     mut candidates: Vec<&SwapChain>,
     matched_by: MatchedBy,
+    window_area: Option<u64>,
     compositor: &impl Fn(&SwapChain) -> bool,
     now: MonoTime,
     cfg: &ResolveConfig,
 ) -> DxgiPick {
-    // 2) Auxiliary swapchains cannot outvote the main surface. Unknown sizes (placeholders) stay.
-    let max_area = candidates.iter().map(|s| s.area()).max().unwrap_or(0);
-    candidates.retain(|s| {
-        let divisor = if s.desc.is_video() { cfg.video_area_divisor } else { cfg.aux_area_divisor };
-        s.area() == 0 || s.area() * divisor >= max_area
-    });
+    // 2) Small videos cannot outvote the page, nor auxiliary swapchains the main surface. Unknown sizes
+    //    (placeholders) stay. Chromium drops its page swapchain while a video is on top of the page, so
+    //    a video is measured against the window rather than the largest candidate.
+    let max_area = |candidates: &[&SwapChain]| candidates.iter().map(|s| s.area()).max().unwrap_or(0);
+    let page_area = window_area.filter(|&a| a > 0).unwrap_or_else(|| max_area(&candidates));
+    candidates
+        .retain(|s| !s.desc.is_video() || s.area() == 0 || s.area() * cfg.video_area_divisor >= page_area);
+    let main_area = max_area(&candidates);
+    candidates.retain(|s| s.desc.is_video() || s.area() == 0 || s.area() * cfg.aux_area_divisor >= main_area);
 
-    // 3) Prefer what is presenting now.
-    let active: Vec<&SwapChain> =
-        candidates.iter().copied().filter(|s| s.presented_within(now, cfg.activity_window)).collect();
-    let presenting = !active.is_empty();
-    let pool = if presenting { active } else { candidates };
+    // 3) Prefer what is on screen now: presenting, or a video that is paused rather than gone.
+    let presenting = candidates.iter().any(|s| s.presented_within(now, cfg.activity_window));
+    let pool: Vec<&SwapChain> = if presenting {
+        candidates
+            .into_iter()
+            .filter(|s| s.desc.is_video() || s.presented_within(now, cfg.activity_window))
+            .collect()
+    } else {
+        candidates
+    };
 
     // HDR from a compositor is its output encoding, except on video: there it is the video's own.
     let effective = |s: &SwapChain, mode: PresentationMode| {
@@ -350,6 +368,7 @@ mod tests {
         roots: HashMap<Hwnd, Hwnd>,
         owners: HashMap<Hwnd, Pid>,
         children: HashMap<Pid, Vec<Pid>>,
+        client_sizes: HashMap<Hwnd, (u32, u32)>,
     }
 
     impl Desktop for FakeDesktop {
@@ -361,6 +380,9 @@ mod tests {
         }
         fn children_of(&self, pid: Pid) -> Vec<Pid> {
             self.children.get(&pid).cloned().unwrap_or_default()
+        }
+        fn client_size(&self, hwnd: Hwnd) -> Option<(u32, u32)> {
+            self.client_sizes.get(&hwnd).copied()
         }
     }
 
@@ -718,6 +740,64 @@ mod tests {
         // Once the video is gone, the page is what is left.
         w.at(at(6.0), Observation::SwapChainDestroyed { key: SwapChainKey::new(20, 2) });
         assert_eq!(w.resolve(0x100, 10, at(6.0)).mode, BrowserHdr);
+    }
+
+    /// Brave maximized on the 3440x1440 display, as recorded: pid 10 owns window 0x100 and pid 20 is its
+    /// GPU process. Chromium drops the page swapchain while a video is on top of the page.
+    fn brave_window() -> World {
+        let mut w = World::new();
+        w.desktop.children.insert(Pid(10), vec![Pid(20)]);
+        w.desktop.client_sizes.insert(Hwnd(0x100), (3440, 1438));
+        w
+    }
+
+    #[test]
+    fn hover_preview_is_measured_against_the_window() {
+        // With the page swapchain gone, the 706x396 preview is the largest surface left.
+        let mut w = brave_window();
+        w.create_sized(20, 1, B8G8R8A8, false, 0, (768, 23), T0).present(20, 1, at(1.0)); // status bubble
+        w.create_video(20, 2, R10G10B10A2, (706, 396), T0).color_space(20, 2, 12, T0).present(20, 2, at(1.0));
+        let v = w.resolve(0x100, 10, at(1.0));
+        assert_eq!(v.mode, Sdr, "{v}");
+    }
+
+    #[test]
+    fn player_and_theater_mode_count_in_a_maximized_window() {
+        for size in [(1840, 1036), (2052, 1154), (2560, 1440)] {
+            let mut w = brave_window();
+            w.create_video(20, 2, R10G10B10A2, size, T0).color_space(20, 2, 12, T0).present(20, 2, at(1.0));
+            assert_eq!(w.resolve(0x100, 10, at(1.0)).mode, Hdr10, "{size:?}");
+        }
+    }
+
+    #[test]
+    fn paused_video_keeps_the_window_hdr_while_another_window_presents() {
+        let mut w = brave_window();
+        // The page of a second Brave window, unbound like every composition swapchain.
+        w.create_sized(20, 1, B8G8R8A8, false, 0, (1920, 1078), T0);
+        w.create_video(20, 2, R10G10B10A2, (1840, 1036), T0).color_space(20, 2, 12, T0).present(
+            20,
+            2,
+            at(1.0),
+        );
+        for t in [5.0, 60.0] {
+            w.present(20, 1, at(t));
+            let v = w.resolve(0x100, 10, at(t));
+            assert_eq!(v.mode, Hdr10, "{v}");
+        }
+        // Leaving the video destroys its swapchain.
+        w.at(at(61.0), Observation::SwapChainDestroyed { key: SwapChainKey::new(20, 2) });
+        assert_eq!(w.resolve(0x100, 10, at(61.0)).mode, Sdr);
+    }
+
+    #[test]
+    fn small_embed_leaves_the_page_in_charge() {
+        let mut w = World::new();
+        w.desktop.children.insert(Pid(10), vec![Pid(20)]);
+        w.desktop.client_sizes.insert(Hwnd(0x100), (1920, 1078));
+        w.create_sized(20, 1, B8G8R8A8, false, 0, (1920, 1078), T0).present(20, 1, at(1.0));
+        w.create_video(20, 2, R10G10B10A2, (640, 360), T0).color_space(20, 2, 12, T0).present(20, 2, at(1.0));
+        assert_eq!(w.resolve(0x100, 10, at(1.0)).mode, Sdr);
     }
 
     #[test]

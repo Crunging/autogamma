@@ -10,15 +10,16 @@ use std::time::{Duration, Instant};
 
 use autogamma_core::resolve::Desktop;
 use autogamma_core::{Hwnd, Pid};
-use windows::Win32::Foundation::{HWND, LPARAM, TRUE};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, TRUE};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{HMONITOR, MONITOR_DEFAULTTONULL, MonitorFromWindow};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
+use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GA_ROOT, GetAncestor, GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId,
-    IsIconic, IsWindow, IsWindowVisible,
+    EnumWindows, GA_ROOT, GetAncestor, GetClassNameW, GetClientRect, GetForegroundWindow,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
 };
 use windows::core::{BOOL, Owned};
 
@@ -75,6 +76,26 @@ pub fn monitor_of(hwnd: Hwnd) -> Option<HMONITOR> {
     // SAFETY: MonitorFromWindow validates the handle.
     let monitor = unsafe { MonitorFromWindow(to_hwnd(hwnd), MONITOR_DEFAULTTONULL) };
     (!monitor.is_invalid()).then_some(monitor)
+}
+
+/// The size of the window's client area in physical pixels, whatever this process's DPI awareness.
+/// `None` if the window is gone or has no client area (minimized).
+#[must_use]
+pub fn client_size(hwnd: Hwnd) -> Option<(u32, u32)> {
+    let mut rect = RECT::default();
+    // A DPI-unaware caller would get the window's size scaled to 96 DPI; swapchain sizes are physical.
+    // SAFETY: thread-local setting, restored below; the context constant is valid.
+    let previous = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    // SAFETY: GetClientRect validates the handle and writes only to `rect`.
+    let read = unsafe { GetClientRect(to_hwnd(hwnd), &raw mut rect) };
+    if !previous.is_invalid() {
+        // SAFETY: restores the context this thread had.
+        unsafe { SetThreadDpiAwarenessContext(previous) };
+    }
+    read.ok()?;
+    let width = u32::try_from(rect.right - rect.left).ok()?;
+    let height = u32::try_from(rect.bottom - rect.top).ok()?;
+    (width > 0 && height > 0).then_some((width, height))
 }
 
 fn is_cloaked(hwnd: HWND) -> bool {
@@ -263,6 +284,10 @@ impl Desktop for Win32Desktop {
 
     fn children_of(&self, pid: Pid) -> Vec<Pid> {
         self.processes.borrow_mut().children_of(pid)
+    }
+
+    fn client_size(&self, hwnd: Hwnd) -> Option<(u32, u32)> {
+        client_size(hwnd)
     }
 }
 
