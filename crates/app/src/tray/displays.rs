@@ -5,6 +5,7 @@ use std::time::Instant;
 use autogamma_display::{DisplayId, active_displays};
 use windows::Win32::UI::WindowsAndMessaging::SetTimer;
 
+use super::settle::{self, DisplayEvent};
 use super::{App, TIMER_DEADLINE, TIMER_DISPLAYS, outage};
 use crate::controller::Assessment;
 use crate::live::LiveEnvironment;
@@ -72,9 +73,23 @@ impl App {
         }
     }
 
-    pub(super) fn schedule_display_refresh(&self) {
+    /// Notes a display event and (re)starts the wait for the displays to settle.
+    pub(super) fn display_event(&mut self, event: DisplayEvent) {
+        self.settle.note(event);
+        let wait = u32::try_from(settle::SETTLE.as_millis()).unwrap_or(u32::MAX);
         // SAFETY: our window.
-        unsafe { SetTimer(Some(self.hwnd), TIMER_DISPLAYS, 500, None) };
+        unsafe { SetTimer(Some(self.hwnd), TIMER_DISPLAYS, wait, None) };
+    }
+
+    /// The displays have settled after a display event: re-read them, and after a wake, unlock or
+    /// display power-on, write every correction again.
+    pub(super) fn settle_displays(&mut self) {
+        let settled = self.settle.settled();
+        self.refresh_displays(false);
+        if settled.reassert {
+            let shown = self.corrector.reassert();
+            tracing::info!(shown, "re-applied gamma ramps after the displays woke");
+        }
     }
 
     /// Re-reads the displays and, if they changed (or `force`, after a settings change), recomputes which

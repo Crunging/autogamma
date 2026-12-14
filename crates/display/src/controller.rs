@@ -10,6 +10,10 @@
 //! with a growing delay rather than given up on. Only a driver that turns the same ramp into the
 //! same other ramp twice is taken to transform ramps, and its displays are no longer verified.
 //!
+//! Read-back cannot see everything: after a wake, an unlock or a display powering on, a driver
+//! can drop the ramp while still reporting it. [`reassert`](GammaController::reassert) writes
+//! every guarded ramp again for those moments.
+//!
 //! Taking a correction off is guarded too: a display whose identity write failed (mid HDR switch,
 //! say), or still shows our ramp after it, keeps being retried until identity takes, so a correction
 //! never outlives the decision to drop it.
@@ -357,6 +361,37 @@ impl<D: RampDevice> GammaController<D> {
         restored
     }
 
+    /// Writes every guarded display's ramp again, even where read-back says it is still there.
+    /// Call this once the displays have settled after a wake from sleep, an unlock or a display
+    /// powering back on: a driver can reset the hardware ramp then while read-back still reports
+    /// the one written before, so [`verify_and_restore`](Self::verify_and_restore) would never
+    /// notice. A rewrite that does not show is retried like one from `verify_and_restore`, paced
+    /// from `now`. Returns how many rewrites showed on read-back.
+    pub fn reassert(&mut self, now: Instant) -> usize {
+        let mut shown = 0;
+        for (id, guard) in &mut self.guarded {
+            let written = if guard.verifiable {
+                let before = self.device.read(&guard.gdi_name).ok();
+                write_checked(&mut self.device, &guard.gdi_name, &guard.ramp, before.as_ref())
+            } else {
+                self.device.write(&guard.gdi_name, &guard.ramp).map(|()| Echo::Took)
+            };
+            match written {
+                Ok(echo) => {
+                    debug!(display = %id, gdi_name = %guard.gdi_name, "re-asserted gamma ramp");
+                    if guard.record(id, echo, Some(now)) {
+                        shown += 1;
+                    }
+                }
+                Err(error) => {
+                    warn!(display = %id, %error, "could not re-assert gamma ramp");
+                    guard.write_failed(now);
+                }
+            }
+        }
+        shown
+    }
+
     fn retry_releases(&mut self) {
         self.releasing.retain(|id, Owed { gdi_name, ours }| {
             match write_identity(&mut self.device, gdi_name, ours.as_ref()) {
@@ -511,6 +546,9 @@ mod tests {
         ignore_writes: usize,
         /// The next write lands as this ramp instead, like a driver caught mid mode change.
         garble_next: Option<GammaRamp>,
+        /// Reads report the last ramp written rather than what the hardware holds, like a driver
+        /// that reset the ramp on wake without saying so.
+        stale_reads: bool,
     }
 
     impl FakeRamps {
@@ -524,7 +562,11 @@ mod tests {
             if self.unreadable {
                 return Err(RampError::Read(gdi_name.to_owned()));
             }
-            Ok(self.on(gdi_name).clone())
+            let last_written = self.writes.iter().rev().find(|(name, _)| name == gdi_name);
+            match last_written {
+                Some((_, ramp)) if self.stale_reads => Ok(ramp.clone()),
+                _ => Ok(self.on(gdi_name).clone()),
+            }
         }
 
         fn write(&mut self, gdi_name: &str, ramp: &GammaRamp) -> Result<(), RampError> {
@@ -707,6 +749,34 @@ mod tests {
         let waits: Vec<u64> = (1..=7).map(|misses| backoff(misses).as_secs()).collect();
         assert_eq!(waits, [1, 2, 4, 8, 16, 30, 30]);
         assert_eq!(backoff(u32::MAX), RETRY_MAX);
+    }
+
+    #[test]
+    fn reassert_rewrites_a_ramp_the_driver_dropped_while_reporting_it() {
+        let (mut ctl, d1, d2) = (controller(), display(1), display(2));
+        ctl.set(&d1, Some(&correction())).unwrap();
+        ctl.set(&d2, Some(&correction())).unwrap();
+        // Back from sleep, display 1's driver reset the ramp but still reports ours.
+        ctl.device_mut().hardware.insert(d1.gdi_name.clone(), GammaRamp::IDENTITY);
+        ctl.device_mut().stale_reads = true;
+        assert_eq!(ctl.verify_and_restore(at(0)), 0);
+        assert!(ctl.device().on(&d1.gdi_name).is_identity(), "read-back cannot tell");
+
+        assert_eq!(ctl.reassert(at(1)), 2);
+        assert_eq!(ctl.device().on(&d1.gdi_name), &correction());
+        assert_eq!(ctl.device().on(&d2.gdi_name), &correction());
+        assert_eq!(ctl.device().writes.len(), 4);
+    }
+
+    #[test]
+    fn a_reassert_the_display_ignores_is_retried() {
+        let (mut ctl, d1) = (controller(), display(1));
+        ctl.set(&d1, Some(&correction())).unwrap();
+        ctl.device_mut().hardware.insert(d1.gdi_name.clone(), GammaRamp::IDENTITY);
+        ctl.device_mut().ignore_writes = 1;
+        assert_eq!(ctl.reassert(at(0)), 0);
+        assert_eq!(ctl.verify_and_restore(at(1)), 1);
+        assert_eq!(ctl.device().on(&d1.gdi_name), &correction());
     }
 
     #[test]

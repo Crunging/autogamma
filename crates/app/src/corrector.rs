@@ -49,6 +49,12 @@ impl Corrector {
         self.gamma.verify_and_restore(Instant::now())
     }
 
+    /// Writes every correction again, for after a wake, an unlock or a display powering on, when
+    /// a driver may have dropped a ramp without read-back showing it.
+    pub fn reassert(&mut self) -> usize {
+        self.gamma.reassert(Instant::now())
+    }
+
     /// Follows a topology change: forgets displays that are gone.
     pub fn update_displays(&mut self, displays: &[Display]) {
         self.gamma.update_displays(displays);
