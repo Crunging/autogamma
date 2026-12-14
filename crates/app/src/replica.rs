@@ -18,6 +18,8 @@ pub struct Replica {
     health: Health,
     synced: bool,
     service_version: Option<String>,
+    /// See [`Self::snapshots`].
+    snapshots: u64,
 }
 
 impl Replica {
@@ -36,6 +38,7 @@ impl Replica {
             ServerMessage::Snapshot(state) => {
                 self.state = *state;
                 self.synced = true;
+                self.snapshots += 1;
                 let unowned: Vec<Hwnd> =
                     self.state.window_links().filter(|l| l.owner.is_none()).map(|l| l.hwnd).collect();
                 for hwnd in unowned {
@@ -68,9 +71,16 @@ impl Replica {
         self.state.prune(now, SURFACE_MAX_AGE, |link| window_alive(link));
     }
 
-    /// Forgets everything, e.g. when the connection to the service drops.
+    /// Forgets everything but [`Self::snapshots`], e.g. when the connection to the service drops.
     pub fn reset(&mut self) {
-        *self = Self::default();
+        *self = Self { snapshots: self.snapshots, ..Self::default() };
+    }
+
+    /// How many snapshots have replaced the state, counted across resets: a reader that sees the count
+    /// change knows every swapchain it knew of was replaced, even if it never saw the replica unsynced.
+    #[must_use]
+    pub const fn snapshots(&self) -> u64 {
+        self.snapshots
     }
 
     #[must_use]
@@ -175,5 +185,17 @@ mod tests {
         // Firefox presents a covered, playing video about once a second.
         let covered = (0..30).map(|s| ms(s * 1000 + s % 3 * 50));
         assert_eq!(ticks_for_presents(covered), vec![ms(0)]);
+    }
+
+    #[test]
+    fn snapshots_are_counted_across_resets() {
+        let mut replica = Replica::new();
+        assert_eq!(replica.snapshots(), 0);
+        replica.apply(ServerMessage::Snapshot(Box::default()), |_| None);
+        replica.reset();
+        assert!(!replica.synced());
+        assert_eq!(replica.snapshots(), 1);
+        replica.apply(ServerMessage::Snapshot(Box::default()), |_| None);
+        assert_eq!(replica.snapshots(), 2);
     }
 }
