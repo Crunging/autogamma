@@ -5,17 +5,22 @@
 //! when focus moves (an out-of-context `WinEvent` hook: no injection), when a debounce deadline passes,
 //! and once a second as a heartbeat. Slow work (the elevated helper, update checks and downloads) runs
 //! on worker threads that report back through a channel.
+//!
+//! By concern: `displays` decides and applies, `shell` draws the notification-area icon, `setup`
+//! runs the elevated helper, `updates` the self-updater, and `link` keeps the service connection.
 
+mod displays;
 mod icon;
 mod link;
 mod menu;
 mod outage;
+mod setup;
+mod shell;
 mod updates;
 
 use std::cell::RefCell;
 use std::ffi::OsStr;
 use std::os::windows::io::AsRawHandle as _;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -23,8 +28,7 @@ use std::thread::JoinHandle;
 use std::time::Instant;
 
 use anyhow::Context as _;
-use autogamma_core::PresentationMode;
-use autogamma_core::policy::{Correction, Reason};
+use autogamma_core::policy::Correction;
 use autogamma_display::{Display, DisplayId, active_displays};
 use windows::Win32::Foundation::{
     ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM,
@@ -34,41 +38,33 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::RemoteDesktop::{NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
-use windows::Win32::UI::HiDpi::{
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem, GetSystemMetricsForDpi,
-    SetProcessDpiAwarenessContext,
-};
-use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_INFO, NIIF_RESPECT_QUIET_TIME, NIIF_WARNING,
-    NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NIN_BALLOONUSERCLICK, NIN_SELECT, NOTIFYICON_VERSION_4,
-    NOTIFYICONDATAW, Shell_NotifyIconW, ShellExecuteW,
-};
+use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
+use windows::Win32::UI::Shell::{NIN_BALLOONUSERCLICK, NIN_SELECT, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EVENT_OBJECT_CLOAKED,
     EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART,
-    EVENT_SYSTEM_MOVESIZEEND, FindWindowW, GetMessageW, HICON, IDOK, KillTimer, MB_ICONERROR, MB_ICONWARNING,
-    MB_OK, MB_OKCANCEL, MSG, MessageBoxW, PBT_APMRESUMEAUTOMATIC, PostMessageW, PostQuitMessage,
-    RegisterClassExW, RegisterWindowMessageW, SM_CXSMICON, SW_SHOWNORMAL, SetTimer, TranslateMessage,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY,
-    WM_DISPLAYCHANGE, WM_ENDSESSION, WM_POWERBROADCAST, WM_SETTINGCHANGE, WM_TIMER, WM_WTSSESSION_CHANGE,
-    WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_OVERLAPPED, WTS_CONSOLE_CONNECT, WTS_REMOTE_CONNECT,
-    WTS_SESSION_UNLOCK,
+    EVENT_SYSTEM_MOVESIZEEND, FindWindowW, GetMessageW, HICON, IDOK, KillTimer, MB_ICONWARNING, MB_OKCANCEL,
+    MSG, MessageBoxW, PBT_APMRESUMEAUTOMATIC, PostMessageW, PostQuitMessage, RegisterClassExW,
+    RegisterWindowMessageW, SW_SHOWNORMAL, SetTimer, TranslateMessage, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION,
+    WM_POWERBROADCAST, WM_SETTINGCHANGE, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_EX_TOOLWINDOW,
+    WS_OVERLAPPED, WTS_CONSOLE_CONNECT, WTS_REMOTE_CONNECT, WTS_SESSION_UNLOCK,
 };
 use windows::core::{HSTRING, Owned, PCWSTR, w};
 
-use self::icon::{Glyph, IconSpec};
+use self::icon::IconSpec;
 use self::link::{LinkStatus, Notify, Shared};
 use self::menu::{Command, MenuState};
 use self::outage::Outage;
+use self::setup::{HelperOutcome, HelperTask};
 use self::updates::{UpdateDone, Updates};
 use crate::config::{self, Config, ConfigFile};
 use crate::controller::{Assessment, Controller, ControllerConfig};
 use crate::corrector::Corrector;
 use crate::desktop::Win32Desktop;
-use crate::install::{self, autostart};
-use crate::live::LiveEnvironment;
+use crate::install::autostart;
 use crate::replica;
-use crate::win::{copy_wide, size_u32};
+use crate::win::size_u32;
 
 const CLASS_NAME: PCWSTR = w!("autogamma.tray");
 const MUTEX_NAME: PCWSTR = w!("Local\\autogamma.tray");
@@ -216,52 +212,6 @@ unsafe extern "system" fn on_win_event(
         let window = HWND(std::ptr::with_exposed_provenance_mut(WINDOW.load(Ordering::Relaxed)));
         // SAFETY: posting to our own window.
         let _ = unsafe { PostMessageW(Some(window), WM_APP_FOCUS, WPARAM(0), LPARAM(0)) };
-    }
-}
-
-/// What the elevated helper (this executable, run as administrator) is asked to do.
-#[derive(Debug)]
-enum HelperTask {
-    /// A first-time install also turns on Start with Windows.
-    Install {
-        first_install: bool,
-    },
-    Uninstall,
-    /// Install the release staged in `dir`.
-    Update {
-        dir: PathBuf,
-    },
-}
-
-impl HelperTask {
-    fn arguments(&self) -> String {
-        match self {
-            Self::Install { .. } => "install".to_owned(),
-            Self::Uninstall => "uninstall".to_owned(),
-            // Windows paths cannot contain quotes, and `dir` does not end in a backslash.
-            Self::Update { dir } => format!("update \"{}\"", dir.display()),
-        }
-    }
-}
-
-#[derive(Debug)]
-enum HelperOutcome {
-    Exited(u32),
-    /// The user said no to the UAC prompt.
-    Declined,
-    FailedToRun(String),
-}
-
-impl HelperOutcome {
-    /// What went wrong, for the user; `None` on success or when declined.
-    fn failure(&self) -> Option<String> {
-        match self {
-            Self::Exited(0) | Self::Declined => None,
-            Self::Exited(_) => {
-                Some(install::last_helper_error().unwrap_or_else(|| "See the log folder.".into()))
-            }
-            Self::FailedToRun(e) => Some(e.clone()),
-        }
     }
 }
 
@@ -483,66 +433,6 @@ impl App {
         Some(LRESULT(0))
     }
 
-    // ---- deciding ---------------------------------------------------------------------------
-
-    fn evaluate(&mut self) {
-        let now = autogamma_etw::now();
-        let replica = self.shared.replica();
-        if !replica.synced() {
-            drop(replica);
-            if self.outage.should_release(Instant::now(), outage::GRACE) {
-                self.release_for_outage();
-            }
-            self.assessments.clear();
-            self.refresh_shell_icon();
-            return;
-        }
-        self.outage.end();
-        let env = LiveEnvironment { desktop: &self.desktop, displays: &self.displays };
-        let assessments =
-            self.controller.tick(&env, replica.state(), &self.config.policy, &self.managed, now);
-        drop(replica);
-
-        if !self.config.paused {
-            for a in assessments.iter().filter(|a| a.changed) {
-                self.apply(a);
-            }
-        }
-        self.assessments = assessments;
-
-        match self.controller.next_deadline() {
-            Some(deadline) => {
-                let wait = deadline.saturating_since(now).as_millis().clamp(1, 10_000);
-                // SAFETY: our window.
-                unsafe { SetTimer(Some(self.hwnd), TIMER_DEADLINE, u32::try_from(wait).unwrap_or(1), None) };
-            }
-            None => self.kill_timer(TIMER_DEADLINE),
-        }
-        self.refresh_shell_icon();
-    }
-
-    fn apply(&mut self, a: &Assessment<DisplayId>) {
-        let (Some(stable), Some(screen)) = (&a.stable, self.displays.iter().find(|d| d.id == a.display))
-        else {
-            return;
-        };
-        let correction = stable.decision.correction;
-        match self.corrector.apply(screen, correction) {
-            Ok(()) => tracing::info!(
-                display = screen.friendly_name,
-                app = stable.exe.as_deref().unwrap_or("-"),
-                mode = %stable.mode,
-                %correction,
-                reason = stable.decision.reason.label(),
-                "applied",
-            ),
-            Err(e) => {
-                tracing::warn!(display = screen.friendly_name, "applying {correction}: {e}");
-                self.controller.reissue(&a.display);
-            }
-        }
-    }
-
     fn heartbeat(&mut self) {
         self.beats += 1;
         // Catch up on link-status messages a modal loop may have swallowed.
@@ -582,42 +472,6 @@ impl App {
                 tracing::warn!("cancelling the service read: {e}");
             }
         }
-    }
-
-    fn schedule_display_refresh(&self) {
-        // SAFETY: our window.
-        unsafe { SetTimer(Some(self.hwnd), TIMER_DISPLAYS, 500, None) };
-    }
-
-    /// Re-reads the displays and, if they changed (or `force`, after a settings change), recomputes which
-    /// ones are managed.
-    fn refresh_displays(&mut self, force: bool) {
-        let fresh = match active_displays() {
-            Ok(fresh) => fresh,
-            Err(e) => {
-                tracing::warn!("enumerating displays: {e}");
-                return;
-            }
-        };
-        if !force && fresh == self.displays {
-            return;
-        }
-        let managed = self.config.managed_ids(&fresh);
-        tracing::info!(?managed, "displays changed");
-        // Displays leaving management (HDR switched off, excluded) go back to identity: a PQ-domain
-        // ramp would wreck an SDR signal.
-        for id in self.managed.iter().filter(|id| !managed.contains(id)) {
-            if let Some(screen) = fresh.iter().find(|d| d.id == *id)
-                && let Err(e) = self.corrector.release(screen)
-            {
-                tracing::warn!(display = screen.friendly_name, "restoring identity: {e}");
-            }
-        }
-        self.corrector.update_displays(&fresh);
-        self.displays = fresh;
-        self.managed = managed;
-        self.controller.reissue_all();
-        self.evaluate();
     }
 
     // ---- settings ---------------------------------------------------------------------------
@@ -797,103 +651,6 @@ impl App {
         }
     }
 
-    // ---- service setup ----------------------------------------------------------------------
-
-    /// Runs the elevated helper for `task` (UAC prompt). False if one is already running.
-    fn start_helper(&mut self, task: HelperTask) -> bool {
-        if self.helper.is_some() {
-            return false;
-        }
-        let arguments = task.arguments();
-        let started = self.spawn_work("elevated-helper", move || {
-            Done::Helper(match install::run_elevated(&arguments) {
-                Ok(Some(code)) => HelperOutcome::Exited(code),
-                Ok(None) => HelperOutcome::Declined,
-                Err(e) => {
-                    tracing::error!("running the elevated helper: {e:#}");
-                    HelperOutcome::FailedToRun(format!("{e:#}"))
-                }
-            })
-        });
-        if started {
-            self.helper = Some(task);
-        }
-        started
-    }
-
-    fn on_helper_done(&mut self, outcome: &HelperOutcome) {
-        let Some(task) = self.helper.take() else { return };
-        tracing::info!(?task, ?outcome, "elevated helper finished");
-        match (task, outcome) {
-            (HelperTask::Update { .. }, _) => self.on_update_installed(outcome),
-            (_, HelperOutcome::Declined) => {}
-            (HelperTask::Uninstall, HelperOutcome::Exited(0)) => {
-                // Without the service there is nothing to decide with: leave cleanly.
-                let _ = autostart::disable();
-                self.exit();
-            }
-            (HelperTask::Install { first_install }, HelperOutcome::Exited(0)) => {
-                self.after_install(first_install);
-            }
-            (task, outcome) => {
-                let what = if matches!(task, HelperTask::Uninstall) { "removed" } else { "set up" };
-                let detail = outcome.failure().unwrap_or_default();
-                message_box(
-                    self.hwnd,
-                    &format!("The background service could not be {what}.\n\n{detail}"),
-                    MB_OK | MB_ICONERROR,
-                );
-            }
-        }
-    }
-
-    fn after_install(&mut self, first_install: bool) {
-        let Ok(installed) = install::install_dir().map(|d| d.join("autogamma.exe")) else { return };
-        // A first install starts with Windows by default; later repairs keep the user's choice but
-        // repoint it at the installed copy.
-        if (first_install || autostart::is_enabled())
-            && let Err(e) = autostart::enable(&installed)
-        {
-            tracing::warn!("enabling Start with Windows: {e}");
-        }
-        let current = std::env::current_exe().ok();
-        let running_installed = current.as_deref().is_some_and(|c| same_file(c, &installed));
-        if running_installed {
-            self.balloon("autogamma is set up", "Gamma now follows what each display shows.", false);
-        } else {
-            tracing::info!(path = %installed.display(), "handing over to the installed copy");
-            self.handover(&installed, &[]);
-        }
-    }
-
-    /// Starts `exe` and exits, leaving the ramps as they are for it to adopt.
-    fn handover(&mut self, exe: &Path, args: &[&str]) {
-        // Release the single-instance mutex first so the new copy can start.
-        drop(self.instance_mutex.take());
-        let Err(error) = std::process::Command::new(exe).args(args).spawn() else {
-            self.remove_shell_icon();
-            // SAFETY: our window.
-            let _ = unsafe { DestroyWindow(self.hwnd) };
-            return;
-        };
-        tracing::error!("starting {}: {error}", exe.display());
-        // Carry on as the running copy, which must hold the mutex again so no second tray can start.
-        match claim_instance() {
-            Ok(Some(mutex)) => self.instance_mutex = Some(mutex),
-            Ok(None) => {
-                tracing::warn!("another autogamma started meanwhile; leaving it in charge");
-                self.exit();
-                return;
-            }
-            Err(e) => tracing::error!("{e:#}"),
-        }
-        self.balloon(
-            "autogamma could not restart",
-            &format!("Starting {} failed: {error}. Quit autogamma and start it again.", exe.display()),
-            true,
-        );
-    }
-
     fn on_link_status(&mut self) {
         let status = self.shared.status();
         if status == self.status {
@@ -911,169 +668,6 @@ impl App {
         }
         self.status = status;
         self.evaluate();
-    }
-
-    // ---- shell icon -------------------------------------------------------------------------
-
-    fn icon_spec(&self) -> IconSpec {
-        let alert =
-            matches!(self.status, LinkStatus::NotInstalled | LinkStatus::NotRunning | LinkStatus::Failed(_));
-        let glyph = if self.config.paused {
-            Glyph::Paused
-        } else if self.managed.is_empty() || self.assessments.iter().all(|a| a.stable.is_none()) {
-            Glyph::Idle
-        } else if self
-            .managed
-            .iter()
-            .any(|d| self.corrector.is_correcting(d) || self.corrector.is_releasing(d))
-        {
-            Glyph::Correcting
-        } else {
-            Glyph::Passthrough
-        };
-        IconSpec { glyph, alert }
-    }
-
-    fn status_lines(&self) -> Vec<String> {
-        let headline = match &self.status {
-            LinkStatus::NotInstalled => Some("Background service not set up".to_owned()),
-            LinkStatus::NotRunning => Some("Background service not running".to_owned()),
-            LinkStatus::Failed(e) => Some(format!("Service problem: {e}")),
-            LinkStatus::Connecting => Some("Connecting to the background service…".to_owned()),
-            LinkStatus::Connected { .. } => None,
-        };
-        let mut lines: Vec<String> = headline.into_iter().collect();
-        if self.config.paused {
-            lines.push("Paused: no corrections".into());
-        }
-        if self.managed.is_empty() {
-            lines.push("No HDR displays: nothing to correct".into());
-        }
-        for a in &self.assessments {
-            let name = self
-                .displays
-                .iter()
-                .find(|d| d.id == a.display)
-                .map_or_else(|| a.display.to_string(), |d| d.friendly_name.clone());
-            let line = match &a.stable {
-                None => format!("{name}: settling…"),
-                Some(s) => {
-                    let app = s.exe.as_deref().unwrap_or("desktop");
-                    let mode =
-                        if s.mode == PresentationMode::Unknown { PresentationMode::Sdr } else { s.mode };
-                    // What the display actually shows, which a failed write or a pause can keep from
-                    // matching the decision.
-                    let correcting = self.corrector.is_correcting(&a.display);
-                    let wanted = s.decision.correction == Correction::On && !self.config.paused;
-                    let action = if self.corrector.is_releasing(&a.display) {
-                        "switching correction off…"
-                    } else if correcting == wanted {
-                        if correcting { "correcting" } else { "not correcting" }
-                    } else if wanted {
-                        "correction failed, retrying"
-                    } else {
-                        "correcting"
-                    };
-                    let why = if s.decision.reason == Reason::AppOverride && correcting == wanted {
-                        " (your choice)"
-                    } else {
-                        ""
-                    };
-                    format!("{name}: {app} · {mode} · {action}{why}")
-                }
-            };
-            lines.push(line);
-        }
-        lines
-    }
-
-    fn refresh_shell_icon(&mut self) {
-        let spec = self.icon_spec();
-        let mut tooltip = format!("autogamma\n{}", self.status_lines().join("\n"));
-        if tooltip.chars().count() > 127 {
-            tooltip = tooltip.chars().take(126).chain(std::iter::once('…')).collect();
-        }
-        let icon_changed = self.icon.as_ref().is_none_or(|(s, _)| *s != spec);
-        if icon_changed {
-            match icon::create(spec, icon_size()) {
-                Ok(handle) => self.icon = Some((spec, handle)),
-                Err(e) => tracing::warn!("drawing the tray icon: {e}"),
-            }
-        }
-        if !icon_changed && self.icon_added && tooltip == self.tooltip {
-            return;
-        }
-        self.tooltip = tooltip;
-        let mut data = self.notify_data();
-        data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
-        data.uCallbackMessage = WM_APP_TRAY;
-        data.hIcon = self.icon.as_ref().map_or_else(HICON::default, |(_, h)| **h);
-        copy_wide(&mut data.szTip, &self.tooltip);
-        if self.icon_added {
-            // SAFETY: `data` is fully initialized.
-            let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &raw const data) };
-        } else {
-            // SAFETY: as above.
-            self.icon_added = unsafe { Shell_NotifyIconW(NIM_ADD, &raw const data) }.as_bool();
-            if self.icon_added {
-                data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
-                // SAFETY: as above.
-                let _ = unsafe { Shell_NotifyIconW(NIM_SETVERSION, &raw const data) };
-            }
-        }
-    }
-
-    fn balloon(&self, title: &str, text: &str, warning: bool) {
-        let mut data = self.notify_data();
-        data.uFlags = NIF_INFO;
-        copy_wide(&mut data.szInfoTitle, title);
-        copy_wide(&mut data.szInfo, text);
-        data.dwInfoFlags = (if warning { NIIF_WARNING } else { NIIF_INFO }) | NIIF_RESPECT_QUIET_TIME;
-        // SAFETY: `data` is fully initialized.
-        let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &raw const data) };
-    }
-
-    fn notify_data(&self) -> NOTIFYICONDATAW {
-        NOTIFYICONDATAW {
-            cbSize: size_u32::<NOTIFYICONDATAW>(),
-            hWnd: self.hwnd,
-            uID: TRAY_ID,
-            ..Default::default()
-        }
-    }
-
-    fn remove_shell_icon(&mut self) {
-        if self.icon_added {
-            let data = self.notify_data();
-            // SAFETY: `data` identifies our icon.
-            let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &raw const data) };
-            self.icon_added = false;
-        }
-    }
-
-    /// The service has been gone for [`outage::GRACE`]: hand the displays back to Windows (see
-    /// [`outage`]).
-    fn release_for_outage(&mut self) {
-        if self.managed.iter().any(|id| self.corrector.is_correcting(id)) {
-            tracing::warn!(
-                "service unavailable for {}s; restoring default gamma until it is back",
-                outage::GRACE.as_secs()
-            );
-            self.release_managed();
-        }
-        // Once the service is back, the first synced tick applies every display again.
-        self.controller.reissue_all();
-    }
-
-    /// Puts identity on every managed display, guarded or not.
-    fn release_managed(&mut self) {
-        for id in &self.managed {
-            if let Some(screen) = self.displays.iter().find(|d| d.id == *id)
-                && let Err(e) = self.corrector.release(screen)
-            {
-                tracing::warn!(display = screen.friendly_name, "restoring identity: {e}");
-            }
-        }
     }
 
     fn kill_timer(&self, id: usize) {
@@ -1111,14 +705,6 @@ fn claim_instance() -> anyhow::Result<Option<Owned<HANDLE>>> {
     Ok((!taken).then_some(mutex))
 }
 
-fn icon_size() -> u32 {
-    // SAFETY: no preconditions.
-    let dpi = unsafe { GetDpiForSystem() };
-    // SAFETY: no preconditions.
-    let size = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, dpi) };
-    u32::try_from(size).ok().filter(|&s| s > 0).unwrap_or(16)
-}
-
 /// Opens a file, folder or URL the way Explorer would.
 fn shell_open(target: impl AsRef<OsStr>) -> bool {
     let target = HSTRING::from(target.as_ref());
@@ -1135,11 +721,4 @@ fn message_box(
 ) -> i32 {
     // SAFETY: valid strings and our window as the owner.
     unsafe { MessageBoxW(Some(hwnd), &HSTRING::from(text), w!("autogamma"), style) }.0
-}
-
-fn same_file(a: &Path, b: &Path) -> bool {
-    match (a.canonicalize(), b.canonicalize()) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
-    }
 }
