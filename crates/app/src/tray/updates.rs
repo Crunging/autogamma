@@ -34,11 +34,25 @@ pub(super) enum UpdateDone {
 enum Phase {
     #[default]
     Idle,
-    Checking,
+    /// Holds the update found earlier, if any, to offer again should this check fail.
+    Checking(Option<Offer>),
     Available(Offer),
     Downloading(Version),
     /// The elevated helper is installing it; kept to offer again if that is declined or fails.
     Installing(Offer),
+}
+
+/// What a finished check found, for the user.
+#[derive(Debug)]
+enum Checked {
+    /// `version` can be installed; `new` if no notification has announced it yet.
+    Available {
+        version: Version,
+        new: bool,
+    },
+    /// Nothing newer than this build.
+    Latest,
+    Failed(anyhow::Error),
 }
 
 #[derive(Debug)]
@@ -71,6 +85,52 @@ impl Updates {
         }
         true
     }
+
+    /// A check started.
+    fn checking(&mut self) {
+        let known = match std::mem::take(&mut self.phase) {
+            Phase::Available(offer) => Some(offer),
+            _ => None,
+        };
+        self.phase = Phase::Checking(known);
+    }
+
+    /// The check finished with `result`.
+    fn checked(&mut self, result: anyhow::Result<Option<Offer>>) -> Checked {
+        let known = match std::mem::take(&mut self.phase) {
+            Phase::Checking(known) => known,
+            _ => None,
+        };
+        match result {
+            Ok(Some(offer)) => {
+                let version = offer.version();
+                self.phase = Phase::Available(offer);
+                Checked::Available { version, new: self.announce(version) }
+            }
+            Ok(None) => Checked::Latest,
+            // No answer (offline, rate-limited) says nothing about the release found earlier, which is
+            // still signed, newer and installable: the menu keeps offering it. The failure itself
+            // leaves nothing in the menu; an automatic check is retried within the hour.
+            Err(e) => {
+                if let Some(offer) = known {
+                    self.phase = Phase::Available(offer);
+                }
+                Checked::Failed(e)
+            }
+        }
+    }
+
+    /// The menu's view of updates.
+    fn view(&self, automatic: bool) -> UpdateView {
+        let (activity, available) = match &self.phase {
+            Phase::Idle => (None, None),
+            Phase::Checking(_) => (Some("Checking for updates…".to_owned()), None),
+            Phase::Available(offer) => (None, Some(offer.version().to_string())),
+            Phase::Downloading(version) => (Some(format!("Downloading autogamma {version}…")), None),
+            Phase::Installing(offer) => (Some(format!("Installing autogamma {}…", offer.version())), None),
+        };
+        UpdateView { current: crate::VERSION.to_owned(), available, activity, automatic }
+    }
 }
 
 impl App {
@@ -100,7 +160,7 @@ impl App {
             Done::Update(UpdateDone::Checked { manual, result: update::check() })
         });
         if started {
-            self.updates.phase = Phase::Checking;
+            self.updates.checking();
         }
     }
 
@@ -112,13 +172,9 @@ impl App {
     }
 
     fn on_checked(&mut self, manual: bool, result: anyhow::Result<Option<Offer>>) {
-        self.updates.phase = Phase::Idle;
-        match result {
-            Ok(Some(offer)) => {
-                let version = offer.version();
+        match self.updates.checked(result) {
+            Checked::Available { version, new } => {
                 tracing::info!(%version, "update available");
-                let new = self.updates.announce(version);
-                self.updates.phase = Phase::Available(offer);
                 if manual {
                     let text = format!(
                         "autogamma {version} is available (you have {}).\n\nUpdate now? Windows will ask for \
@@ -136,7 +192,7 @@ impl App {
                     );
                 }
             }
-            Ok(None) => {
+            Checked::Latest => {
                 tracing::debug!("no newer release");
                 if manual {
                     self.balloon(
@@ -146,7 +202,7 @@ impl App {
                     );
                 }
             }
-            Err(e) => {
+            Checked::Failed(e) => {
                 tracing::warn!("checking for updates: {e:#}");
                 if manual {
                     self.balloon("Could not check for updates", &format!("{e:#}"), true);
@@ -222,22 +278,7 @@ impl App {
 
     /// The menu's view of updates; `None` until the service is set up.
     pub(super) fn update_view(&self) -> Option<UpdateView> {
-        if self.status == LinkStatus::NotInstalled {
-            return None;
-        }
-        let (activity, available) = match &self.updates.phase {
-            Phase::Idle => (None, None),
-            Phase::Checking => (Some("Checking for updates…".to_owned()), None),
-            Phase::Available(offer) => (None, Some(offer.version().to_string())),
-            Phase::Downloading(version) => (Some(format!("Downloading autogamma {version}…")), None),
-            Phase::Installing(offer) => (Some(format!("Installing autogamma {}…", offer.version())), None),
-        };
-        Some(UpdateView {
-            current: crate::VERSION.to_owned(),
-            available,
-            activity,
-            automatic: self.config.check_for_updates,
-        })
+        (self.status != LinkStatus::NotInstalled).then(|| self.updates.view(self.config.check_for_updates))
     }
 }
 
@@ -301,5 +342,49 @@ mod tests {
         let mut updates = start(&dir.0);
         assert!(updates.announce(version("9.0.0")));
         assert!(!updates.announce(version("9.0.0")));
+    }
+
+    /// Runs a check that ends with `result`, as its worker thread reports it.
+    fn check(updates: &mut Updates, result: anyhow::Result<Option<&str>>) -> Checked {
+        updates.checking();
+        updates.checked(result.map(|found| found.map(|v| Offer::of(version(v)))))
+    }
+
+    /// What the menu offers to install, and its activity line.
+    fn offered(updates: &Updates) -> (Option<String>, Option<String>) {
+        let view = updates.view(true);
+        (view.available, view.activity)
+    }
+
+    #[test]
+    fn a_failed_check_keeps_offering_a_known_update() {
+        let mut updates = Updates::new(None);
+        assert!(matches!(check(&mut updates, Ok(Some("9.0.0"))), Checked::Available { new: true, .. }));
+        updates.checking();
+        assert_eq!(offered(&updates), (None, Some("Checking for updates…".into())));
+
+        let failed = updates.checked(Err(anyhow::anyhow!("no network")));
+        assert!(matches!(failed, Checked::Failed(_)), "{failed:?}");
+        // The failure leaves no trace in the menu, and the update is still there to install.
+        assert_eq!(offered(&updates), (Some("9.0.0".into()), None));
+        assert!(matches!(&updates.phase, Phase::Available(offer) if offer.version() == version("9.0.0")));
+
+        let again = check(&mut updates, Ok(Some("9.0.0")));
+        assert!(matches!(again, Checked::Available { new: false, .. }), "{again:?}");
+    }
+
+    #[test]
+    fn a_failed_check_without_a_known_update_offers_nothing() {
+        let mut updates = Updates::new(None);
+        assert!(matches!(check(&mut updates, Err(anyhow::anyhow!("rate limited"))), Checked::Failed(_)));
+        assert_eq!(offered(&updates), (None, None));
+    }
+
+    #[test]
+    fn a_check_that_finds_nothing_newer_withdraws_a_known_update() {
+        let mut updates = Updates::new(None);
+        check(&mut updates, Ok(Some("9.0.0")));
+        assert!(matches!(check(&mut updates, Ok(None)), Checked::Latest));
+        assert_eq!(offered(&updates), (None, None));
     }
 }
