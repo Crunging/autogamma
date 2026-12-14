@@ -396,7 +396,8 @@ impl Staged {
         mut move_into_place: impl FnMut(&Path, &Path) -> io::Result<()>,
     ) -> anyhow::Result<Swapped> {
         let mut swapped = Swapped { files: Vec::new() };
-        for (path, to) in std::mem::take(&mut self.files) {
+        let mut pending = std::mem::take(&mut self.files).into_iter();
+        while let Some((path, to)) = pending.next() {
             let aside = to.exists().then(|| sibling(&to, &format!(".old-{}", std::process::id())));
             let result = match &aside {
                 Some(aside) => {
@@ -416,6 +417,8 @@ impl Staged {
                 }
                 let _ = std::fs::remove_file(&path);
                 swapped.roll_back();
+                // The files not reached yet go back to `self`, whose drop deletes their staged copies.
+                self.files.extend(pending);
                 return Err(e);
             }
             swapped.files.push(Swap { to, aside });
@@ -767,6 +770,18 @@ mod tests {
         let mut scm = FakeScm { fail: Some("start"), ..FakeScm::default() };
         transact(Some(&new_release()), &dir.0, &mut scm, rename_patiently).unwrap_err();
         assert_eq!(versions(&dir), ["new", "new"]);
+        assert_eq!(dir.names(), ["autogamma-cli.exe", "autogamma.exe"]);
+    }
+
+    #[test]
+    fn a_failed_first_move_leaves_no_staged_files_behind() {
+        let dir = Scratch::new("audit-first-move");
+        installed(&dir);
+        let mut scm = FakeScm { installed: Some(true), ..FakeScm::default() };
+        transact(Some(&new_release()), &dir.0, &mut scm, |_, _| Err(io::Error::other("first move failed")))
+            .unwrap_err();
+        assert_eq!(versions(&dir), ["old", "old"]);
+        assert_eq!(scm.log, ["stop", "start"]);
         assert_eq!(dir.names(), ["autogamma-cli.exe", "autogamma.exe"]);
     }
 }
