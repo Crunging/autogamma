@@ -179,7 +179,7 @@ impl Format {
         match self.0 {
             0 => FormatKind::Unknown,
             28 | 29 | 87 | 88 | 91 | 93 | 103 | 107 => FormatKind::Bpc8,
-            24 | 25 | 89 | 104 | 115 => FormatKind::Bpc10,
+            24 | 25 | 89 | 104 | 108 => FormatKind::Bpc10,
             10 => FormatKind::Fp16,
             _ => FormatKind::Other,
         }
@@ -211,7 +211,8 @@ impl Format {
             104 => "P010",
             105 => "P016",
             107 => "YUY2",
-            115 => "Y210",
+            108 => "Y210",
+            115 => "B4G4R4A4_UNORM",
             _ => return None,
         })
     }
@@ -276,6 +277,14 @@ mod tests {
         for (n, defined) in [(188, false), (189, true), (191, true), (192, false), (u32::MAX, false)] {
             assert_eq!(Format(n).is_defined(), defined, "format {n}");
         }
+    }
+
+    #[test]
+    fn y210_is_ten_bit_under_its_own_number() {
+        assert_eq!(Format(108).kind(), FormatKind::Bpc10);
+        assert_eq!(Format(108).name(), Some("Y210"));
+        // 115 is a 4-bit format, once mistaken for Y210 here.
+        assert_eq!(Format(115).kind(), FormatKind::Other);
     }
 
     #[test]
