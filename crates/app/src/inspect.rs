@@ -150,7 +150,7 @@ impl Report {
         swapchains.sort_unstable_by_key(|s| (s.key.pid, s.first_seen, s.key.ptr));
         report.line(&format!("swapchains of the process tree ({}):", swapchains.len()), "sc");
         for sc in swapchains {
-            report.swapchain(sc, chosen.contains(&sc.key), desktop, now, cfg);
+            report.swapchain(sc, chosen.contains(&sc.key), desktop, now);
         }
         Ok(report)
     }
@@ -162,14 +162,7 @@ impl Report {
         self.key.push('\n');
     }
 
-    fn swapchain(
-        &mut self,
-        sc: &SwapChain,
-        chosen: bool,
-        desktop: &Win32Desktop,
-        now: MonoTime,
-        cfg: &ResolveConfig,
-    ) {
+    fn swapchain(&mut self, sc: &SwapChain, chosen: bool, desktop: &Win32Desktop, now: MonoTime) {
         let mode = match sc.definitive_mode() {
             Some(mode) => mode.to_string(),
             None => format!("{} (guessed from the format)", sc.tentative_mode()),
@@ -178,7 +171,7 @@ impl Report {
             History::Complete => "created while watched",
             History::PreSession => "pre-session",
         };
-        let presenting = sc.presented_within(now, cfg.activity_window);
+        let presenting = sc.presenting_at(now);
         let activity = match sc.last_present {
             Some(t) => {
                 let age = now.saturating_since(t).as_secs_f64();

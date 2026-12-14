@@ -119,7 +119,8 @@ pub const PRUNE_INTERVAL: Duration = Duration::from_secs(5);
 
 #[cfg(test)]
 mod tests {
-    use autogamma_core::{Stamped, SurfaceLuid};
+    use autogamma_core::compact::{Compactor, CompactorConfig};
+    use autogamma_core::{Stamped, SurfaceLuid, SwapChainKey};
 
     use super::*;
 
@@ -155,6 +156,35 @@ mod tests {
         // The handle now belongs to pid 7.
         replica.prune(T, |link| link.owner == Some(Pid(7)));
         assert!(replica.state().window_link(Hwnd(0x10)).is_none());
+    }
+
+    /// Feeds one swapchain's presents through the service's state and compactor into a replica, and
+    /// returns when the replica asked for a tick.
+    fn ticks_for_presents(times: impl IntoIterator<Item = MonoTime>) -> Vec<MonoTime> {
+        let key = SwapChainKey::new(10, 0xA);
+        let (mut service, mut compactor) =
+            (PresentationState::new(), Compactor::new(CompactorConfig::default()));
+        let mut replica = Replica::new();
+        replica.apply(ServerMessage::Snapshot(Box::default()), |_| None);
+        times
+            .into_iter()
+            .filter(|&t| {
+                let stamped = Stamped::new(t, Observation::Presented { key });
+                let effect = service.apply(&stamped);
+                compactor.admit(&stamped, effect) && replica.apply(ServerMessage::Event(stamped), |_| None)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_swapchain_presenting_again_after_going_idle_is_worth_a_tick() {
+        let ms = |ms: u64| T + Duration::from_millis(ms);
+        // A video plays at 60 fps for 2 s, pauses for 5 s, then plays again.
+        let frames = (0..120).chain(420..540).map(|frame| ms(frame * 1000 / 60));
+        assert_eq!(ticks_for_presents(frames), vec![ms(0), ms(7000)]);
+        // Firefox presents a covered, playing video about once a second.
+        let covered = (0..30).map(|s| ms(s * 1000 + s % 3 * 50));
+        assert_eq!(ticks_for_presents(covered), vec![ms(0)]);
     }
 
     #[test]
