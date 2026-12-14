@@ -568,10 +568,15 @@ impl App {
                 self.config_error = None;
                 self.set_config(config);
             }
-            // The settings in effect stay; the icon, tooltip and menu say what is wrong, without a
-            // notification for every save of a half-done edit.
+            // The settings in effect stay, and the icon, tooltip and menu say what is wrong. Whoever
+            // just saved the file is also told, once per mistake: not again for a save that leaves it
+            // in, and not at startup, where nobody is editing.
             Err(e) => {
                 tracing::error!("{e}");
+                if !self.config_error.as_ref().is_some_and(|known| known.same_as(&e)) {
+                    let text = format!("{}: {}", e.summary(), e.reason());
+                    self.balloon("autogamma settings not applied", &text, true);
+                }
                 self.config_error = Some(e);
                 self.refresh_shell_icon();
             }

@@ -114,6 +114,22 @@ impl ConfigError {
             Self::Write { .. } => "Settings file cannot be saved".to_owned(),
         }
     }
+
+    /// What the parser or the system said about it, without the path: the detail that goes under
+    /// [`summary`](Self::summary) in a notification.
+    #[must_use]
+    pub fn reason(&self) -> String {
+        match self {
+            Self::Read { source, .. } | Self::Write { source, .. } => source.to_string(),
+            Self::Parse { source, .. } => source.message().to_owned(),
+        }
+    }
+
+    /// Whether `other` reports the same problem: the file saved again with the mistake still in it.
+    #[must_use]
+    pub fn same_as(&self, other: &Self) -> bool {
+        self.to_string() == other.to_string()
+    }
 }
 
 impl ConfigFile {
@@ -288,6 +304,27 @@ mod tests {
         let refused = file.save(&paused_defaults()).unwrap_err();
         assert!(matches!(refused, ConfigError::Parse { line: Some(5), .. }), "{refused}");
         assert_eq!(fs::read_to_string(&path).unwrap(), TYPO);
+    }
+
+    #[test]
+    fn an_error_names_its_cause_and_is_told_apart_from_another() {
+        let dir = Scratch::new("config-error-detail");
+        let path = dir.0.join("config.toml");
+        fs::write(&path, TYPO).unwrap();
+        let mut file = ConfigFile::at(path.clone());
+        let error = file.load().unwrap_err();
+        let reason = error.reason();
+        assert!(
+            reason.contains("`of`") && !reason.contains("config.toml") && !reason.contains('\n'),
+            "{reason}"
+        );
+
+        // Saved again as it is, the mistake is the same one; a different mistake is not.
+        assert!(file.load().unwrap_err().same_as(&error));
+        fs::write(&path, TYPO.replace("\"2.4\"", "2.4")).unwrap();
+        let other = file.load().unwrap_err();
+        assert!(matches!(other, ConfigError::Parse { line: Some(1), .. }), "{other}");
+        assert!(!other.same_as(&error));
     }
 
     #[test]
