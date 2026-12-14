@@ -71,6 +71,13 @@ impl Corrector {
         self.gamma.set(display, None)
     }
 
+    /// Puts identity back on `display` if it shows a correction this app makes, at any target or
+    /// SDR white level (one a crashed run left behind, say), and leaves any other ramp alone.
+    /// Returns whether it wrote identity.
+    pub fn release_if_ours(&mut self, display: &Display) -> Result<bool, RampError> {
+        self.gamma.release_if_ours(display)
+    }
+
     /// Restores identity everywhere we wrote, except on displays left to another program. Call on
     /// shutdown and pause.
     pub fn release_all(&mut self) -> Vec<(DisplayId, RampError)> {

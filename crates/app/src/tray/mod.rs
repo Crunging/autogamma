@@ -349,8 +349,7 @@ impl App {
         }
         self.install_hooks();
         if self.config.paused {
-            // Paused means untouched: clear anything a previous run (or another tool) left behind.
-            self.release_managed();
+            self.release_leftovers();
         }
         // SAFETY: our window; session notifications are unregistered automatically when it is destroyed.
         if let Err(e) = unsafe { WTSRegisterSessionNotification(self.hwnd, NOTIFY_FOR_THIS_SESSION) } {

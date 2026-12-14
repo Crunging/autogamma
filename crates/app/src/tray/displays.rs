@@ -177,6 +177,18 @@ impl App {
         self.controller.forget_decisions();
     }
 
+    /// Clears a correction an earlier run left on a managed display, for a paused start: paused
+    /// means untouched by us, and a ramp another program loaded is not ours to clear.
+    pub(super) fn release_leftovers(&mut self) {
+        for id in &self.managed {
+            if let Some(screen) = self.displays.iter().find(|d| d.id == *id)
+                && let Err(e) = self.corrector.release_if_ours(screen)
+            {
+                tracing::warn!(display = screen.friendly_name, "clearing a leftover correction: {e}");
+            }
+        }
+    }
+
     /// Puts identity on every managed display, guarded or not.
     pub(super) fn release_managed(&mut self) {
         for id in &self.managed {

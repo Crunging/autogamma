@@ -383,6 +383,39 @@ impl<D: RampDevice> GammaController<D> {
         self.write_guarded(id, gdi_name, ramp, verifiable, Origin::Guarded(overwrites))
     }
 
+    /// Restores identity on `display` if it shows a correction [`GammaRamp::hdr_correction`]
+    /// builds ([`GammaRamp::is_hdr_correction`]), whoever wrote it: a run that crashed or was
+    /// killed leaves its correction behind. Any other ramp (another program's calibration, say) is
+    /// left alone, and so is a yielded display. A display this controller wrote to is released as
+    /// [`set`](Self::set) with `None` releases it. Returns whether identity was written.
+    ///
+    /// If the identity write fails, or read-back still shows the correction after it, the display
+    /// is releasing, as after `set`.
+    pub fn release_if_ours(&mut self, display: &Display) -> Result<bool, RampError> {
+        let Display { id, gdi_name, .. } = display;
+        if self.yielded.contains_key(id) {
+            return Ok(false);
+        }
+        if self.guarded.contains_key(id) || self.releasing.contains_key(id) || self.unsettled.contains_key(id)
+        {
+            return self.set(display, None).map(|()| true);
+        }
+        let current = self.device.read(gdi_name)?;
+        if current.matches(&GammaRamp::IDENTITY, RAMP_MATCH_TOLERANCE) {
+            return Ok(false);
+        }
+        if !current.is_hdr_correction(RAMP_MATCH_TOLERANCE) {
+            debug!(display = %id, ramp = ?current, "gamma ramp is not a correction of ours; leaving it");
+            return Ok(false);
+        }
+        info!(display = %id, %gdi_name, "clearing a gamma correction an earlier run left behind");
+        let result = write_identity(&mut self.device, gdi_name, Some(&current));
+        if result.is_err() {
+            self.releasing.insert(id.clone(), Owed { gdi_name: gdi_name.clone(), ours: Some(current) });
+        }
+        result.map(|()| true)
+    }
+
     /// Writes `ramp` to `id` and guards it, or leaves `id` unsettled if the write fails.
     fn write_guarded(
         &mut self,
@@ -1081,6 +1114,60 @@ mod tests {
             }
         }
         assert!(!ctl.is_yielded(&d1.id));
+    }
+
+    #[test]
+    fn clears_a_correction_an_earlier_run_left_at_any_white_level() {
+        for (target, white) in [(GammaTarget::Gamma22, 203.0), (GammaTarget::Gamma24, 417.5)] {
+            let (mut ctl, d1) = (controller(), display(1));
+            let leftover = GammaRamp::hdr_correction(target, white, true);
+            ctl.device_mut().hardware.insert(d1.gdi_name.clone(), leftover);
+            assert!(ctl.release_if_ours(&d1).unwrap(), "{target} @ {white}");
+            assert!(ctl.device().on(&d1.gdi_name).is_identity());
+            assert!(!ctl.owes_identity());
+        }
+    }
+
+    #[test]
+    fn leaves_a_ramp_that_is_not_a_correction_of_ours() {
+        let (mut ctl, d1, d2) = (controller(), display(1), display(2));
+        ctl.device_mut().hardware.insert(d1.gdi_name.clone(), theirs());
+        assert!(!ctl.release_if_ours(&d1).unwrap());
+        assert!(!ctl.release_if_ours(&d2).unwrap(), "identity already");
+        assert_eq!(ctl.device().writes.len(), 0);
+        assert_eq!(ctl.device().on(&d1.gdi_name), &theirs());
+
+        ctl.device_mut().unreadable = true;
+        ctl.device_mut().hardware.insert(d2.gdi_name.clone(), correction());
+        assert!(ctl.release_if_ours(&d2).is_err(), "a ramp it cannot see is not cleared");
+        assert_eq!(ctl.device().writes.len(), 0);
+    }
+
+    #[test]
+    fn a_leftover_correction_that_will_not_clear_is_retried() {
+        let (mut ctl, d1) = (controller(), display(1));
+        ctl.device_mut().hardware.insert(d1.gdi_name.clone(), correction());
+        ctl.device_mut().ignore_writes = 1;
+        assert!(matches!(ctl.release_if_ours(&d1), Err(RampError::Ignored(_))));
+        assert!(ctl.is_releasing(&d1.id));
+        ctl.verify_and_restore(at(0));
+        assert!(ctl.device().on(&d1.gdi_name).is_identity());
+        assert!(!ctl.is_releasing(&d1.id));
+    }
+
+    #[test]
+    fn clearing_leftovers_releases_our_own_ramp_and_leaves_a_yielded_display() {
+        let (mut ctl, d1, d2) = (controller(), display(1), display(2));
+        let ours = GammaRamp::from_lut(&[0.0, 0.8], false);
+        ctl.set(&d1, Some(&ours)).unwrap();
+        assert!(ctl.release_if_ours(&d1).unwrap(), "known to be ours, whatever its shape");
+        assert!(ctl.device().on(&d1.gdi_name).is_identity());
+
+        ctl.set(&d2, Some(&correction())).unwrap();
+        fight(&mut ctl, &d2, 0, 2);
+        let writes = ctl.device().writes.len();
+        assert!(!ctl.release_if_ours(&d2).unwrap());
+        assert_eq!(ctl.device().writes.len(), writes);
     }
 
     #[test]
