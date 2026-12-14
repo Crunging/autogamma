@@ -1171,6 +1171,7 @@ name = "xtask"
 version = "0.2.2"
 dependencies = [
  "anyhow",
+ "autogamma-core",
  "autogamma-release",
  "clap",
  "minisign",
