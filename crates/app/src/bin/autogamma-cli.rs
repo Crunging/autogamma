@@ -45,6 +45,7 @@ enum Command {
 }
 
 fn main() -> ExitCode {
+    autogamma::win::restrict_dll_search();
     autogamma::logging::to_stderr();
     let cli = Cli::parse();
     let result = match cli.command {

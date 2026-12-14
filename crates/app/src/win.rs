@@ -5,13 +5,29 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
 
 use autogamma_core::Hwnd;
-use windows::Win32::Foundation::{HANDLE, HWND};
-use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+use windows::Win32::Foundation::{HANDLE, HLOCAL, HWND, LocalFree};
+use windows::Win32::Security::Authorization::{
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows::Win32::Security::{
+    GetTokenInformation, PSECURITY_DESCRIPTOR, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
+};
 use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::Shell::{KF_FLAG_DEFAULT, SHGetKnownFolderPath};
-use windows::core::{GUID, Owned};
+use windows::core::{GUID, HSTRING, Owned};
+
+/// Makes every later `LoadLibrary` of a bare DLL name look in System32 only, never in the folder the
+/// executable was started from (a Downloads folder, where anything can drop a DLL) or the current
+/// directory. Called first thing in `main`; the static imports, loaded before `main`, are held to
+/// System32 by the `/DEPENDENTLOADFLAG` the binaries are linked with (`build.rs`).
+pub fn restrict_dll_search() {
+    // SAFETY: no preconditions; LOAD_LIBRARY_SEARCH_SYSTEM32 is a valid flag. It only fails for an
+    // invalid flag, and the process then keeps the default search order it would have had anyway.
+    let _ = unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) };
+}
 
 /// A NUL-terminated UTF-16 copy of `s`.
 #[must_use]
@@ -98,6 +114,49 @@ pub fn known_folder(id: &GUID) -> std::io::Result<PathBuf> {
     // SAFETY: allocated by the shell with CoTaskMemAlloc, freed exactly once.
     unsafe { CoTaskMemFree(Some(path.0.cast_const().cast())) };
     Ok(PathBuf::from(OsString::from_wide(&result)))
+}
+
+/// A self-relative security descriptor in memory from `LocalAlloc`, freed on drop.
+#[derive(Debug)]
+pub struct SecurityDescriptor(PSECURITY_DESCRIPTOR);
+
+impl SecurityDescriptor {
+    pub fn from_sddl(sddl: &str) -> std::io::Result<Self> {
+        let mut descriptor = PSECURITY_DESCRIPTOR::default();
+        // SAFETY: valid SDDL string; `descriptor` receives a LocalAlloc'd buffer we free on drop.
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                &HSTRING::from(sddl),
+                SDDL_REVISION_1,
+                &raw mut descriptor,
+                None,
+            )
+        }?;
+        Ok(Self(descriptor))
+    }
+
+    /// Takes ownership of `descriptor`, such as one `GetSecurityInfo` returned.
+    ///
+    /// # Safety
+    ///
+    /// `descriptor` must be a valid security descriptor allocated with `LocalAlloc` and owned by no one
+    /// else.
+    #[must_use]
+    pub const unsafe fn from_local(descriptor: PSECURITY_DESCRIPTOR) -> Self {
+        Self(descriptor)
+    }
+
+    #[must_use]
+    pub const fn as_ptr(&self) -> PSECURITY_DESCRIPTOR {
+        self.0
+    }
+}
+
+impl Drop for SecurityDescriptor {
+    fn drop(&mut self) {
+        // SAFETY: allocated with LocalAlloc (see the constructors) and freed only here.
+        unsafe { LocalFree(Some(HLOCAL(self.0.0))) };
+    }
 }
 
 /// Local wall-clock time as `HH:MM:SS.mmm`.

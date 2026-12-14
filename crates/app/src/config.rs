@@ -10,6 +10,7 @@ use autogamma_display::{Display, DisplayId, GammaTarget};
 use serde::{Deserialize, Serialize};
 use windows::Win32::UI::Shell::{FOLDERID_LocalAppData, FOLDERID_ProgramData, FOLDERID_RoamingAppData};
 
+use crate::protected_dir::{self, ADMINISTRATORS_AND_SYSTEM};
 use crate::win::known_folder;
 
 pub const APP_DIR: &str = "autogamma";
@@ -162,9 +163,22 @@ pub fn user_log_dir() -> io::Result<PathBuf> {
     Ok(known_folder(&FOLDERID_LocalAppData)?.join(APP_DIR).join("logs"))
 }
 
-/// Where the service writes its logs: `%ProgramData%\autogamma\logs`.
+/// The service's log folder, below `%ProgramData%`.
+const SERVICE_LOG_LEVELS: &[&str] = &[APP_DIR, "logs"];
+
+/// Where the service and the elevated setup helper write their logs: `%ProgramData%\autogamma\logs`.
+/// For reading; they write through [`secure_service_log_dir`].
 pub fn service_log_dir() -> io::Result<PathBuf> {
-    Ok(known_folder(&FOLDERID_ProgramData)?.join(APP_DIR).join("logs"))
+    let mut path = known_folder(&FOLDERID_ProgramData)?;
+    path.extend(SERVICE_LOG_LEVELS);
+    Ok(path)
+}
+
+/// [`service_log_dir`], made or checked so that only SYSTEM and Administrators can change anything in it
+/// (see [`protected_dir`]). An error means nothing may be written there.
+pub fn secure_service_log_dir() -> anyhow::Result<PathBuf> {
+    let program_data = known_folder(&FOLDERID_ProgramData)?;
+    Ok(protected_dir::prepare(&program_data, SERVICE_LOG_LEVELS, ADMINISTRATORS_AND_SYSTEM)?)
 }
 
 #[cfg(test)]

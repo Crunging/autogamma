@@ -6,10 +6,11 @@
 use std::path::Path;
 use std::process::ExitCode;
 
-use autogamma::config::{service_log_dir, user_log_dir};
+use autogamma::config::{secure_service_log_dir, user_log_dir};
 use autogamma::{install, logging, service, tray, update};
 
 fn main() -> ExitCode {
+    autogamma::win::restrict_dll_search();
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         [] => run_tray(false),
@@ -38,7 +39,7 @@ fn run_tray(after_update: bool) -> ExitCode {
 }
 
 fn run_service() -> ExitCode {
-    let _log = service_log_dir().ok().and_then(|dir| logging::to_files(&dir, "service").ok());
+    let _log = secure_service_log_dir().ok().and_then(|dir| logging::to_files(&dir, "service").ok());
     match service::run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -50,12 +51,16 @@ fn run_service() -> ExitCode {
 }
 
 fn run_helper(verb: &str, task: impl FnOnce() -> anyhow::Result<()>) -> ExitCode {
-    let _log = service_log_dir().ok().and_then(|dir| logging::to_files(&dir, "setup").ok());
+    // A log folder that cannot be trusted gets nothing, not even the error file.
+    let logs = secure_service_log_dir().ok();
+    let _log = logs.as_deref().and_then(|dir| logging::to_files(dir, "setup").ok());
     tracing::info!(verb, version = autogamma::VERSION, "setup helper");
     let result = task();
     if let Err(e) = &result {
         tracing::error!("{verb} failed: {e:#}");
     }
-    install::record_helper_result(&result);
+    if let Some(logs) = &logs {
+        install::record_helper_result(logs, &result);
+    }
     if result.is_ok() { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }

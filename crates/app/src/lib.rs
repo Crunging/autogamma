@@ -18,6 +18,7 @@ pub mod live;
 pub mod logging;
 pub mod pipe;
 pub mod probe;
+pub mod protected_dir;
 pub mod pump;
 pub mod replica;
 pub mod service;
