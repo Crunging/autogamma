@@ -126,10 +126,12 @@ impl App {
     /// The displays have settled after a display event: re-read them, after a wake, unlock or
     /// display power-on write every correction again, and after a display change or a resume try
     /// it again on displays left to another program. Whatever reset a correction meanwhile came
-    /// with the event, so it does not count toward leaving a display to another program.
+    /// with the event, so it does not count toward leaving a display to another program, and a
+    /// display that ignored writes meanwhile may take them now, so retries start over.
     pub(super) fn settle_displays(&mut self) {
         let settled = self.settle.settled();
         self.corrector.forgive_overwrites();
+        self.corrector.restart_retries();
         self.refresh_displays(false);
         if settled.reassert {
             let shown = self.corrector.reassert();

@@ -67,6 +67,12 @@ impl Corrector {
         self.gamma.forgive_overwrites();
     }
 
+    /// Starts the pacing of pending rewrites over, for once display events settle: a display
+    /// that ignored writes may take them again.
+    pub fn restart_retries(&mut self) {
+        self.gamma.restart_retries();
+    }
+
     /// Follows a topology change: forgets displays that are gone.
     pub fn update_displays(&mut self, displays: &[Display]) {
         self.gamma.update_displays(displays);

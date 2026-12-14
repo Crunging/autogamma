@@ -281,6 +281,17 @@ impl Guard {
 }
 
 impl Retry {
+    /// Starts the pacing over, and times a sighting afresh from the next one: after a wake or a
+    /// display change, a display that ignored writes may take them now, and what it read back
+    /// before says little about its driver.
+    const fn restart(&mut self) {
+        self.misses = 0;
+        self.not_before = None;
+        if let Some(seen) = &mut self.transformed {
+            seen.since = None;
+        }
+    }
+
     fn miss(&mut self, now: Option<Instant>) {
         self.misses = self.misses.saturating_add(1);
         self.not_before = now.map(|now| now + backoff(self.misses));
@@ -664,10 +675,14 @@ impl<D: RampDevice> GammaController<D> {
     /// powering back on: a driver can reset the hardware ramp then while read-back still reports
     /// the one written before, so [`verify_and_restore`](Self::verify_and_restore) would never
     /// notice. A rewrite that does not show is retried like one from `verify_and_restore`, paced
-    /// from `now`. Returns how many rewrites showed on read-back.
+    /// from `now`, and a retry pending from before starts its pacing over: these are the moments
+    /// writes start to take again. Returns how many rewrites showed on read-back.
     pub fn reassert(&mut self, now: Instant) -> usize {
         let mut shown = 0;
         for (id, guard) in &mut self.guarded {
+            if let Some(retry) = &mut guard.retry {
+                retry.restart();
+            }
             let written = if guard.verifiable {
                 let before = self.device.read(&guard.gdi_name).ok();
                 write_checked(&mut self.device, &guard.gdi_name, &guard.ramp, before.as_ref())
@@ -688,6 +703,15 @@ impl<D: RampDevice> GammaController<D> {
             }
         }
         shown
+    }
+
+    /// Starts the pacing of every guarded display's pending rewrite over: the next check writes
+    /// it, and a miss waits [`RETRY_FIRST`] again rather than up to [`RETRY_MAX`]. Call this once
+    /// display events settle, when a display that ignored writes may take them again.
+    pub fn restart_retries(&mut self) {
+        for retry in self.guarded.values_mut().filter_map(|guard| guard.retry.as_mut()) {
+            retry.restart();
+        }
     }
 
     fn retry_releases(&mut self) {
@@ -1122,6 +1146,56 @@ mod tests {
         ctl.device_mut().ignore_writes = 1;
         assert_eq!(ctl.reassert(at(0)), 0);
         assert_eq!(ctl.verify_and_restore(at(1)), 1);
+        assert_eq!(ctl.device().on(&d1.gdi_name), &correction());
+    }
+
+    /// Sets the correction on `d`, then has the display reset it and ignore every write from 0 s
+    /// to 31 s, by when the retries are 30 s apart: the next is due at 61 s.
+    fn ignored_for_half_a_minute(ctl: &mut GammaController<FakeRamps>, d: &Display) {
+        ctl.set(d, Some(&correction())).unwrap();
+        ctl.device_mut().hardware.insert(d.gdi_name.clone(), GammaRamp::IDENTITY);
+        ctl.device_mut().ignore_writes = usize::MAX;
+        for second in 0..=31 {
+            assert_eq!(ctl.verify_and_restore(at(second)), 0);
+        }
+        assert_eq!(ctl.verify_and_restore(at(32)), 0, "backing off");
+        ctl.device_mut().ignore_writes = 0;
+    }
+
+    #[test]
+    fn a_reassert_starts_the_retry_pacing_over() {
+        let (mut ctl, d1) = (controller(), display(1));
+        ignored_for_half_a_minute(&mut ctl, &d1);
+        // The wake's rewrite is ignored too, but the display takes the retry a second later.
+        ctl.device_mut().ignore_writes = 1;
+        assert_eq!(ctl.reassert(at(33)), 0);
+        assert_eq!(ctl.verify_and_restore(at(34)), 1);
+        assert_eq!(ctl.device().on(&d1.gdi_name), &correction());
+    }
+
+    #[test]
+    fn settled_display_events_start_the_retry_pacing_over() {
+        let (mut ctl, d1) = (controller(), display(1));
+        ignored_for_half_a_minute(&mut ctl, &d1);
+        ctl.restart_retries();
+        assert_eq!(ctl.verify_and_restore(at(33)), 1, "written at the next check");
+        assert_eq!(ctl.device().on(&d1.gdi_name), &correction());
+    }
+
+    #[test]
+    fn a_readback_from_before_a_wake_does_not_count_toward_a_transform() {
+        let (mut ctl, d1) = (controller(), display(1));
+        ctl.set(&d1, Some(&correction())).unwrap();
+        // Just before sleep, a reset lands on our restore: identity reads back.
+        ctl.device_mut().hardware.insert(d1.gdi_name.clone(), theirs());
+        ctl.device_mut().garble_next = Some(GammaRamp::IDENTITY);
+        assert_eq!(ctl.verify_and_restore(at(0)), 0);
+        // After the wake, the display ignores the first rewrite and still shows identity: the same
+        // read-back, long after, but no sign of a transform.
+        ctl.device_mut().ignore_writes = 1;
+        assert_eq!(ctl.reassert(at(100)), 0);
+        assert_eq!(ctl.is_verifiable(&d1.id), Some(true));
+        assert_eq!(ctl.verify_and_restore(at(101)), 1);
         assert_eq!(ctl.device().on(&d1.gdi_name), &correction());
     }
 
