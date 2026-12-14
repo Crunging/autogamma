@@ -8,7 +8,8 @@
 //!
 //! A write the display does not take (a busy driver, a display still waking up) is written again
 //! with a growing delay rather than given up on. Only a driver that turns the same ramp into the
-//! same other ramp twice is taken to transform ramps, and its displays are no longer verified.
+//! same other ramp twice, seconds apart, is taken to transform ramps, and its displays are no
+//! longer verified.
 //!
 //! Read-back cannot see everything: after a wake, an unlock or a display powering on, a driver
 //! can drop the ramp while still reporting it. [`reassert`](GammaController::reassert) writes
@@ -101,6 +102,11 @@ const RETRY_FIRST: Duration = Duration::from_secs(1);
 /// The longest wait between writes that do not show on read-back. A display that ignores writes
 /// for a while (waking up, busy driver) still gets its ramp within this long of accepting them.
 const RETRY_MAX: Duration = Duration::from_secs(30);
+/// How long after a write first reads back as some other ramp the same must be seen after a write
+/// again before the driver is taken to transform ramps. A mode or HDR switch can reset the ramp
+/// just after a write lands and then ignore writes for a moment, which looks the same for that
+/// long. A driver that transforms ramps keeps doing so, so the verdict can wait.
+const TRANSFORM_SPAN: Duration = Duration::from_secs(10);
 
 /// How many times in a row something else may replace a guarded ramp before the display is left
 /// to it. Each one costs a visible switch between two pictures, so a fight stays this short.
@@ -122,7 +128,8 @@ struct Guard {
     /// Where the ramp goes. It follows the display when the topology renames it.
     gdi_name: String,
     ramp: GammaRamp,
-    /// Cleared once the same write reads back as the same other ramp twice: the driver
+    /// Cleared once the same write reads back as the same other ramp twice, [`TRANSFORM_SPAN`]
+    /// apart: the driver
     /// transforms ramps, and re-asserting a ramp that can never match would rewrite (and flash)
     /// the display on every check.
     verifiable: bool,
@@ -207,8 +214,18 @@ struct Retry {
     /// No write before this. `None`: at the next check.
     not_before: Option<Instant>,
     /// What read-back showed after a write that changed the display, though not to our ramp. A
-    /// later write that reads back the same shows that the driver transforms ramps.
-    transformed: Option<GammaRamp>,
+    /// write [`TRANSFORM_SPAN`] later that reads back the same shows that the driver transforms
+    /// ramps.
+    transformed: Option<Sighting>,
+}
+
+/// A ramp read back after a write, in place of the one written.
+#[derive(Debug)]
+struct Sighting {
+    ramp: GammaRamp,
+    /// When a check first saw it. `None` until one does: [`set`](GammaController::set) has no
+    /// clock, so a sighting there is timed from the next.
+    since: Option<Instant>,
 }
 
 /// What a write did, as far as read-back can tell.
@@ -235,18 +252,22 @@ impl Guard {
             return true;
         };
         let retry = self.retry.get_or_insert_with(Retry::default);
-        if retry.transformed.as_ref().is_some_and(|seen| after.matches(seen, RAMP_MATCH_TOLERANCE)) {
-            warn!(
-                display = %id,
-                deviation = after.max_abs_diff(&self.ramp),
-                "gamma ramp read-back never matches what was written; no longer verifying this display"
-            );
-            self.verifiable = false;
-            self.retry = None;
-            return false;
-        }
-        if changed {
-            retry.transformed = Some(*after);
+        match &mut retry.transformed {
+            Some(seen) if after.matches(&seen.ramp, RAMP_MATCH_TOLERANCE) => {
+                let since = now.map(|now| (now, *seen.since.get_or_insert(now)));
+                if since.is_some_and(|(now, since)| now.saturating_duration_since(since) >= TRANSFORM_SPAN) {
+                    warn!(
+                        display = %id,
+                        deviation = after.max_abs_diff(&self.ramp),
+                        "gamma ramp read-back never matches what was written; no longer verifying this display"
+                    );
+                    self.verifiable = false;
+                    self.retry = None;
+                    return false;
+                }
+            }
+            transformed if changed => *transformed = Some(Sighting { ramp: *after, since: now }),
+            _ => {}
         }
         retry.miss(now);
         debug!(display = %id, misses = retry.misses, changed, "gamma ramp did not show; retrying");
@@ -499,10 +520,11 @@ impl<D: RampDevice> GammaController<D> {
     /// - If read-back after a rewrite still shows what the display held before, the write was
     ///   dropped (a busy driver, a display still waking up). It is written again after
     ///   [`RETRY_FIRST`], doubling with each further miss up to [`RETRY_MAX`], and stays verified.
-    /// - If read-back shows another ramp again, and a later write of the same ramp reads back the
-    ///   same, the driver transforms ramps. The display stays guarded against `set` changes but
-    ///   is no longer verified. One odd read-back is not enough: a driver in the middle of a mode
-    ///   change can return anything once.
+    /// - If read-back shows another ramp again, and a write of the same ramp at least
+    ///   [`TRANSFORM_SPAN`] later reads back the same, the driver transforms ramps. The display
+    ///   stays guarded against `set` changes but is no longer verified. One odd read-back is not
+    ///   enough, nor a few in a row: a mode or HDR switch can reset the ramp just after a write
+    ///   lands and ignore the retries for a moment.
     /// - If something else replaces the ramp [`OVERWRITES_BEFORE_YIELD`] times in a row, with no
     ///   [`OVERWRITE_QUIET`] spell between and nothing to explain it (see
     ///   [`forgive_overwrites`](Self::forgive_overwrites)), another program wants the display: it
@@ -990,12 +1012,22 @@ mod tests {
         // Setting the ramp turned identity into the other ramp: one sign of a transform.
         assert_eq!(ctl.is_verifiable(&d1.id), Some(true));
 
-        // The first check rewrites once and reads back the same other ramp: the driver transforms.
-        assert_eq!(ctl.verify_and_restore(at(0)), 0, "a rewrite that does not show restores nothing");
-        assert_eq!(ctl.is_verifiable(&d1.id), Some(false));
-        assert_eq!(ctl.device().writes.len(), 2);
-        assert_eq!(ctl.verify_and_restore(at(60)), 0);
-        assert_eq!(ctl.device().writes.len(), 2, "no more rewrites");
+        // Rewrites keep reading back the same other ramp. Once one does TRANSFORM_SPAN after the
+        // first check saw it, the driver transforms, and nothing is rewritten any more.
+        let mut written_at = Vec::new();
+        for second in 0..=60 {
+            let writes = ctl.device().writes.len();
+            assert_eq!(
+                ctl.verify_and_restore(at(second)),
+                0,
+                "a rewrite that does not show restores nothing"
+            );
+            if ctl.device().writes.len() > writes {
+                written_at.push(second);
+            }
+            assert_eq!(ctl.is_verifiable(&d1.id), Some(second < 14), "at {second} s");
+        }
+        assert_eq!(written_at, [0, 2, 6, 14]);
 
         // The verdict survives a new ramp on the same display.
         let other = GammaRamp::hdr_correction(GammaTarget::Gamma24, 203.0, true);
@@ -1039,6 +1071,23 @@ mod tests {
         assert_eq!(ctl.verify_and_restore(at(1)), 1);
         assert_eq!(ctl.device().on(&d1.gdi_name), &correction());
         assert_eq!(ctl.is_verifiable(&d1.id), Some(true));
+    }
+
+    #[test]
+    fn a_reset_mid_switch_and_an_ignored_retry_do_not_stop_verification() {
+        let (mut ctl, d1) = (controller(), display(1));
+        ctl.set(&d1, Some(&correction())).unwrap();
+        // A game resets the ramp. The restore lands, but an HDR switch resets the ramp to identity
+        // before the read-back...
+        ctl.device_mut().hardware.insert(d1.gdi_name.clone(), theirs());
+        ctl.device_mut().garble_next = Some(GammaRamp::IDENTITY);
+        assert_eq!(ctl.verify_and_restore(at(0)), 0);
+        // ...and ignores the next two writes while it finishes: identity again after each.
+        ctl.device_mut().ignore_writes = 2;
+        let restored: Vec<usize> = (1..=10).map(|second| ctl.verify_and_restore(at(second))).collect();
+        assert_eq!(restored, [0, 0, 0, 0, 0, 0, 1, 0, 0, 0], "retried at 1 s, 3 s and 7 s");
+        assert_eq!(ctl.is_verifiable(&d1.id), Some(true));
+        assert_eq!(ctl.device().on(&d1.gdi_name), &correction());
     }
 
     #[test]
