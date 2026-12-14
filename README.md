@@ -14,10 +14,13 @@ helps: on for SDR, off for native HDR, switching as you move between apps.
 |---|---|
 | SDR app or game | on |
 | Windows Auto HDR game (SDR content, upgraded by Windows) | on (tray toggle) |
-| Browser HDR output (Chromium's wide-gamut pages) | on (tray toggle) |
 | Native HDR game or player (HDR10, scRGB, HLG) | off |
 | Browser video sent as HDR (HDR video, or SDR video expanded by NVIDIA RTX Video HDR) | off |
+| Browser page drawn in HDR (HDR video or images in the page, wide-gamut photos) | off (tray toggle) |
 | Can't tell | on |
+
+Brave draws its New Tab page in HDR for its wide-gamut background photo. Tick "Correct browser HDR" to
+keep correcting it, at the cost of HDR video that plays inside a page.
 
 Any app can be overridden from the tray menu ("Always correct" / "Never correct").
 

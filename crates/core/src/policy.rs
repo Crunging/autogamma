@@ -39,8 +39,9 @@ impl fmt::Display for Correction {
 pub struct Policy {
     /// Windows Auto HDR upgrades SDR content, whose shadows still benefit from the correction.
     pub auto_hdr: Correction,
-    /// A browser's HDR output is mostly SDR pages in an HDR container; see
-    /// [`PresentationMode::BrowserHdr`].
+    /// A browser page composited in HDR; see [`PresentationMode::BrowserHdr`]. Chrome and its kin do
+    /// that for HDR video or images and wide-gamut photos, so it is left alone by default. Brave's New
+    /// Tab page is the common exception: an SDR page with a wide-gamut background photo.
     pub browser_hdr: Correction,
     /// Per-executable overrides keyed by file name (`wow.exe`), matched case-insensitively.
     pub apps: BTreeMap<String, Correction>,
@@ -48,7 +49,7 @@ pub struct Policy {
 
 impl Default for Policy {
     fn default() -> Self {
-        Self { auto_hdr: Correction::On, browser_hdr: Correction::On, apps: BTreeMap::new() }
+        Self { auto_hdr: Correction::On, browser_hdr: Correction::Off, apps: BTreeMap::new() }
     }
 }
 
@@ -122,22 +123,22 @@ mod tests {
     use crate::PresentationMode::{AutoHdr, BrowserHdr, Hdr10, Hlg, ScRgb, Sdr, Unknown};
 
     #[test]
-    fn native_hdr_turns_correction_off_everything_else_on() {
+    fn hdr_turns_correction_off_by_default_and_sdr_or_auto_hdr_on() {
         let p = Policy::default();
-        for m in [Hdr10, ScRgb, Hlg] {
+        for m in [Hdr10, ScRgb, Hlg, BrowserHdr] {
             assert_eq!(p.decide(m, None).correction, Correction::Off, "{m}");
         }
-        for m in [Sdr, Unknown, AutoHdr, BrowserHdr] {
+        for m in [Sdr, Unknown, AutoHdr] {
             assert_eq!(p.decide(m, None).correction, Correction::On, "{m}");
         }
     }
 
     #[test]
     fn browser_hdr_follows_setting() {
-        let p = Policy { browser_hdr: Correction::Off, ..Policy::default() };
+        let p = Policy { browser_hdr: Correction::On, ..Policy::default() };
         assert_eq!(
             p.decide(BrowserHdr, None),
-            Decision { correction: Correction::Off, reason: Reason::BrowserHdr }
+            Decision { correction: Correction::On, reason: Reason::BrowserHdr }
         );
         assert_eq!(p.decide(AutoHdr, None).correction, Correction::On, "independent of Auto HDR");
     }
