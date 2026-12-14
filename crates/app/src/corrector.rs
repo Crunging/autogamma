@@ -1,5 +1,7 @@
 //! Turning per-display corrections into hardware gamma ramps.
 
+use std::time::Instant;
+
 use autogamma_core::policy::Correction;
 use autogamma_display::{
     Display, DisplayId, GammaController, GammaRamp, GammaTarget, RampError, gamma_range_unlocked,
@@ -44,7 +46,7 @@ impl Corrector {
 
     /// Re-asserts ramps something else overwrote (fullscreen games, driver resets, other tools).
     pub fn verify_and_restore(&mut self) -> usize {
-        self.gamma.verify_and_restore()
+        self.gamma.verify_and_restore(Instant::now())
     }
 
     /// Follows a topology change: forgets displays that are gone.
