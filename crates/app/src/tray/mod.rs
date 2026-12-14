@@ -6,8 +6,9 @@
 //! and once a second as a heartbeat. Slow work (the elevated helper, update checks and downloads) runs
 //! on worker threads that report back through a channel.
 //!
-//! By concern: `displays` decides and applies, `shell` draws the notification-area icon, `setup`
-//! runs the elevated helper, `updates` the self-updater, and `link` keeps the service connection.
+//! By concern: `displays` decides and applies, `shell` draws the notification-area icon, `theme` keeps
+//! its menu in the Windows app theme, `setup` runs the elevated helper, `updates` the self-updater, and
+//! `link` keeps the service connection.
 
 mod displays;
 mod icon;
@@ -16,6 +17,7 @@ mod menu;
 mod outage;
 mod setup;
 mod shell;
+mod theme;
 mod updates;
 
 use std::cell::RefCell;
@@ -38,7 +40,6 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::RemoteDesktop::{NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
-use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 use windows::Win32::UI::Shell::{NIN_BALLOONUSERCLICK, NIN_SELECT, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EVENT_OBJECT_CLOAKED,
@@ -96,9 +97,6 @@ static TASKBAR_CREATED: AtomicUsize = AtomicUsize::new(0);
 /// Runs the tray until the user exits. Returns the process exit code. `after_update`: started by the
 /// previous version once it installed this one.
 pub fn run(after_update: bool) -> anyhow::Result<i32> {
-    // SAFETY: called before any window exists.
-    let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
-
     let Some(mutex) = claim_instance()? else {
         // SAFETY: valid class name.
         if let Ok(other) = unsafe { FindWindowW(CLASS_NAME, None) } {
@@ -108,6 +106,7 @@ pub fn run(after_update: bool) -> anyhow::Result<i32> {
         return Ok(0);
     };
 
+    theme::follow_app_theme();
     let hwnd = create_window()?;
     WINDOW.store(hwnd.0.expose_provenance(), Ordering::Relaxed);
     // SAFETY: a valid message name.
@@ -187,6 +186,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         // SAFETY: no preconditions.
         unsafe { PostQuitMessage(0) };
         return LRESULT(0);
+    }
+    if msg == WM_SETTINGCHANGE {
+        theme::on_setting_change(lparam);
     }
     match with_app(|app| app.handle(msg, wparam, lparam)) {
         Some(Some(result)) => result,
