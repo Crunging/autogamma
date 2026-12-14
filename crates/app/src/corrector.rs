@@ -61,6 +61,12 @@ impl Corrector {
         self.gamma.retry_yielded();
     }
 
+    /// Stops counting the corrections overwritten so far toward leaving a display to another
+    /// program: the user switched windows or the displays changed, which explains them.
+    pub fn forgive_overwrites(&mut self) {
+        self.gamma.forgive_overwrites();
+    }
+
     /// Follows a topology change: forgets displays that are gone.
     pub fn update_displays(&mut self, displays: &[Display]) {
         self.gamma.update_displays(displays);

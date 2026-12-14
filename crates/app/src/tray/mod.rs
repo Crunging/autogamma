@@ -29,6 +29,7 @@ use std::thread::JoinHandle;
 use std::time::Instant;
 
 use anyhow::Context as _;
+use autogamma_core::Hwnd;
 use autogamma_core::policy::Correction;
 use autogamma_display::{Display, DisplayId, active_displays};
 use windows::Win32::Foundation::{
@@ -260,6 +261,8 @@ struct App {
     display_power_notify: Option<Owned<HPOWERNOTIFY>>,
     status: LinkStatus,
     desktop: Win32Desktop,
+    /// The foreground window last seen, to notice a switch.
+    foreground: Option<Hwnd>,
     displays: Vec<Display>,
     managed: Vec<DisplayId>,
     controller: Controller<DisplayId>,
@@ -315,6 +318,7 @@ impl App {
             display_power_notify: None,
             status: LinkStatus::Connecting,
             desktop: Win32Desktop::new(),
+            foreground: None,
             corrector: Corrector::new(config.gamma.into()),
             displays,
             managed,
@@ -429,6 +433,7 @@ impl App {
             }
             WM_APP_FOCUS => {
                 FOCUS_POSTED.store(false, Ordering::Release);
+                self.note_foreground();
                 self.evaluate();
             }
             WM_APP_LINK => self.on_link_status(),
@@ -505,6 +510,7 @@ impl App {
         self.shared.state_seen();
         self.unstick_link();
         FOCUS_POSTED.store(false, Ordering::Release);
+        self.note_foreground();
         let beat = self.settle.beat();
         if beat.refresh {
             self.refresh_displays(false);

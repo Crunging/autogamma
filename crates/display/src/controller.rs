@@ -15,8 +15,10 @@
 //! every guarded ramp again for those moments.
 //!
 //! Another program that keeps writing its own ramp (a calibration loader, another gamma tool) is
-//! not fought every second: after a few overwrites in a row the display is left to it, and the
-//! ramp is tried again once a minute later, or sooner when there is reason to think it may hold.
+//! not fought every second: after a few overwrites in a row that nothing the user did explains,
+//! the display is left to it, and the ramp is tried again a minute later, or sooner when there is
+//! reason to think it may hold. Resets that follow a foreground or display change (a game taking
+//! exclusive fullscreen, say) are always answered.
 //!
 //! Taking a correction off is guarded too: a display whose identity write failed (mid HDR switch,
 //! say), or still shows our ramp after it, keeps being retried until identity takes, so a
@@ -63,9 +65,11 @@ impl RampDevice for GdiRamps {
 /// [`release_all`](Self::release_all) restores identity on it.
 ///
 /// A guarded display whose ramp something else replaced [`OVERWRITES_BEFORE_YIELD`] times in a
-/// row is *yielded*: its ramp belongs to that other program, and nothing is written to it, not
-/// even identity, until the ramp is tried once more after [`YIELD_RETRY`], on a different
-/// [`set`](Self::set), or on [`retry_yielded`](Self::retry_yielded).
+/// row, with nothing in between to explain it (see
+/// [`forgive_overwrites`](Self::forgive_overwrites)), is *yielded*: its ramp belongs to that other
+/// program, and nothing is written to it, not even identity, until the ramp is tried once more
+/// after [`YIELD_RETRY`], on a different [`set`](Self::set), or on
+/// [`retry_yielded`](Self::retry_yielded).
 ///
 /// Nothing is restored on drop, because writing hardware during unwinding is the wrong time
 /// for side effects. Call [`release_all`](Self::release_all) on shutdown.
@@ -143,6 +147,11 @@ impl Overwrites {
         if now.saturating_duration_since(since) >= OVERWRITE_QUIET {
             *self = Self::default();
         }
+    }
+
+    /// Something the user did explains the overwrites so far: they do not count toward yielding.
+    const fn forgive(&mut self) {
+        self.count = 0;
     }
 
     /// Something else replaced our ramp. Returns whether that makes
@@ -467,9 +476,10 @@ impl<D: RampDevice> GammaController<D> {
     ///   same, the driver transforms ramps. The display stays guarded against `set` changes but
     ///   is no longer verified. One odd read-back is not enough: a driver in the middle of a mode
     ///   change can return anything once.
-    /// - If something else replaces the ramp [`OVERWRITES_BEFORE_YIELD`] times in a row (with no
-    ///   [`OVERWRITE_QUIET`] spell between), another program wants the display: it is yielded
-    ///   instead of rewritten, and tried again [`YIELD_RETRY`] later.
+    /// - If something else replaces the ramp [`OVERWRITES_BEFORE_YIELD`] times in a row, with no
+    ///   [`OVERWRITE_QUIET`] spell between and nothing to explain it (see
+    ///   [`forgive_overwrites`](Self::forgive_overwrites)), another program wants the display: it
+    ///   is yielded instead of rewritten, and tried again [`YIELD_RETRY`] later.
     ///
     /// It also retries the identity write on every releasing display.
     pub fn verify_and_restore(&mut self, now: Instant) -> usize {
@@ -576,6 +586,18 @@ impl<D: RampDevice> GammaController<D> {
         let ids: Vec<DisplayId> = self.yielded.keys().cloned().collect();
         for id in ids {
             self.reclaim(&id);
+        }
+    }
+
+    /// Ends every guarded display's overwrite streak: something the user did explains the
+    /// overwrites so far. Alt-tabbing in and out of a game that takes exclusive fullscreen or
+    /// changes the display mode resets the ramp on every switch, and answering that is what the
+    /// guard is for. A program competing for the display is different in that it replaces the
+    /// ramp again with nothing having happened. Call this when the foreground window changes and
+    /// when display events settle. A yielded display stays yielded.
+    pub fn forgive_overwrites(&mut self) {
+        for guard in self.guarded.values_mut() {
+            guard.overwrites.forgive();
         }
     }
 
@@ -1056,6 +1078,27 @@ mod tests {
         assert_eq!(fight(&mut ctl, &d1, 63, 122), [0_u64; 0]);
         assert!(ctl.is_yielded(&d1.id));
         assert_eq!(fight(&mut ctl, &d1, 123, 123), [123]);
+    }
+
+    #[test]
+    fn resets_after_a_foreground_or_display_change_are_always_restored() {
+        let (mut ctl, d1) = (controller(), display(1));
+        ctl.set(&d1, Some(&correction())).unwrap();
+        // Alt-tabbing in and out of a game that resets the ramp on every switch, once a second.
+        for second in 0..6 {
+            ctl.forgive_overwrites();
+            assert_eq!(fight(&mut ctl, &d1, second, second), [second]);
+        }
+        assert!(!ctl.is_yielded(&d1.id));
+
+        // Three in a row with nothing in between still leave the display to whatever writes them.
+        ctl.forgive_overwrites();
+        assert_eq!(fight(&mut ctl, &d1, 6, 8), [6, 7]);
+        assert!(ctl.is_yielded(&d1.id));
+
+        // Nor does a foreground change bring a yielded display back.
+        ctl.forgive_overwrites();
+        assert_eq!(fight(&mut ctl, &d1, 9, 9), [0_u64; 0]);
     }
 
     #[test]

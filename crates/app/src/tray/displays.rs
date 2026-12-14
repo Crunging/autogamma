@@ -8,6 +8,7 @@ use windows::Win32::UI::WindowsAndMessaging::SetTimer;
 use super::settle::{self, DisplayEvent};
 use super::{App, TIMER_DEADLINE, TIMER_DISPLAYS, outage};
 use crate::controller::Assessment;
+use crate::desktop::foreground_window;
 use crate::live::LiveEnvironment;
 
 impl App {
@@ -111,11 +112,24 @@ impl App {
         self.evaluate();
     }
 
+    /// Notes the foreground window. Switching windows explains the gamma resets so far: a game
+    /// that takes exclusive fullscreen or changes the display mode resets the ramp as it comes and
+    /// goes, and those resets must not leave the display to it as if it were competing for it.
+    pub(super) fn note_foreground(&mut self) {
+        let foreground = foreground_window();
+        if foreground != self.foreground {
+            self.foreground = foreground;
+            self.corrector.forgive_overwrites();
+        }
+    }
+
     /// The displays have settled after a display event: re-read them, after a wake, unlock or
     /// display power-on write every correction again, and after a display change or a resume try
-    /// it again on displays left to another program.
+    /// it again on displays left to another program. Whatever reset a correction meanwhile came
+    /// with the event, so it does not count toward leaving a display to another program.
     pub(super) fn settle_displays(&mut self) {
         let settled = self.settle.settled();
+        self.corrector.forgive_overwrites();
         self.refresh_displays(false);
         if settled.reassert {
             let shown = self.corrector.reassert();
