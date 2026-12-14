@@ -107,12 +107,17 @@ impl App {
     /// The service has been gone for [`outage::GRACE`]: hand the displays back to Windows (see
     /// [`outage`]).
     pub(super) fn release_for_outage(&mut self) {
-        if self.managed.iter().any(|id| self.corrector.is_correcting(id)) {
+        // Every display that may hold a ramp of ours, including one whose last write failed (no
+        // longer guarded, but possibly still showing the earlier correction). Failed restores stay
+        // releasing, so the heartbeat keeps retrying them.
+        if self.corrector.owes_identity() {
             tracing::warn!(
                 "service unavailable for {}s; restoring default gamma until it is back",
                 outage::GRACE.as_secs()
             );
-            self.release_managed();
+            for (id, e) in self.corrector.release_all() {
+                tracing::warn!(display = %id, "restoring identity: {e}");
+            }
         }
         // Once the service is back, the first synced tick applies every display again.
         self.controller.reissue_all();
