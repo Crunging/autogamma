@@ -16,7 +16,6 @@ use windows::Win32::Graphics::Gdi::{HMONITOR, MONITOR_DEFAULTTONULL, MonitorFrom
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
-use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GA_ROOT, GetAncestor, GetClassNameW, GetClientRect, GetForegroundWindow,
     GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
@@ -78,21 +77,14 @@ pub fn monitor_of(hwnd: Hwnd) -> Option<HMONITOR> {
     (!monitor.is_invalid()).then_some(monitor)
 }
 
-/// The size of the window's client area in physical pixels, whatever this process's DPI awareness.
-/// `None` if the window is gone or has no client area (minimized).
+/// The size of the window's client area in physical pixels, as swapchain sizes are: both executables
+/// are per-monitor DPI aware by their manifest (`app.manifest`), where a DPI-unaware process would get
+/// the size scaled to 96 DPI. `None` if the window is gone or has no client area (minimized).
 #[must_use]
 pub fn client_size(hwnd: Hwnd) -> Option<(u32, u32)> {
     let mut rect = RECT::default();
-    // A DPI-unaware caller would get the window's size scaled to 96 DPI; swapchain sizes are physical.
-    // SAFETY: thread-local setting, restored below; the context constant is valid.
-    let previous = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     // SAFETY: GetClientRect validates the handle and writes only to `rect`.
-    let read = unsafe { GetClientRect(to_hwnd(hwnd), &raw mut rect) };
-    if !previous.is_invalid() {
-        // SAFETY: restores the context this thread had.
-        unsafe { SetThreadDpiAwarenessContext(previous) };
-    }
-    read.ok()?;
+    unsafe { GetClientRect(to_hwnd(hwnd), &raw mut rect) }.ok()?;
     let width = u32::try_from(rect.right - rect.left).ok()?;
     let height = u32::try_from(rect.bottom - rect.top).ok()?;
     (width > 0 && height > 0).then_some((width, height))

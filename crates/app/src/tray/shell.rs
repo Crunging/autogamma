@@ -3,13 +3,18 @@
 use autogamma_core::PresentationMode;
 use autogamma_core::policy::{Correction, Reason};
 use autogamma_display::DisplayId;
+use windows::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS, DeleteObject,
+    HBITMAP,
+};
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetSystemMetricsForDpi};
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_INFO, NIIF_RESPECT_QUIET_TIME, NIIF_WARNING,
     NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NOTIFYICON_VERSION_4, NOTIFYICONDATAW,
     Shell_NotifyIconW,
 };
-use windows::Win32::UI::WindowsAndMessaging::{HICON, SM_CXSMICON};
+use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, HICON, ICONINFO, SM_CXSMICON};
+use windows::core::Owned;
 
 use super::icon::{self, Glyph, IconSpec};
 use super::link::LinkStatus;
@@ -142,7 +147,7 @@ impl App {
         }
         let icon_changed = self.icon.as_ref().is_none_or(|(s, _)| *s != spec);
         if icon_changed {
-            match icon::create(spec, icon_size()) {
+            match create_icon(spec, icon_size()) {
                 Ok(handle) => self.icon = Some((spec, handle)),
                 Err(e) => tracing::warn!("drawing the tray icon: {e}"),
             }
@@ -207,9 +212,63 @@ fn icon_size() -> u32 {
     u32::try_from(size).ok().filter(|&s| s > 0).unwrap_or(16)
 }
 
+/// Builds an `HICON` from [`icon::render`]. The caller owns it.
+fn create_icon(spec: IconSpec, size: u32) -> windows::core::Result<Owned<HICON>> {
+    let pixels = icon::render(spec, size);
+    let edge = i32::try_from(size).unwrap_or(32);
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_u32::<BITMAPINFOHEADER>(),
+            biWidth: edge,
+            biHeight: -edge, // top-down
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+    // SAFETY: `info` describes a 32-bpp top-down DIB; `bits` receives its pixel buffer.
+    let color = unsafe { CreateDIBSection(None, &raw const info, DIB_RGB_COLORS, &raw mut bits, None, 0) }?;
+    let color = GdiBitmap(color);
+    // SAFETY: the DIB section holds exactly size*size u32 pixels at `bits`, which we fill completely.
+    unsafe { std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits.cast::<u32>(), pixels.len()) };
+    // An all-zero 1-bpp mask (rows padded to 16 bits): transparency comes from the alpha channel.
+    let mask_bits = vec![0u8; size.div_ceil(16) as usize * 2 * size as usize];
+    // SAFETY: `mask_bits` holds a full monochrome bitmap of this size; CreateBitmap copies it.
+    let mask = GdiBitmap(unsafe { CreateBitmap(edge, edge, 1, 1, Some(mask_bits.as_ptr().cast())) });
+    let icon_info =
+        ICONINFO { fIcon: true.into(), xHotspot: 0, yHotspot: 0, hbmMask: mask.0, hbmColor: color.0 };
+    // SAFETY: both bitmaps are valid; CreateIconIndirect copies them.
+    let icon = unsafe { CreateIconIndirect(&raw const icon_info) }?;
+    // SAFETY: a fresh icon we own.
+    Ok(unsafe { Owned::new(icon) })
+}
+
+/// A GDI bitmap deleted on drop.
+struct GdiBitmap(HBITMAP);
+
+impl Drop for GdiBitmap {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: a bitmap we created and no longer use.
+            unsafe {
+                let _ = DeleteObject(self.0.into());
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn creates_a_real_icon() {
+        let icon = create_icon(IconSpec { glyph: Glyph::Idle, alert: true }, 32).unwrap();
+        assert!(!icon.is_invalid());
+    }
 
     #[test]
     fn a_display_left_to_another_program_says_so() {

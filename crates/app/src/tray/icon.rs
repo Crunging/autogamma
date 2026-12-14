@@ -4,15 +4,9 @@
 //! corrected, gold with a straight line while a native HDR app passes through untouched, grey when
 //! paused or idle. A red badge flags a problem (no service, or a settings file that does not load).
 //! Supersampled, so it stays crisp at any DPI.
-
-use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS, DeleteObject,
-    HBITMAP,
-};
-use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, HICON, ICONINFO};
-use windows::core::Owned;
-
-use crate::win::size_u32;
+//!
+//! Pixels only, no Windows calls: `build.rs` compiles this same file to draw the executables'
+//! application icon (the correcting glyph), so it cannot drift from the tray's.
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(super) enum Glyph {
@@ -160,54 +154,6 @@ fn segment_distance(a: (f32, f32), b: (f32, f32), x: f32, y: f32) -> f32 {
     (x - (a.0 + t * dx)).hypot(y - (a.1 + t * dy))
 }
 
-/// Builds an `HICON` from [`render`]. The caller owns it.
-pub(super) fn create(spec: IconSpec, size: u32) -> windows::core::Result<Owned<HICON>> {
-    let pixels = render(spec, size);
-    let edge = i32::try_from(size).unwrap_or(32);
-    let info = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: size_u32::<BITMAPINFOHEADER>(),
-            biWidth: edge,
-            biHeight: -edge, // top-down
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-    // SAFETY: `info` describes a 32-bpp top-down DIB; `bits` receives its pixel buffer.
-    let color = unsafe { CreateDIBSection(None, &raw const info, DIB_RGB_COLORS, &raw mut bits, None, 0) }?;
-    let color = GdiBitmap(color);
-    // SAFETY: the DIB section holds exactly size*size u32 pixels at `bits`, which we fill completely.
-    unsafe { std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits.cast::<u32>(), pixels.len()) };
-    // An all-zero 1-bpp mask (rows padded to 16 bits): transparency comes from the alpha channel.
-    let mask_bits = vec![0u8; size.div_ceil(16) as usize * 2 * size as usize];
-    // SAFETY: `mask_bits` holds a full monochrome bitmap of this size; CreateBitmap copies it.
-    let mask = GdiBitmap(unsafe { CreateBitmap(edge, edge, 1, 1, Some(mask_bits.as_ptr().cast())) });
-    let icon_info =
-        ICONINFO { fIcon: true.into(), xHotspot: 0, yHotspot: 0, hbmMask: mask.0, hbmColor: color.0 };
-    // SAFETY: both bitmaps are valid; CreateIconIndirect copies them.
-    let icon = unsafe { CreateIconIndirect(&raw const icon_info) }?;
-    // SAFETY: a fresh icon we own.
-    Ok(unsafe { Owned::new(icon) })
-}
-
-/// A GDI bitmap deleted on drop.
-struct GdiBitmap(HBITMAP);
-
-impl Drop for GdiBitmap {
-    fn drop(&mut self) {
-        if !self.0.is_invalid() {
-            // SAFETY: a bitmap we created and no longer use.
-            unsafe {
-                let _ = DeleteObject(self.0.into());
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -237,11 +183,5 @@ mod tests {
         let badge = alert[(size * 7 + 25) as usize]; // inside the badge, top right
         let (r, g) = ((badge >> 16) & 0xFF, (badge >> 8) & 0xFF);
         assert!(r > 200 && g < 100, "badge pixel {badge:#010x}");
-    }
-
-    #[test]
-    fn creates_a_real_icon() {
-        let icon = create(IconSpec { glyph: Glyph::Idle, alert: true }, 32).unwrap();
-        assert!(!icon.is_invalid());
     }
 }
