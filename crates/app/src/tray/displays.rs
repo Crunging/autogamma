@@ -111,14 +111,18 @@ impl App {
         self.evaluate();
     }
 
-    /// The displays have settled after a display event: re-read them, and after a wake, unlock or
-    /// display power-on, write every correction again.
+    /// The displays have settled after a display event: re-read them, after a wake, unlock or
+    /// display power-on write every correction again, and after a display change or a resume try
+    /// it again on displays left to another program.
     pub(super) fn settle_displays(&mut self) {
         let settled = self.settle.settled();
         self.refresh_displays(false);
         if settled.reassert {
             let shown = self.corrector.reassert();
             tracing::info!(shown, "re-applied gamma ramps after the displays woke");
+        }
+        if settled.retry_yielded {
+            self.corrector.retry_yielded();
         }
     }
 

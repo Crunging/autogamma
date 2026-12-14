@@ -14,11 +14,14 @@
 //! can drop the ramp while still reporting it. [`reassert`](GammaController::reassert) writes
 //! every guarded ramp again for those moments.
 //!
+//! Another program that keeps writing its own ramp (a calibration loader, another gamma tool) is
+//! not fought every second: after a few overwrites in a row the display is left to it, and the
+//! ramp is tried again once a minute later, or sooner when there is reason to think it may hold.
+//!
 //! Taking a correction off is guarded too: a display whose identity write failed (mid HDR switch,
-//! say), or still shows our ramp after it, keeps being retried until identity takes, so a correction
-//! never outlives the decision to drop it.
-//! A display whose new ramp could not be written may still hold an older one of ours, so shutdown
-//! owes it identity as well.
+//! say), or still shows our ramp after it, keeps being retried until identity takes, so a
+//! correction never outlives the decision to drop it. A display whose new ramp could not be written
+//! may still hold an older one of ours, so shutdown owes it identity as well.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -55,9 +58,14 @@ impl RampDevice for GdiRamps {
 /// back to `None`, [forgotten](Self::forget) or [released](Self::release_all). While guarded,
 /// [`verify_and_restore`](Self::verify_and_restore) re-asserts the ramp whenever the hardware
 /// no longer holds it. A display whose identity write failed, or did not take, is *releasing*
-/// until a retry takes, a new ramp supersedes it, or it is forgotten. A display whose ramp write failed is
-/// *unsettled*: nothing re-asserts it (the caller retries what it wants), but
+/// until a retry takes, a new ramp supersedes it, or it is forgotten. A display whose ramp write
+/// failed is *unsettled*: nothing re-asserts it (the caller retries what it wants), but
 /// [`release_all`](Self::release_all) restores identity on it.
+///
+/// A guarded display whose ramp something else replaced [`OVERWRITES_BEFORE_YIELD`] times in a
+/// row is *yielded*: its ramp belongs to that other program, and nothing is written to it, not
+/// even identity, until the ramp is tried once more after [`YIELD_RETRY`], on a different
+/// [`set`](Self::set), or on [`retry_yielded`](Self::retry_yielded).
 ///
 /// Nothing is restored on drop, because writing hardware during unwinding is the wrong time
 /// for side effects. Call [`release_all`](Self::release_all) on shutdown.
@@ -69,6 +77,8 @@ pub struct GammaController<D = GdiRamps> {
     releasing: HashMap<DisplayId, Owed>,
     /// Displays whose last ramp write failed: owed identity at shutdown.
     unsettled: HashMap<DisplayId, Owed>,
+    /// Displays left to another program that keeps writing its own ramp.
+    yielded: HashMap<DisplayId, Yielded>,
 }
 
 /// A display that may still show a ramp of ours, and is owed identity.
@@ -87,6 +97,15 @@ const RETRY_FIRST: Duration = Duration::from_secs(1);
 /// for a while (waking up, busy driver) still gets its ramp within this long of accepting them.
 const RETRY_MAX: Duration = Duration::from_secs(30);
 
+/// How many times in a row something else may replace a guarded ramp before the display is left
+/// to it. Each one costs a visible switch between two pictures, so a fight stays this short.
+pub const OVERWRITES_BEFORE_YIELD: u32 = 3;
+/// How long our ramp must hold for an overwrite streak to end. A program that writes less often
+/// than this (a game resetting the ramp when it starts) is answered every time instead.
+const OVERWRITE_QUIET: Duration = Duration::from_secs(30);
+/// How long a display stays left to another program before the ramp is tried once more.
+pub const YIELD_RETRY: Duration = Duration::from_secs(60);
+
 /// What the controller wrote to a display and still has to keep there.
 #[derive(Debug)]
 struct Guard {
@@ -99,6 +118,61 @@ struct Guard {
     verifiable: bool,
     /// Set while the last write of `ramp` did not show on read-back.
     retry: Option<Retry>,
+    overwrites: Overwrites,
+}
+
+/// Overwrites by something else since our ramp last held for [`OVERWRITE_QUIET`].
+#[derive(Clone, Copy, Debug, Default)]
+struct Overwrites {
+    count: u32,
+    /// When a check first found our ramp in place again after the last overwrite.
+    held_since: Option<Instant>,
+}
+
+impl Overwrites {
+    /// The streak a ramp starts with when it goes back on a display left to another program: one
+    /// more overwrite leaves the display to it again.
+    const RECLAIMED: Self = Self { count: OVERWRITES_BEFORE_YIELD - 1, held_since: None };
+
+    /// A check found our ramp in place at `now`.
+    fn held(&mut self, now: Instant) {
+        if self.count == 0 {
+            return;
+        }
+        let since = *self.held_since.get_or_insert(now);
+        if now.saturating_duration_since(since) >= OVERWRITE_QUIET {
+            *self = Self::default();
+        }
+    }
+
+    /// Something else replaced our ramp. Returns whether that makes
+    /// [`OVERWRITES_BEFORE_YIELD`] in a row.
+    fn overwritten(&mut self) -> bool {
+        self.count = self.count.saturating_add(1);
+        self.held_since = None;
+        self.count >= OVERWRITES_BEFORE_YIELD
+    }
+}
+
+/// Where a ramp write to a display starts from.
+#[derive(Clone, Copy, Debug)]
+enum Origin {
+    /// Guarded, releasing, unsettled or untouched, with the overwrite streak so far.
+    Guarded(Overwrites),
+    /// Left to another program: one more overwrite leaves it to that program again, and as
+    /// nothing of ours is on it, a failed write leaves it owing nothing.
+    Reclaimed,
+}
+
+/// A display left to another program, and what to put back when trying again.
+#[derive(Debug)]
+struct Yielded {
+    gdi_name: String,
+    /// The ramp we would put there, or `None` once the caller wants none: then there is nothing to
+    /// try again, and the display keeps its other program's ramp.
+    wanted: Option<GammaRamp>,
+    verifiable: bool,
+    retry_at: Instant,
 }
 
 /// A write that read-back did not confirm, and when to try again.
@@ -124,10 +198,6 @@ enum Echo {
 }
 
 impl Guard {
-    fn new(gdi_name: String, ramp: GammaRamp, verifiable: bool) -> Self {
-        Self { gdi_name, ramp, verifiable, retry: None }
-    }
-
     /// Whether a retry is waiting out its backoff at `now`.
     fn backing_off(&self, now: Instant) -> bool {
         self.retry.as_ref().and_then(|retry| retry.not_before).is_some_and(|not_before| now < not_before)
@@ -235,7 +305,13 @@ impl<D: RampDevice> GammaController<D> {
     /// A controller driving `device`.
     #[must_use]
     pub fn with_device(device: D) -> Self {
-        Self { device, guarded: HashMap::new(), releasing: HashMap::new(), unsettled: HashMap::new() }
+        Self {
+            device,
+            guarded: HashMap::new(),
+            releasing: HashMap::new(),
+            unsettled: HashMap::new(),
+            yielded: HashMap::new(),
+        }
     }
 
     /// Puts `ramp` on `display` and guards it, or with `None`, restores the identity ramp and
@@ -251,6 +327,9 @@ impl<D: RampDevice> GammaController<D> {
     /// write that does not show is retried at the next check and a driver that transforms ramps
     /// is recognized (see [`verify_and_restore`](Self::verify_and_restore)).
     ///
+    /// A yielded display gets no write at all: the same ramp leaves it yielded, and `None` only
+    /// records that there is nothing to try again. A different ramp is tried once right away.
+    ///
     /// If writing a ramp fails, the display is left unguarded and unsettled. Its state is unknown,
     /// and re-asserting a ramp the caller has moved on from would be wrong, but it may still hold
     /// an earlier ramp of ours, so [`release_all`](Self::release_all) restores identity on it. If
@@ -263,6 +342,11 @@ impl<D: RampDevice> GammaController<D> {
         let Display { id, gdi_name, .. } = display;
 
         let Some(ramp) = ramp else {
+            if let Some(yielded) = self.yielded.get_mut(id) {
+                debug!(display = %id, "display is left to another program; not restoring identity");
+                yielded.wanted = None;
+                return Ok(());
+            }
             let ours = self.ours_on(id);
             debug!(display = %id, %gdi_name, "restoring identity ramp");
             let result = write_identity(&mut self.device, gdi_name, ours.as_ref());
@@ -279,9 +363,35 @@ impl<D: RampDevice> GammaController<D> {
             return Ok(());
         }
 
-        // A driver that transforms ramps keeps doing so, so keep the previous verdict.
-        let verifiable =
-            self.guarded.get(id).is_none_or(|guard| guard.verifiable || guard.gdi_name != *gdi_name);
+        if let Some(yielded) = self.yielded.get(id)
+            && yielded.wanted.as_ref() == Some(ramp)
+            && yielded.gdi_name == *gdi_name
+        {
+            return Ok(());
+        }
+
+        // A driver that transforms ramps keeps doing so, so keep the previous verdict. An overwrite
+        // streak carries over too: whatever competes for the display is still there.
+        if let Some(yielded) = self.yielded.remove(id) {
+            info!(display = %id, "trying a new gamma ramp on a display left to another program");
+            let verifiable = yielded.verifiable || yielded.gdi_name != *gdi_name;
+            return self.write_guarded(id, gdi_name, ramp, verifiable, Origin::Reclaimed);
+        }
+        let (verifiable, overwrites) = self.guarded.get(id).map_or((true, Overwrites::default()), |guard| {
+            (guard.verifiable || guard.gdi_name != *gdi_name, guard.overwrites)
+        });
+        self.write_guarded(id, gdi_name, ramp, verifiable, Origin::Guarded(overwrites))
+    }
+
+    /// Writes `ramp` to `id` and guards it, or leaves `id` unsettled if the write fails.
+    fn write_guarded(
+        &mut self,
+        id: &DisplayId,
+        gdi_name: &str,
+        ramp: &GammaRamp,
+        verifiable: bool,
+        origin: Origin,
+    ) -> Result<(), RampError> {
         let earlier = self.ours_on(id);
         let written = if verifiable {
             let before = self.device.read(gdi_name).ok();
@@ -292,12 +402,19 @@ impl<D: RampDevice> GammaController<D> {
         let echo = match written {
             Ok(echo) => echo,
             Err(error) => {
-                self.unsettled.insert(id.clone(), Owed { gdi_name: gdi_name.clone(), ours: earlier });
+                if let Origin::Guarded(_) = origin {
+                    self.unsettled.insert(id.clone(), Owed { gdi_name: gdi_name.to_owned(), ours: earlier });
+                }
                 return Err(error);
             }
         };
         debug!(display = %id, %gdi_name, ?ramp, "applied gamma ramp");
-        let mut guard = Guard::new(gdi_name.clone(), ramp.clone(), verifiable);
+        let overwrites = match origin {
+            Origin::Guarded(overwrites) => overwrites,
+            Origin::Reclaimed => Overwrites::RECLAIMED,
+        };
+        let mut guard =
+            Guard { gdi_name: gdi_name.to_owned(), ramp: ramp.clone(), verifiable, retry: None, overwrites };
         guard.record(id, echo, None);
         self.guarded.insert(id.clone(), guard);
         Ok(())
@@ -317,11 +434,25 @@ impl<D: RampDevice> GammaController<D> {
     ///   same, the driver transforms ramps. The display stays guarded against `set` changes but
     ///   is no longer verified. One odd read-back is not enough: a driver in the middle of a mode
     ///   change can return anything once.
+    /// - If something else replaces the ramp [`OVERWRITES_BEFORE_YIELD`] times in a row (with no
+    ///   [`OVERWRITE_QUIET`] spell between), another program wants the display: it is yielded
+    ///   instead of rewritten, and tried again [`YIELD_RETRY`] later.
     ///
     /// It also retries the identity write on every releasing display.
     pub fn verify_and_restore(&mut self, now: Instant) -> usize {
         self.retry_releases();
+        let due: Vec<DisplayId> = self
+            .yielded
+            .iter()
+            .filter(|(_, yielded)| yielded.wanted.is_some() && now >= yielded.retry_at)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in due {
+            self.reclaim(&id);
+        }
+
         let mut restored = 0;
+        let mut contested = Vec::new();
         for (id, guard) in self.guarded.iter_mut().filter(|(_, guard)| guard.verifiable) {
             if guard.backing_off(now) {
                 continue;
@@ -335,10 +466,16 @@ impl<D: RampDevice> GammaController<D> {
             };
             if current.matches(&guard.ramp, RAMP_MATCH_TOLERANCE) {
                 guard.retry = None;
+                guard.overwrites.held(now);
                 continue;
             }
 
+            // With no retry pending, our ramp was on the display: something else replaced it.
             if guard.retry.is_none() {
+                if guard.overwrites.overwritten() {
+                    contested.push(id.clone());
+                    continue;
+                }
                 info!(
                     display = %id,
                     gdi_name = %guard.gdi_name,
@@ -358,7 +495,55 @@ impl<D: RampDevice> GammaController<D> {
                 }
             }
         }
+        for id in contested {
+            self.yield_display(&id, now);
+        }
         restored
+    }
+
+    /// Leaves guarded display `id` to the program that keeps replacing its ramp, until `now` plus
+    /// [`YIELD_RETRY`].
+    fn yield_display(&mut self, id: &DisplayId, now: Instant) {
+        let Some(guard) = self.guarded.remove(id) else { return };
+        warn!(
+            display = %id,
+            gdi_name = %guard.gdi_name,
+            retry_in_s = YIELD_RETRY.as_secs(),
+            "another program keeps replacing the gamma ramp; leaving the display to it"
+        );
+        let yielded = Yielded {
+            gdi_name: guard.gdi_name,
+            wanted: Some(guard.ramp),
+            verifiable: guard.verifiable,
+            retry_at: now + YIELD_RETRY,
+        };
+        self.yielded.insert(id.clone(), yielded);
+    }
+
+    /// Writes the ramp we still want on yielded display `id`, once. One more overwrite leaves it
+    /// to the other program again. A yielded display that wants no ramp stays as it is.
+    fn reclaim(&mut self, id: &DisplayId) {
+        match self.yielded.remove(id) {
+            Some(Yielded { gdi_name, wanted: Some(ramp), verifiable, .. }) => {
+                info!(display = %id, "trying the gamma ramp again on a display left to another program");
+                if let Err(error) = self.write_guarded(id, &gdi_name, &ramp, verifiable, Origin::Reclaimed) {
+                    warn!(display = %id, %error, "could not write gamma ramp");
+                }
+            }
+            Some(wants_nothing) => {
+                self.yielded.insert(id.clone(), wants_nothing);
+            }
+            None => {}
+        }
+    }
+
+    /// Tries the ramp once more on every yielded display, without waiting for [`YIELD_RETRY`].
+    /// Call this after a display change or a resume, when the program it was left to may be gone.
+    pub fn retry_yielded(&mut self) {
+        let ids: Vec<DisplayId> = self.yielded.keys().cloned().collect();
+        for id in ids {
+            self.reclaim(&id);
+        }
     }
 
     /// Writes every guarded display's ramp again, even where read-back says it is still there.
@@ -416,11 +601,12 @@ impl<D: RampDevice> GammaController<D> {
         guarded.or(releasing).or(unsettled)
     }
 
-    /// Stops guarding `id` (or retrying its release) without touching its hardware, e.g. once
-    /// it is disconnected. Returns whether it was guarded.
+    /// Stops guarding `id` (or retrying its release, or waiting to try it again) without touching
+    /// its hardware, e.g. once it is disconnected. Returns whether it was guarded.
     pub fn forget(&mut self, id: &DisplayId) -> bool {
         self.releasing.remove(id);
         self.unsettled.remove(id);
+        self.yielded.remove(id);
         self.guarded.remove(id).is_some()
     }
 
@@ -451,11 +637,23 @@ impl<D: RampDevice> GammaController<D> {
         };
         self.releasing.retain(follow);
         self.unsettled.retain(follow);
+        self.yielded.retain(|id, yielded| {
+            let Some(current) = displays.iter().find(|candidate| candidate.id == *id) else {
+                debug!(display = %id, "display is gone; no longer waiting to try it again");
+                return false;
+            };
+            if current.gdi_name != yielded.gdi_name {
+                yielded.gdi_name.clone_from(&current.gdi_name);
+                yielded.verifiable = true;
+            }
+            true
+        });
     }
 
     /// Restores identity on every guarded, releasing or unsettled display and stops guarding all
     /// of them. Call this on shutdown. Returns the displays whose restore failed; those stay
-    /// releasing, so calling this again retries them.
+    /// releasing, so calling this again retries them. Yielded displays are not touched: the ramp
+    /// on them is another program's.
     pub fn release_all(&mut self) -> Vec<(DisplayId, RampError)> {
         let owed: Vec<(DisplayId, Owed)> = self
             .guarded
@@ -492,7 +690,8 @@ impl<D: RampDevice> GammaController<D> {
     }
 
     /// Whether any display may hold a ramp of ours: guarded, releasing or unsettled. These are
-    /// exactly the displays [`release_all`](Self::release_all) writes identity to.
+    /// exactly the displays [`release_all`](Self::release_all) writes identity to (not the
+    /// yielded ones).
     #[must_use]
     pub fn owes_identity(&self) -> bool {
         !(self.guarded.is_empty() && self.releasing.is_empty() && self.unsettled.is_empty())
@@ -503,6 +702,13 @@ impl<D: RampDevice> GammaController<D> {
     #[must_use]
     pub fn is_releasing(&self, id: &DisplayId) -> bool {
         self.releasing.contains_key(id)
+    }
+
+    /// Whether `id` is left to another program that kept replacing its ramp (see
+    /// [`verify_and_restore`](Self::verify_and_restore)). Nothing is written to it meanwhile.
+    #[must_use]
+    pub fn is_yielded(&self, id: &DisplayId) -> bool {
+        self.yielded.contains_key(id)
     }
 
     /// The displays currently guarded, in no particular order.
@@ -777,6 +983,104 @@ mod tests {
         assert_eq!(ctl.reassert(at(0)), 0);
         assert_eq!(ctl.verify_and_restore(at(1)), 1);
         assert_eq!(ctl.device().on(&d1.gdi_name), &correction());
+    }
+
+    /// Another program's ramp: a calibration curve, nothing like ours.
+    fn theirs() -> GammaRamp {
+        GammaRamp::from_lut(&[0.02, 0.95], false)
+    }
+
+    /// Runs the guard once a second from `from` to `to` (inclusive) while another program writes
+    /// its ramp just before every check. Returns the seconds at which we wrote.
+    fn fight(ctl: &mut GammaController<FakeRamps>, d: &Display, from: u64, to: u64) -> Vec<u64> {
+        let mut wrote = Vec::new();
+        for second in from..=to {
+            ctl.device_mut().hardware.insert(d.gdi_name.clone(), theirs());
+            let writes = ctl.device().writes.len();
+            ctl.verify_and_restore(at(second));
+            if ctl.device().writes.len() > writes {
+                wrote.push(second);
+            }
+        }
+        wrote
+    }
+
+    #[test]
+    fn yields_to_a_program_that_keeps_overwriting_and_tries_again_a_minute_later() {
+        let (mut ctl, d1) = (controller(), display(1));
+        ctl.set(&d1, Some(&correction())).unwrap();
+
+        // Two restores, then the third overwrite in a row leaves the display to the other program.
+        assert_eq!(fight(&mut ctl, &d1, 0, 2), [0, 1]);
+        assert!(ctl.is_yielded(&d1.id));
+        assert_eq!(ctl.applied(&d1.id), None);
+        assert!(!ctl.owes_identity(), "nothing of ours is on it");
+
+        // Nothing is written for a minute, then once; one more overwrite yields again at once.
+        assert_eq!(fight(&mut ctl, &d1, 3, 61), [0_u64; 0]);
+        assert_eq!(fight(&mut ctl, &d1, 62, 62), [62]);
+        assert!(!ctl.is_yielded(&d1.id));
+        assert_eq!(fight(&mut ctl, &d1, 63, 122), [0_u64; 0]);
+        assert!(ctl.is_yielded(&d1.id));
+        assert_eq!(fight(&mut ctl, &d1, 123, 123), [123]);
+    }
+
+    #[test]
+    fn a_yielded_display_gets_no_identity_on_release_or_shutdown() {
+        let (mut ctl, d1) = (controller(), display(1));
+        ctl.set(&d1, Some(&correction())).unwrap();
+        fight(&mut ctl, &d1, 0, 2);
+        let writes = ctl.device().writes.len();
+
+        ctl.set(&d1, None).unwrap();
+        assert!(ctl.release_all().is_empty());
+        assert_eq!(ctl.device().writes.len(), writes);
+        assert_eq!(ctl.device().on(&d1.gdi_name), &theirs());
+
+        // Wanting no ramp, there is nothing to try again later either.
+        ctl.retry_yielded();
+        ctl.verify_and_restore(at(200));
+        assert_eq!(ctl.device().writes.len(), writes);
+        assert!(ctl.is_yielded(&d1.id));
+    }
+
+    #[test]
+    fn a_new_ramp_a_display_change_or_a_resume_tries_a_yielded_display_again() {
+        let (mut ctl, d1) = (controller(), display(1));
+        ctl.set(&d1, Some(&correction())).unwrap();
+        fight(&mut ctl, &d1, 0, 2);
+
+        // The same decision again changes nothing.
+        let writes = ctl.device().writes.len();
+        ctl.set(&d1, Some(&correction())).unwrap();
+        assert_eq!(ctl.device().writes.len(), writes);
+
+        // A different one is tried at once.
+        let other = GammaRamp::hdr_correction(GammaTarget::Gamma24, 203.0, true);
+        ctl.set(&d1, Some(&other)).unwrap();
+        assert_eq!(ctl.device().on(&d1.gdi_name), &other);
+        assert!(!ctl.is_yielded(&d1.id));
+        assert_eq!(fight(&mut ctl, &d1, 3, 3), [0_u64; 0], "one overwrite yields again");
+
+        // So is the ramp still wanted, when the caller asks after a display change or a resume.
+        ctl.retry_yielded();
+        assert_eq!(ctl.device().on(&d1.gdi_name), &other);
+        assert_eq!(ctl.applied(&d1.id), Some(&other));
+    }
+
+    #[test]
+    fn occasional_overwrites_are_always_restored() {
+        let (mut ctl, d1) = (controller(), display(1));
+        ctl.set(&d1, Some(&correction())).unwrap();
+        // A game resets the ramp every 40 s; in between, ours holds.
+        for round in 0..5 {
+            let start = round * 40;
+            assert_eq!(fight(&mut ctl, &d1, start, start), [start]);
+            for second in start + 1..start + 40 {
+                assert_eq!(ctl.verify_and_restore(at(second)), 0);
+            }
+        }
+        assert!(!ctl.is_yielded(&d1.id));
     }
 
     #[test]

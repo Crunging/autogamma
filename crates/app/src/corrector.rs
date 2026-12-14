@@ -55,6 +55,12 @@ impl Corrector {
         self.gamma.reassert(Instant::now())
     }
 
+    /// Tries the correction once more on displays left to another program that kept replacing
+    /// it, for after a display change or a resume, when that program may be gone.
+    pub fn retry_yielded(&mut self) {
+        self.gamma.retry_yielded();
+    }
+
     /// Follows a topology change: forgets displays that are gone.
     pub fn update_displays(&mut self, displays: &[Display]) {
         self.gamma.update_displays(displays);
@@ -65,7 +71,8 @@ impl Corrector {
         self.gamma.set(display, None)
     }
 
-    /// Restores identity everywhere we wrote. Call on shutdown and pause.
+    /// Restores identity everywhere we wrote, except on displays left to another program. Call on
+    /// shutdown and pause.
     pub fn release_all(&mut self) -> Vec<(DisplayId, RampError)> {
         self.gamma.release_all()
     }
@@ -87,5 +94,12 @@ impl Corrector {
     #[must_use]
     pub fn is_releasing(&self, id: &DisplayId) -> bool {
         self.gamma.is_releasing(id)
+    }
+
+    /// Whether `id` is left to another program that kept replacing the correction. Nothing is
+    /// written to it until the correction is tried again.
+    #[must_use]
+    pub fn is_yielded(&self, id: &DisplayId) -> bool {
+        self.gamma.is_yielded(id)
     }
 }

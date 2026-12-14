@@ -4,7 +4,9 @@
 //! stop. Until then the heartbeat leaves the displays alone: one may be switching out of HDR, and
 //! re-asserting a correction there would put it on an SDR signal. Waking from sleep, unlocking and
 //! a display powering back on can also leave a driver's gamma ramp reset while read-back still
-//! reports the one written before, so after those every guarded ramp is written again.
+//! reports the one written before, so after those every guarded ramp is written again. A display
+//! change or a resume may also mean that a program the guard left a display to has gone, so its
+//! correction is tried again.
 
 use std::time::{Duration, Instant};
 
@@ -32,6 +34,7 @@ pub(super) struct Settle {
     /// When the first event still waiting came in.
     since: Option<Instant>,
     reassert: bool,
+    retry_yielded: bool,
 }
 
 /// What to do now that the displays have settled.
@@ -39,6 +42,8 @@ pub(super) struct Settle {
 pub(super) struct Settled {
     /// Write every guarded ramp again: a driver may have dropped one without read-back showing it.
     pub(super) reassert: bool,
+    /// Try the correction again on displays left to another program.
+    pub(super) retry_yielded: bool,
 }
 
 /// What the display side of one heartbeat does.
@@ -57,6 +62,7 @@ impl Settle {
         let since = *self.since.get_or_insert(now);
         self.reassert |=
             matches!(event, DisplayEvent::Resumed | DisplayEvent::Unlocked | DisplayEvent::DisplayOn);
+        self.retry_yielded |= matches!(event, DisplayEvent::Changed | DisplayEvent::Resumed);
         now.saturating_duration_since(since) < SETTLE_MAX
     }
 
@@ -67,7 +73,7 @@ impl Settle {
 
     /// The settle timer fired: what the events since the last one call for.
     pub(super) fn settled(&mut self) -> Settled {
-        let settled = Settled { reassert: self.reassert };
+        let settled = Settled { reassert: self.reassert, retry_yielded: self.retry_yielded };
         *self = Self::default();
         settled
     }
@@ -120,7 +126,7 @@ mod tests {
             let mut settle = Settle::default();
             settle.note(DisplayEvent::Changed, now);
             settle.note(event, now);
-            assert_eq!(settle.settled(), Settled { reassert: true }, "{event:?}");
+            assert!(settle.settled().reassert, "{event:?}");
             assert_eq!(settle.settled(), Settled::default(), "{event:?} is handled once");
         }
     }
@@ -129,7 +135,22 @@ mod tests {
     fn a_display_change_alone_does_not_reassert() {
         let mut settle = Settle::default();
         settle.note(DisplayEvent::Changed, Instant::now());
-        assert_eq!(settle.settled(), Settled { reassert: false });
+        assert!(!settle.settled().reassert);
+    }
+
+    #[test]
+    fn a_display_change_or_a_resume_tries_yielded_displays_again() {
+        let now = Instant::now();
+        for (event, retry) in [
+            (DisplayEvent::Changed, true),
+            (DisplayEvent::Resumed, true),
+            (DisplayEvent::Unlocked, false),
+            (DisplayEvent::DisplayOn, false),
+        ] {
+            let mut settle = Settle::default();
+            settle.note(event, now);
+            assert_eq!(settle.settled().retry_yielded, retry, "{event:?}");
+        }
     }
 
     #[test]

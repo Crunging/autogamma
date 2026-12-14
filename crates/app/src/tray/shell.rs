@@ -2,6 +2,7 @@
 
 use autogamma_core::PresentationMode;
 use autogamma_core::policy::{Correction, Reason};
+use autogamma_display::DisplayId;
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetSystemMetricsForDpi};
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_INFO, NIIF_RESPECT_QUIET_TIME, NIIF_WARNING,
@@ -13,7 +14,56 @@ use windows::Win32::UI::WindowsAndMessaging::{HICON, SM_CXSMICON};
 use super::icon::{self, Glyph, IconSpec};
 use super::link::LinkStatus;
 use super::{App, TRAY_ID, WM_APP_TRAY};
+use crate::corrector::Corrector;
 use crate::win::{copy_wide, size_u32};
+
+/// Where a display's gamma ramp stands, as far as the corrector knows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ramp {
+    /// The correction is on it.
+    Correcting,
+    /// Nothing of ours is on it.
+    Untouched,
+    /// Taking the correction off failed and is being retried; it most likely still shows.
+    Releasing,
+    /// Another program kept replacing the correction, so the display is left to it.
+    Yielded,
+}
+
+impl Ramp {
+    fn of(corrector: &Corrector, id: &DisplayId) -> Self {
+        if corrector.is_yielded(id) {
+            Self::Yielded
+        } else if corrector.is_releasing(id) {
+            Self::Releasing
+        } else if corrector.is_correcting(id) {
+            Self::Correcting
+        } else {
+            Self::Untouched
+        }
+    }
+
+    /// What the status line says about the ramp while the decision wants the correction on
+    /// (`wanted`) or off.
+    const fn action(self, wanted: bool) -> &'static str {
+        match self {
+            Self::Yielded => "another app controls its gamma",
+            Self::Releasing => "switching correction off…",
+            Self::Correcting => "correcting",
+            Self::Untouched if wanted => "correction failed, retrying",
+            Self::Untouched => "not correcting",
+        }
+    }
+
+    /// Whether the ramp is what the decision asked for, so the decision's reason explains it.
+    const fn follows(self, wanted: bool) -> bool {
+        match self {
+            Self::Correcting => wanted,
+            Self::Untouched | Self::Releasing => !wanted,
+            Self::Yielded => false,
+        }
+    }
+}
 
 impl App {
     fn icon_spec(&self) -> IconSpec {
@@ -62,20 +112,12 @@ impl App {
                     let app = s.exe.as_deref().unwrap_or("desktop");
                     let mode =
                         if s.mode == PresentationMode::Unknown { PresentationMode::Sdr } else { s.mode };
-                    // What the display actually shows, which a failed write or a pause can keep from
-                    // matching the decision.
-                    let correcting = self.corrector.is_correcting(&a.display);
+                    // What the display actually shows, which a failed write, a pause or another
+                    // program can keep from matching the decision.
+                    let ramp = Ramp::of(&self.corrector, &a.display);
                     let wanted = s.decision.correction == Correction::On && !self.config.paused;
-                    let action = if self.corrector.is_releasing(&a.display) {
-                        "switching correction off…"
-                    } else if correcting == wanted {
-                        if correcting { "correcting" } else { "not correcting" }
-                    } else if wanted {
-                        "correction failed, retrying"
-                    } else {
-                        "correcting"
-                    };
-                    let why = if s.decision.reason == Reason::AppOverride && correcting == wanted {
+                    let action = ramp.action(wanted);
+                    let why = if s.decision.reason == Reason::AppOverride && ramp.follows(wanted) {
                         " (your choice)"
                     } else {
                         ""
@@ -159,4 +201,28 @@ fn icon_size() -> u32 {
     // SAFETY: no preconditions.
     let size = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, dpi) };
     u32::try_from(size).ok().filter(|&s| s > 0).unwrap_or(16)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_display_left_to_another_program_says_so() {
+        for wanted in [true, false] {
+            assert_eq!(Ramp::Yielded.action(wanted), "another app controls its gamma");
+            assert!(!Ramp::Yielded.follows(wanted), "no reason of ours explains its ramp");
+        }
+    }
+
+    #[test]
+    fn the_status_follows_what_the_display_shows() {
+        assert_eq!(Ramp::Correcting.action(true), "correcting");
+        assert_eq!(Ramp::Correcting.action(false), "correcting");
+        assert_eq!(Ramp::Untouched.action(true), "correction failed, retrying");
+        assert_eq!(Ramp::Untouched.action(false), "not correcting");
+        assert_eq!(Ramp::Releasing.action(false), "switching correction off…");
+        assert!(Ramp::Correcting.follows(true) && !Ramp::Correcting.follows(false));
+        assert!(Ramp::Untouched.follows(false) && Ramp::Releasing.follows(false));
+    }
 }
