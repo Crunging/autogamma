@@ -138,25 +138,15 @@ pub fn resolve(
     // 1) Candidates: bound to the window tree, else the process's unbound swapchains, else a child's
     //    composition swapchains. A swapchain bound to another of the process's windows describes that
     //    window (an app with windows on two displays), so it only counts as a last resort, below.
+    let client = desktop.client_size(target.window);
     let mut matched_by = MatchedBy::Window;
     let mut candidates: Vec<&SwapChain> =
         state.swapchains().filter(|s| s.desc.hwnd.is_some_and(in_tree)).collect();
     if candidates.is_empty() {
-        matched_by = MatchedBy::Process;
-        candidates =
-            state.swapchains().filter(|s| s.key.pid == target.pid && s.desc.hwnd.is_none()).collect();
-    }
-    if candidates.is_empty() && !children.is_empty() {
-        matched_by = MatchedBy::ChildProcess;
-        candidates =
-            state.swapchains().filter(|s| s.desc.hwnd.is_none() && children.contains(&s.key.pid)).collect();
-    }
-    let client = desktop.client_size(target.window);
-    // Unbound swapchains carry no window, so the pages of a browser's other windows (and its popups)
-    // are candidates too. Chromium sizes each window's page swapchain to that window's client area,
-    // so a page exactly the size of another of the app's windows, and not of this one, is that
-    // window's. Videos are measured against this window below instead.
-    if matched_by != MatchedBy::Window {
+        // Unbound swapchains carry no window, so the pages of a browser's other windows (and its popups)
+        // are candidates too. Chromium sizes each window's page swapchain to that window's client area,
+        // so a page exactly the size of another of the app's windows, and not of this one, is that
+        // window's. Videos are measured against this window below instead.
         let elsewhere: Vec<(u32, u32)> = desktop
             .windows_of(target.pid)
             .into_iter()
@@ -164,7 +154,15 @@ pub fn resolve(
             .filter_map(|hwnd| desktop.client_size(hwnd))
             .filter(|&size| Some(size) != client)
             .collect();
-        candidates.retain(|s| s.desc.is_video() || !elsewhere.contains(&s.size()));
+        let unbound_here =
+            |s: &&SwapChain| s.desc.hwnd.is_none() && (s.desc.is_video() || !elsewhere.contains(&s.size()));
+        matched_by = MatchedBy::Process;
+        candidates = state.swapchains().filter(|s| s.key.pid == target.pid).filter(unbound_here).collect();
+        if candidates.is_empty() && !children.is_empty() {
+            matched_by = MatchedBy::ChildProcess;
+            candidates =
+                state.swapchains().filter(|s| children.contains(&s.key.pid)).filter(unbound_here).collect();
+        }
     }
     let window_area = client.map(|(w, h)| u64::from(w) * u64::from(h));
     let dxgi = pick_dxgi(candidates, matched_by, window_area, &compositor, now, cfg);
@@ -901,5 +899,36 @@ mod tests {
         assert_eq!(v.mode, ScRgb);
         assert!(matches!(v.evidence, Evidence::Dxgi { matched_by: MatchedBy::OtherWindow, .. }), "{v}");
         assert!(v.to_string().contains("other-window"), "{v}");
+    }
+
+    #[test]
+    #[ignore = "known limitation: an unbound video swapchain cannot be tied to its window yet"]
+    fn paused_hdr_video_in_one_window_does_not_claim_another() {
+        // Chromium drops a window's page swapchain while that window shows a video, so this window's
+        // live page says the video is elsewhere. Firefox also has a page swapchain; whether it keeps
+        // it during video is unverified, and if so that rule would hide its videos.
+        let mut w = brave_window();
+        w.desktop.windows.insert(Pid(10), vec![Hwnd(0x100), Hwnd(0x200)]);
+        w.desktop.client_sizes.insert(Hwnd(0x200), (1200, 800));
+        w.create_video(20, 1, R10G10B10A2, (2560, 1440), T0).color_space(20, 1, 12, T0);
+        w.present(20, 1, at(1.0));
+        w.create_sized(20, 2, B8G8R8A8, false, 0, (1200, 800), T0).present(20, 2, at(60.0));
+        w.dwm(0x200, 0x55, B8G8R8A8, 0, at(60.0));
+        assert_eq!(w.resolve(0x100, 10, at(60.0)).mode, Hdr10);
+        let v = w.resolve(0x200, 10, at(60.0));
+        assert_eq!(v.mode, Sdr, "{v}");
+    }
+
+    #[test]
+    fn a_parent_swapchain_of_another_window_does_not_hide_the_gpu_process() {
+        // The browser process presents a page for its other window; the video is in the GPU process.
+        let mut w = brave_window();
+        w.desktop.windows.insert(Pid(10), vec![Hwnd(0x100), Hwnd(0x200)]);
+        w.desktop.client_sizes.insert(Hwnd(0x200), (1200, 800));
+        w.create_sized(10, 1, B8G8R8A8, false, 0, (1200, 800), T0).present(10, 1, T0);
+        w.create_video(20, 2, R10G10B10A2, (1840, 1036), T0).color_space(20, 2, 12, T0);
+        w.present(20, 2, at(1.0));
+        let v = w.resolve(0x100, 10, at(1.0));
+        assert_eq!(v.mode, Hdr10, "{v}");
     }
 }
