@@ -144,13 +144,26 @@ pub struct RawEvent<'a> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Error)]
-#[error("{provider:?} event {id} v{version}: payload is {len} bytes, need at least {needed}")]
+#[error("{provider:?} event {id} v{version}: {problem}")]
 pub struct DecodeError {
     pub provider: Provider,
     pub id: u16,
     pub version: u8,
-    pub len: usize,
-    pub needed: usize,
+    pub problem: Problem,
+}
+
+/// Why an event yielded nothing usable.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Error)]
+pub enum Problem {
+    /// The payload ends before a field the decoder reads; `needed` is the shortest that would do.
+    #[error("payload is {len} bytes, need at least {needed}")]
+    Short { len: usize, needed: usize },
+    /// A version whose layout nobody checked against the decoder: its fields may have moved.
+    #[error("layout not verified against the decoder, so these events are skipped")]
+    UnknownLayout,
+    /// A value its type does not define, so the field is not where the decoder read it.
+    #[error("{field} is {value}, which its type does not define")]
+    OutOfRange { field: &'static str, value: u32 },
 }
 
 /// Decodes one event. `Ok(None)` means the event is valid but carries nothing we track.
@@ -158,19 +171,13 @@ pub fn decode(ev: &RawEvent<'_>) -> Result<Option<Observation>, DecodeError> {
     let mut r = Reader { data: ev.data, pos: 0, ptr: ev.pointer_size.bytes() };
     let decoded = match ev.provider {
         Provider::Dxgi => decode_dxgi(ev, &mut r),
-        Provider::DwmCore => decode_dwm(ev.id, &mut r),
+        Provider::DwmCore => decode_dwm(ev.id, ev.version, &mut r),
         Provider::KernelProcess => decode_process(ev.id, ev.version, &mut r),
     };
-    decoded.map_err(|Short { needed }| DecodeError {
-        provider: ev.provider,
-        id: ev.id,
-        version: ev.version,
-        len: ev.data.len(),
-        needed,
-    })
+    decoded.map_err(|problem| DecodeError { provider: ev.provider, id: ev.id, version: ev.version, problem })
 }
 
-fn decode_dxgi(ev: &RawEvent<'_>, r: &mut Reader<'_>) -> Result<Option<Observation>, Short> {
+fn decode_dxgi(ev: &RawEvent<'_>, r: &mut Reader<'_>) -> Result<Option<Observation>, Problem> {
     let key = |ptr| SwapChainKey { pid: ev.pid, ptr };
     Ok(Some(match ev.id {
         dxgi::SWAPCHAIN_START | dxgi::SWAPCHAIN_DC_START => {
@@ -203,7 +210,7 @@ fn decode_dxgi(ev: &RawEvent<'_>, r: &mut Reader<'_>) -> Result<Option<Observati
 
 /// `SwapChain` start/stop/`DC_Start` share one template; everything we need precedes the second and
 /// third pointer arrays, so the tail is not required to be present.
-fn swapchain_desc(r: &mut Reader<'_>) -> Result<(u64, SwapChainDesc), Short> {
+fn swapchain_desc(r: &mut Reader<'_>) -> Result<(u64, SwapChainDesc), Problem> {
     let ptr = r.ptr()?;
     r.skip_ptrs(3)?; // factory, device, output
     r.skip(1)?; // UserBackbufferCount
@@ -221,25 +228,42 @@ fn swapchain_desc(r: &mut Reader<'_>) -> Result<(u64, SwapChainDesc), Short> {
     Ok((ptr, SwapChainDesc { hwnd, format, width, height, swap_effect, flags }))
 }
 
-fn decode_dwm(id: u16, r: &mut Reader<'_>) -> Result<Option<Observation>, Short> {
-    Ok(Some(match id {
-        dwm::CANDIDATE_ATTRIBUTES => {
-            let surface = SurfaceLuid(r.u64()?);
-            r.skip(7 * 4)?; // DirectFlip/overlay compatibility flags, surface size
-            let format = Format(r.u32()?);
-            r.skip(4 + 12 * 4 + 2 * 4)?; // Flags, src/dst/clip rects, Rotation, Blend
-            Observation::DwmSurface { surface, format, color_space: ColorSpace(r.u32()?) }
-        }
-        dwm::WINDOWED_FLIP_CONSUMED => {
-            let hwnd = Hwnd::from_raw(r.u64()?);
-            r.skip(8 + 8 + 4 + 4 + 4)?; // adapter LUIDs, VidPn source/target, uniqueId
-            Observation::DwmWindowFlip { hwnd, surface: SurfaceLuid(r.u64()?) }
-        }
-        _ => return Ok(None),
-    }))
+type DwmDecoder = fn(&mut Reader<'_>) -> Result<Observation, Problem>;
+
+/// The `(event id, version)` pairs whose manifest template matches what their decoder reads, up to the
+/// last field it uses. DWM evidence can decide HDR or SDR for a window, so a version nobody checked is
+/// skipped rather than read at offsets that may have moved.
+///
+/// The manifests of Windows 10 1511 to 22H2, Windows 11 21H2 to 26H2 and build 26300 all have version 0
+/// of both events, in these layouts (467 exists from Windows 11 22H2 on).
+const DWM_LAYOUTS: [(u16, u8, DwmDecoder); 2] = [
+    (dwm::CANDIDATE_ATTRIBUTES, 0, candidate_attributes_v0),
+    (dwm::WINDOWED_FLIP_CONSUMED, 0, windowed_flip_consumed_v0),
+];
+
+fn decode_dwm(id: u16, version: u8, r: &mut Reader<'_>) -> Result<Option<Observation>, Problem> {
+    match DWM_LAYOUTS.iter().find(|&&(i, v, _)| (i, v) == (id, version)) {
+        Some((.., decoder)) => decoder(r).map(Some),
+        None if DWM_LAYOUTS.iter().any(|&(i, ..)| i == id) => Err(Problem::UnknownLayout),
+        None => Ok(None),
+    }
 }
 
-fn decode_process(id: u16, version: u8, r: &mut Reader<'_>) -> Result<Option<Observation>, Short> {
+fn candidate_attributes_v0(r: &mut Reader<'_>) -> Result<Observation, Problem> {
+    let surface = SurfaceLuid(r.u64()?);
+    r.skip(7 * 4)?; // DirectFlip/overlay compatibility flags, surface size
+    let format = r.format("PixelFormat")?;
+    r.skip(4 + 12 * 4 + 2 * 4)?; // Flags, src/dst/clip rects, Rotation, Blend
+    Ok(Observation::DwmSurface { surface, format, color_space: r.color_space("ColorSpace")? })
+}
+
+fn windowed_flip_consumed_v0(r: &mut Reader<'_>) -> Result<Observation, Problem> {
+    let hwnd = Hwnd::from_raw(r.u64()?);
+    r.skip(8 + 8 + 4 + 4 + 4)?; // adapter LUIDs, VidPn source/target, uniqueId
+    Ok(Observation::DwmWindowFlip { hwnd, surface: SurfaceLuid(r.u64()?) })
+}
+
+fn decode_process(id: u16, version: u8, r: &mut Reader<'_>) -> Result<Option<Observation>, Problem> {
     Ok(Some(match id {
         process::START => {
             let pid = Pid(r.u32()?);
@@ -252,11 +276,6 @@ fn decode_process(id: u16, version: u8, r: &mut Reader<'_>) -> Result<Option<Obs
     }))
 }
 
-/// Reached the end of the payload; `needed` is the minimum length that would have succeeded.
-struct Short {
-    needed: usize,
-}
-
 struct Reader<'a> {
     data: &'a [u8],
     pos: usize,
@@ -264,40 +283,54 @@ struct Reader<'a> {
 }
 
 impl Reader<'_> {
-    fn take<const N: usize>(&mut self) -> Result<[u8; N], Short> {
+    const fn short(&self, needed: usize) -> Problem {
+        Problem::Short { len: self.data.len(), needed }
+    }
+
+    fn take<const N: usize>(&mut self) -> Result<[u8; N], Problem> {
         let end = self.pos + N;
-        let bytes = self.data.get(self.pos..end).ok_or(Short { needed: end })?;
+        let bytes = self.data.get(self.pos..end).ok_or(self.short(end))?;
         self.pos = end;
         Ok(bytes.try_into().expect("slice length equals N"))
     }
 
-    fn skip(&mut self, n: usize) -> Result<(), Short> {
+    fn skip(&mut self, n: usize) -> Result<(), Problem> {
         let end = self.pos + n;
         if end > self.data.len() {
-            return Err(Short { needed: end });
+            return Err(self.short(end));
         }
         self.pos = end;
         Ok(())
     }
 
-    fn skip_ptrs(&mut self, count: usize) -> Result<(), Short> {
+    fn skip_ptrs(&mut self, count: usize) -> Result<(), Problem> {
         self.skip(count * self.ptr)
     }
 
-    fn u8(&mut self) -> Result<u8, Short> {
+    fn u8(&mut self) -> Result<u8, Problem> {
         Ok(self.take::<1>()?[0])
     }
 
-    fn u32(&mut self) -> Result<u32, Short> {
+    fn u32(&mut self) -> Result<u32, Problem> {
         self.take().map(u32::from_le_bytes)
     }
 
-    fn u64(&mut self) -> Result<u64, Short> {
+    fn u64(&mut self) -> Result<u64, Problem> {
         self.take().map(u64::from_le_bytes)
     }
 
-    fn ptr(&mut self) -> Result<u64, Short> {
+    fn ptr(&mut self) -> Result<u64, Problem> {
         if self.ptr == 4 { self.u32().map(u64::from) } else { self.u64() }
+    }
+
+    fn format(&mut self, field: &'static str) -> Result<Format, Problem> {
+        let value = self.u32()?;
+        Some(Format(value)).filter(|f| f.is_defined()).ok_or(Problem::OutOfRange { field, value })
+    }
+
+    fn color_space(&mut self, field: &'static str) -> Result<ColorSpace, Problem> {
+        let value = self.u32()?;
+        Some(ColorSpace(value)).filter(|cs| cs.is_defined()).ok_or(Problem::OutOfRange { field, value })
     }
 }
 
@@ -442,15 +475,30 @@ mod tests {
         assert_eq!((desc.width, desc.format, desc.swap_effect, desc.flags), (1920, Format(24), 4, 0x800));
     }
 
-    #[test]
-    fn dwm_candidate_attributes() {
-        let data = hex(concat!(
+    fn candidate_attributes() -> Vec<u8> {
+        hex(concat!(
             "0B38A90D000000000100000000000000010000000000000000000000DA0600008503000057000000000000000000",
             "000000000000DA06000085030000C9040000BA010000A30B00003F050000C9040000BB010000A30B00003F050000",
             "010000000000000000000000",
-        ));
+        ))
+    }
+
+    fn windowed_flip_consumed() -> Vec<u8> {
+        hex(concat!(
+            "96050300000000000156010000000000015601000000000000000000001100002000000060366",
+            "30E00000000010000000000000001000000000000000000000000050000D0020000",
+        ))
+    }
+
+    fn problem(provider: Provider, id: u16, version: u8, data: &[u8]) -> Problem {
+        let ev = RawEvent { provider, id, version, pid: Pid(1), pointer_size: PointerSize::Eight, data };
+        decode(&ev).expect_err("fails").problem
+    }
+
+    #[test]
+    fn dwm_candidate_attributes() {
         assert_eq!(
-            run(Provider::DwmCore, dwm::CANDIDATE_ATTRIBUTES, 0, 34020, &data),
+            run(Provider::DwmCore, dwm::CANDIDATE_ATTRIBUTES, 0, 34020, &candidate_attributes()),
             Some(Observation::DwmSurface {
                 surface: SurfaceLuid(0x0DA9_380B),
                 format: Format::B8G8R8A8_UNORM,
@@ -461,14 +509,39 @@ mod tests {
 
     #[test]
     fn dwm_windowed_flip_consumed() {
-        let data = hex(concat!(
-            "96050300000000000156010000000000015601000000000000000000001100002000000060366",
-            "30E00000000010000000000000001000000000000000000000000050000D0020000",
-        ));
         assert_eq!(
-            run(Provider::DwmCore, dwm::WINDOWED_FLIP_CONSUMED, 0, 34020, &data),
+            run(Provider::DwmCore, dwm::WINDOWED_FLIP_CONSUMED, 0, 34020, &windowed_flip_consumed()),
             Some(Observation::DwmWindowFlip { hwnd: Hwnd(0x30596), surface: SurfaceLuid(0x0E63_3660) })
         );
+    }
+
+    #[test]
+    fn dwm_events_in_an_unverified_layout_are_skipped() {
+        for (id, data) in [
+            (dwm::CANDIDATE_ATTRIBUTES, candidate_attributes()),
+            (dwm::WINDOWED_FLIP_CONSUMED, windowed_flip_consumed()),
+        ] {
+            assert_eq!(problem(Provider::DwmCore, id, 1, &data), Problem::UnknownLayout, "event {id}");
+        }
+    }
+
+    #[test]
+    fn dwm_formats_and_color_spaces_dxgi_does_not_define_are_rejected() {
+        let with = |offset: usize, value: u32| {
+            let mut data = candidate_attributes();
+            data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+            data
+        };
+        for (offset, field, value) in
+            [(36, "PixelFormat", 116), (100, "ColorSpace", 25), (100, "ColorSpace", 0x8000)]
+        {
+            assert_eq!(
+                problem(Provider::DwmCore, dwm::CANDIDATE_ATTRIBUTES, 0, &with(offset, value)),
+                Problem::OutOfRange { field, value }
+            );
+        }
+        let custom = run(Provider::DwmCore, dwm::CANDIDATE_ATTRIBUTES, 0, 1, &with(100, u32::MAX));
+        assert!(matches!(custom, Some(Observation::DwmSurface { color_space: ColorSpace::CUSTOM, .. })));
     }
 
     #[test]
@@ -510,8 +583,7 @@ mod tests {
             pointer_size: PointerSize::Eight,
             data: &[0; 10],
         };
-        let err = decode(&ev).unwrap_err();
-        assert_eq!((err.len, err.needed), (10, 12));
+        assert_eq!(decode(&ev).unwrap_err().problem, Problem::Short { len: 10, needed: 12 });
     }
 
     #[test]
