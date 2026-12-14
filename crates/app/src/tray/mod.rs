@@ -102,7 +102,8 @@ static FOCUS_POSTED: AtomicBool = AtomicBool::new(false);
 static TASKBAR_CREATED: AtomicUsize = AtomicUsize::new(0);
 
 /// Runs the tray until the user exits. Returns the process exit code. `after_update`: started by the
-/// previous version once it installed this one.
+/// previous version once it installed this one. Only logged: like Windows' own updates, a successful
+/// one says nothing, and the previous version has already reported any failure.
 pub fn run(after_update: bool) -> anyhow::Result<i32> {
     // SAFETY: called before any window exists.
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
@@ -383,13 +384,6 @@ impl App {
         // SAFETY: our window; no callback (WM_TIMER is delivered to the window procedure).
         unsafe { SetTimer(Some(self.hwnd), TIMER_HEARTBEAT, 1_000, None) };
         self.refresh_shell_icon();
-        if after_update {
-            self.balloon(
-                "autogamma is up to date",
-                &format!("Now running version {}.", crate::VERSION),
-                false,
-            );
-        }
     }
 
     fn install_hooks(&mut self) {

@@ -157,3 +157,17 @@ fn same_file(a: &Path, b: &Path) -> bool {
         _ => false,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_helper_that_failed_has_something_to_report() {
+        // An update that installed hands over to the new version, which starts without a word.
+        assert_eq!(HelperOutcome::Exited(0).failure(), None);
+        assert_eq!(HelperOutcome::Declined.failure(), None, "the user said no to the prompt");
+        let failed = HelperOutcome::FailedToRun("the file cannot be found".into());
+        assert_eq!(failed.failure().as_deref(), Some("the file cannot be found"));
+    }
+}
