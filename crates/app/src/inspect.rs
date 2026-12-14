@@ -5,10 +5,13 @@
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
+use std::fs::File;
+use std::path::PathBuf;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, bail};
+use autogamma_core::protocol::write_message;
 use autogamma_core::resolve::{Desktop as _, Evidence, ResolveConfig, Target, resolve};
 use autogamma_core::state::{History, SwapChain};
 use autogamma_core::{MonoTime, Pid, PresentationState, SwapChainKey};
@@ -26,6 +29,8 @@ pub struct InspectOptions {
     pub exe: Option<String>,
     /// Stop after this long; `None` runs until Ctrl+C.
     pub duration: Option<Duration>,
+    /// Save every message from the service here, in the pipe's framing (the greeting excepted).
+    pub record: Option<PathBuf>,
 }
 
 /// How often the report is rebuilt (and printed, if it changed).
@@ -34,9 +39,20 @@ const TICK: Duration = Duration::from_millis(250);
 pub fn run(opts: &InspectOptions) -> anyhow::Result<()> {
     let mut link = Link::connect().context("connecting to the autogamma service")?;
     println!("connected to the autogamma service {}. Ctrl+C to stop.", link.service_version);
+    let mut record = match &opts.record {
+        Some(path) => Some(File::create(path).with_context(|| format!("creating {}", path.display()))?),
+        None => None,
+    };
     let (tx, rx) = mpsc::channel();
     std::thread::Builder::new().name("service-link".into()).spawn(move || {
         while let Ok(message) = link.receive() {
+            // Unbuffered, so stopping with Ctrl+C loses nothing.
+            if let Some(file) = &mut record
+                && let Err(e) = write_message(file, &message)
+            {
+                eprintln!("recording stopped: {e}");
+                record = None;
+            }
             if tx.send(message).is_err() {
                 return;
             }
