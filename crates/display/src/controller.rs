@@ -284,6 +284,13 @@ impl<D: RampDevice> GammaController<D> {
         self.guarded.get(id).map(|guard| guard.verifiable)
     }
 
+    /// Whether any display may hold a ramp of ours: guarded, releasing or unsettled. These are
+    /// exactly the displays [`release_all`](Self::release_all) writes identity to.
+    #[must_use]
+    pub fn owes_identity(&self) -> bool {
+        !(self.guarded.is_empty() && self.releasing.is_empty() && self.unsettled.is_empty())
+    }
+
     /// Whether `id` is owed an identity ramp that could not be written yet. Its hardware most
     /// likely still holds the ramp it had.
     #[must_use]
@@ -624,6 +631,25 @@ mod tests {
         ctl.device_mut().reject_writes = false;
         assert!(ctl.release_all().is_empty());
         assert_eq!(ctl.device().on(&d.gdi_name), &GammaRamp::IDENTITY);
+    }
+
+    #[test]
+    fn a_failed_ramp_change_is_owed_identity_until_a_release_lands() {
+        // The service goes away right after a rejected 2.2 -> 2.4 change: the outage release must
+        // still find the display, and a rejected release keeps being retried by the heartbeat.
+        let (mut ctl, d) = (controller(), display(1));
+        assert!(!ctl.owes_identity());
+        ctl.set(&d, Some(&correction())).unwrap();
+        ctl.device_mut().reject_writes = true;
+        let other = GammaRamp::hdr_correction(GammaTarget::Gamma24, 203.0, true);
+        assert!(ctl.set(&d, Some(&other)).is_err());
+        assert!(ctl.owes_identity(), "unsettled, though no longer guarded");
+        assert_eq!(ctl.release_all().len(), 1, "the release is rejected too");
+        assert!(ctl.is_releasing(&d.id));
+        ctl.device_mut().reject_writes = false;
+        ctl.verify_and_restore();
+        assert_eq!(ctl.device().on(&d.gdi_name), &GammaRamp::IDENTITY);
+        assert!(!ctl.owes_identity());
     }
 
     #[test]

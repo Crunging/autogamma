@@ -62,6 +62,12 @@ impl Corrector {
         self.gamma.release_all()
     }
 
+    /// Whether any display may hold a ramp of ours, including one whose last write failed.
+    #[must_use]
+    pub fn owes_identity(&self) -> bool {
+        self.gamma.owes_identity()
+    }
+
     /// Whether `id` holds the correction (as far as the last write and read-back know).
     #[must_use]
     pub fn is_correcting(&self, id: &DisplayId) -> bool {
