@@ -234,6 +234,9 @@ struct App {
     displays: Vec<Display>,
     managed: Vec<DisplayId>,
     controller: Controller<DisplayId>,
+    /// The replica's snapshot count the controller last ticked on. Compared rather than watching the
+    /// link go down, since a modal loop can hide a whole reconnect from the UI thread.
+    snapshots: u64,
     corrector: Corrector,
     config_file: Option<ConfigFile>,
     config: Config,
@@ -284,6 +287,7 @@ impl App {
             displays,
             managed,
             controller: Controller::new(ControllerConfig::default()),
+            snapshots: 0,
             config_file,
             config,
             assessments: Vec::new(),

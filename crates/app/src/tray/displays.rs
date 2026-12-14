@@ -23,6 +23,10 @@ impl App {
             return;
         }
         self.outage.end();
+        if replica.snapshots() != self.snapshots {
+            self.snapshots = replica.snapshots();
+            self.controller.state_replaced();
+        }
         let env = LiveEnvironment { desktop: &self.desktop, displays: &self.displays };
         let assessments =
             self.controller.tick(&env, replica.state(), &self.config.policy, &self.managed, now);
@@ -119,8 +123,9 @@ impl App {
                 tracing::warn!(display = %id, "restoring identity: {e}");
             }
         }
-        // Once the service is back, the first synced tick applies every display again.
-        self.controller.reissue_all();
+        // Once the service is back, every display is decided afresh. A decision from before would be
+        // written straight away, and its owner may have changed meanwhile, to a native HDR game say.
+        self.controller.forget_decisions();
     }
 
     /// Puts identity on every managed display, guarded or not.

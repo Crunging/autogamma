@@ -9,9 +9,10 @@ use std::hash::Hash;
 
 use autogamma_core::arbiter::{Arbiter, Focus, Owner};
 use autogamma_core::policy::{Correction, Decision, Policy};
-use autogamma_core::resolve::{Desktop, ResolveConfig, Target, Verdict, resolve};
+use autogamma_core::resolve::{Desktop, Evidence, ResolveConfig, Source, Target, Verdict, resolve};
 use autogamma_core::stabilizer::{Stabilizer, StabilizerConfig};
-use autogamma_core::{MonoTime, Pid, PresentationMode, PresentationState};
+use autogamma_core::state::SwapChain;
+use autogamma_core::{MonoTime, Pid, PresentationMode, PresentationState, SwapChainKey};
 
 /// Desktop facts the controller needs beyond what the resolver uses.
 pub trait Environment: Desktop {
@@ -60,6 +61,71 @@ struct Slot {
     stabilizer: Stabilizer<Option<Owner>>,
     /// The correction last handed out for this display.
     issued: Option<Correction>,
+    /// The pre-session swapchain whose Unknown verdicts keep the owner's stable native HDR mode.
+    hold: Option<Hold>,
+}
+
+impl Slot {
+    fn new(cfg: StabilizerConfig) -> Self {
+        Self { stabilizer: Stabilizer::new(cfg), issued: None, hold: None }
+    }
+
+    /// The mode `verdict` feeds the stabilizer for `owner`: its own, or the stable mode a [`Hold`] keeps.
+    fn mode_for(&mut self, owner: Option<Owner>, verdict: &Verdict) -> PresentationMode {
+        let held = match (self.stabilizer.stable(), pre_session_swapchain(verdict)) {
+            (Some((stable_owner, mode)), Some(swapchain))
+                if stable_owner == owner && mode.is_native_hdr() =>
+            {
+                let hold = Hold { owner, swapchain: (swapchain.key, swapchain.first_seen) };
+                // A hold goes on only for its own owner and swapchain. A new one begins only while the
+                // latest verdict agreed with the stable mode (nothing pending), so one that just ended is
+                // not taken up again by the next Unknown.
+                let holds = self.hold.map_or_else(|| self.stabilizer.deadline().is_none(), |h| h == hold);
+                holds.then_some((hold, mode))
+            }
+            _ => None,
+        };
+        self.hold = held.map(|(hold, _)| hold);
+        held.map_or(verdict.mode, |(_, mode)| mode)
+    }
+}
+
+/// An owner's stable native HDR mode, kept through verdicts that are Unknown only because the chosen
+/// swapchain predates the service's ETW session.
+///
+/// Such a swapchain may never show its color space (a 10-bit one is HDR10 or SDR), so after the service
+/// restarts, or the link reconnects to a new snapshot, a game that has presented HDR all along can
+/// resolve to Unknown, which counts as SDR and would soon turn the correction on over it. That verdict
+/// says nothing new, so it does not replace the same owner's stable native HDR mode: a hold can only ever
+/// keep the correction off. Unknown for want of any candidate still counts as SDR.
+///
+/// A hold begins only while nothing contradicts the stable mode. It ends on any verdict for the owner
+/// but that swapchain's Unknown (a definite one, or its swapchain destroyed or recreated), an owner
+/// change, or [`Controller::forget_decisions`], and does not begin again until a verdict agrees with the
+/// stable mode. It never expires: a game can present from one swapchain for hours. No swapchain is
+/// followed from one snapshot into the next ([`Controller::state_replaced`]), and nothing is persisted.
+///
+/// Known gap: when the tray and the service restart together, or after an outage long enough to forget
+/// every decision, there is no earlier mode to keep, and such a game is corrected as SDR until something
+/// definite is seen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Hold {
+    owner: Option<Owner>,
+    /// By key and when it was first seen: a recreated swapchain can reuse the key.
+    swapchain: (SwapChainKey, MonoTime),
+}
+
+/// The swapchain `verdict` is about when the verdict is Unknown only because that swapchain predates the
+/// session: its color space, if it was ever set, was set before the service watched.
+fn pre_session_swapchain(verdict: &Verdict) -> Option<&SwapChain> {
+    match &verdict.evidence {
+        Evidence::Dxgi { swapchain, .. }
+            if verdict.mode == PresentationMode::Unknown && verdict.source == Source::DxgiRundownFormat =>
+        {
+            Some(swapchain)
+        }
+        _ => None,
+    }
 }
 
 #[derive(Debug)]
@@ -95,15 +161,13 @@ impl<D: Clone + Eq + Hash + fmt::Debug> Controller<D> {
             .iter()
             .map(|display| {
                 let stabilize = self.cfg.stabilize;
-                let slot = self
-                    .slots
-                    .entry(display.clone())
-                    .or_insert_with(|| Slot { stabilizer: Stabilizer::new(stabilize), issued: None });
+                let slot = self.slots.entry(display.clone()).or_insert_with(|| Slot::new(stabilize));
                 let owner = self.arbiter.owner(display);
                 let verdict = owner.map_or_else(Verdict::unknown, |o| {
                     resolve(state, Target { window: o.window, pid: o.pid }, now, env, &self.cfg.resolve)
                 });
-                slot.stabilizer.update(owner, verdict.mode, now);
+                let mode = slot.mode_for(owner, &verdict);
+                slot.stabilizer.update(owner, mode, now);
 
                 let stable = slot.stabilizer.stable().map(|(owner, mode)| {
                     let exe = owner.and_then(|o| env.exe_name(o.pid));
@@ -140,6 +204,23 @@ impl<D: Clone + Eq + Hash + fmt::Debug> Controller<D> {
         }
     }
 
+    /// Forgets every display's decision, as if just started: nothing is decided until a verdict
+    /// settles, and then every display is reported as changed. For after the caller released every
+    /// display because the service was gone too long to trust what was decided before it left.
+    pub fn forget_decisions(&mut self) {
+        self.slots.clear();
+    }
+
+    /// The presentation state was replaced by a new snapshot (the service link reconnected, possibly to
+    /// a restarted service). Native HDR held through a pre-session swapchain's Unknown verdicts stops
+    /// being held, since no swapchain is followed from one snapshot into the next. Stable modes stay,
+    /// so the hold can begin again on the new snapshot's swapchain.
+    pub fn state_replaced(&mut self) {
+        for slot in self.slots.values_mut() {
+            slot.hold = None;
+        }
+    }
+
     /// The correction last issued for `display`.
     #[must_use]
     pub fn issued(&self, display: &D) -> Option<Correction> {
@@ -151,6 +232,7 @@ impl<D: Clone + Eq + Hash + fmt::Debug> Controller<D> {
 mod tests {
     use std::cell::RefCell;
     use std::collections::HashSet;
+    use std::ops::Range;
     use std::time::Duration;
 
     use autogamma_core::policy::Reason;
@@ -289,6 +371,51 @@ mod tests {
                 .map(|a| (a.display, a.stable.expect("changed implies stable").decision.correction))
                 .collect()
         }
+
+        /// Ticks every 100 ms over `ms` (milliseconds after `T0`), with `presenting` presenting before
+        /// each tick. Returns the corrections that changed, with when, in order.
+        fn run(&mut self, presenting: Option<O>, ms: Range<u64>) -> Vec<(u64, &'static str, Correction)> {
+            let mut changed = Vec::new();
+            for ms in ms.step_by(100) {
+                let t = T0 + Duration::from_millis(ms);
+                if let Some(owner) = presenting {
+                    self.state.apply(&Stamped::new(t, Observation::Presented { key: swapchain_of(owner) }));
+                }
+                let mut now: Vec<_> = self.changes(t).into_iter().map(|(d, c)| (ms, d, c)).collect();
+                now.sort_unstable_by_key(|&(_, display, _)| display);
+                changed.extend(now);
+            }
+            changed
+        }
+
+        /// The service link comes back at `t` from a service that restarted meanwhile, as the tray sees
+        /// it: a new snapshot in which every swapchain predates the service's session.
+        fn reconnect_to_restarted_service(&mut self, t: MonoTime) {
+            for sc in std::mem::take(&mut self.state).swapchains() {
+                let created = Observation::SwapChainCreated { key: sc.key, desc: sc.desc, rundown: true };
+                self.state.apply(&Stamped::new(t, created));
+            }
+            self.ctl.state_replaced();
+        }
+    }
+
+    /// What [`Rig::run`] returns when nothing changed.
+    const NO_CHANGE: [(u64, &str, Correction); 0] = [];
+
+    /// The swapchain [`Rig::present`] makes for `owner`.
+    const fn swapchain_of(owner: O) -> SwapChainKey {
+        SwapChainKey { pid: owner.pid, ptr: owner.window.0 }
+    }
+
+    /// The game presenting HDR10 on the left display, its correction off.
+    fn hdr_game_on_left() -> Rig {
+        let mut rig = Rig::new();
+        rig.env.focus(GAME, LEFT);
+        rig.present(GAME, Format::R10G10B10A2_UNORM, Some(ColorSpace::RGB_FULL_G2084_NONE_P2020), at(0.0));
+        rig.tick(at(0.0));
+        rig.tick(at(0.3));
+        assert_eq!(rig.ctl.issued(&LEFT), Some(Correction::Off));
+        rig
     }
 
     #[test]
@@ -421,5 +548,144 @@ mod tests {
         let after = rig.tick(at(0.6));
         assert_eq!(after.keys().copied().collect::<Vec<_>>(), vec![RIGHT]);
         assert_eq!(rig.ctl.issued(&LEFT), None);
+    }
+
+    #[test]
+    fn a_long_outage_never_writes_the_decision_from_before_it() {
+        let mut rig = Rig::new();
+        rig.env.focus(CHAT, LEFT);
+        rig.tick(at(0.0));
+        rig.tick(at(0.3));
+        assert_eq!(rig.ctl.issued(&LEFT), Some(Correction::On));
+
+        // The service stays away past the grace period, so the tray releases every display. Meanwhile a
+        // native HDR game starts on the left one.
+        rig.ctl.forget_decisions();
+        rig.env.focus(GAME, LEFT);
+        rig.present(GAME, Format::R10G10B10A2_UNORM, Some(ColorSpace::RGB_FULL_G2084_NONE_P2020), at(40.0));
+        rig.ctl.state_replaced();
+        let changed = rig.run(Some(GAME), 40_000..41_000);
+        assert_eq!(changed, [(40_300, LEFT, Correction::Off), (40_300, RIGHT, Correction::On)]);
+    }
+
+    #[test]
+    fn a_short_disconnect_keeps_a_running_hdr_game_uncorrected() {
+        let mut rig = hdr_game_on_left();
+        rig.reconnect_to_restarted_service(at(2.3));
+        let first = rig.tick(at(2.3)).remove(LEFT).unwrap();
+        assert_eq!(
+            (first.verdict.mode, first.verdict.source),
+            (PresentationMode::Unknown, Source::DxgiRundownFormat)
+        );
+
+        assert_eq!(rig.run(Some(GAME), 2_300..62_300), NO_CHANGE);
+        let last = rig.tick(at(62.3)).remove(LEFT).unwrap();
+        assert_eq!(last.verdict.mode, PresentationMode::Unknown);
+        assert_eq!(last.stable.unwrap().mode, PresentationMode::Hdr10);
+    }
+
+    #[test]
+    fn a_definite_sdr_verdict_still_turns_the_correction_on_after_the_hold() {
+        let mut rig = hdr_game_on_left();
+        rig.reconnect_to_restarted_service(at(2.3));
+        assert_eq!(rig.run(Some(GAME), 2_300..10_000), NO_CHANGE);
+        // The game switches HDR off in its settings.
+        let sdr = Observation::ColorSpaceSet {
+            key: swapchain_of(GAME),
+            color_space: ColorSpace::RGB_FULL_G22_NONE_P709,
+        };
+        rig.state.apply(&Stamped::new(at(10.0), sdr));
+        assert_eq!(rig.run(Some(GAME), 10_000..15_000), [(12_000, LEFT, Correction::On)]);
+    }
+
+    #[test]
+    fn unknown_still_means_sdr_for_an_owner_that_was_not_in_native_hdr() {
+        // SDR, and Auto HDR on a 10-bit swapchain (HDR, but not the app's own).
+        for color_space in [ColorSpace::RGB_FULL_G22_NONE_P709, ColorSpace::RGB_FULL_G10_NONE_P709] {
+            let mut rig = Rig::new();
+            rig.env.focus(GAME, LEFT);
+            rig.present(GAME, Format::R10G10B10A2_UNORM, Some(color_space), at(0.0));
+            rig.tick(at(0.0));
+            rig.tick(at(0.3));
+            assert_eq!(rig.ctl.issued(&LEFT), Some(Correction::On));
+
+            rig.reconnect_to_restarted_service(at(2.3));
+            assert_eq!(rig.run(Some(GAME), 2_300..62_300), NO_CHANGE, "{color_space}");
+            let stable = rig.tick(at(62.3)).remove(LEFT).unwrap().stable.unwrap();
+            assert_eq!(stable.mode, PresentationMode::Sdr, "{color_space}");
+        }
+    }
+
+    #[test]
+    fn a_long_outage_leaves_no_hdr_mode_to_keep() {
+        let mut rig = hdr_game_on_left();
+        rig.ctl.forget_decisions();
+        rig.reconnect_to_restarted_service(at(40.0));
+        // The known gap: nothing says the game was in HDR, so its Unknown counts as SDR again.
+        let changed = rig.run(Some(GAME), 40_000..41_000);
+        assert_eq!(changed, [(40_300, LEFT, Correction::On), (40_300, RIGHT, Correction::On)]);
+    }
+
+    #[test]
+    fn the_hold_begins_again_after_another_restart() {
+        let mut rig = hdr_game_on_left();
+        rig.reconnect_to_restarted_service(at(2.3));
+        assert_eq!(rig.run(Some(GAME), 2_300..10_000), NO_CHANGE);
+        rig.reconnect_to_restarted_service(at(12.0));
+        assert_eq!(rig.run(Some(GAME), 12_000..30_000), NO_CHANGE);
+        assert_eq!(rig.ctl.issued(&LEFT), Some(Correction::Off));
+    }
+
+    #[test]
+    fn a_destroyed_swapchain_ends_the_hold() {
+        let mut rig = hdr_game_on_left();
+        rig.reconnect_to_restarted_service(at(2.3));
+        assert_eq!(rig.run(Some(GAME), 2_300..5_000), NO_CHANGE);
+        rig.state.apply(&Stamped::new(at(5.0), Observation::SwapChainDestroyed { key: swapchain_of(GAME) }));
+        // Nothing left to present from at all, which still counts as SDR.
+        assert_eq!(rig.tick(at(5.0))[LEFT].verdict.source, Source::None);
+        assert_eq!(rig.run(None, 5_100..8_000), [(7_000, LEFT, Correction::On)]);
+    }
+
+    #[test]
+    fn a_recreated_swapchain_ends_the_hold() {
+        let mut rig = hdr_game_on_left();
+        rig.reconnect_to_restarted_service(at(2.3));
+        assert_eq!(rig.run(Some(GAME), 2_300..5_000), NO_CHANGE);
+        // Recreated at the same address, its creation missed: first seen presenting, color space unknown.
+        rig.state.apply(&Stamped::new(at(5.0), Observation::SwapChainDestroyed { key: swapchain_of(GAME) }));
+        assert_eq!(rig.run(Some(GAME), 5_000..8_000), [(7_000, LEFT, Correction::On)]);
+    }
+
+    #[test]
+    fn an_owner_change_ends_the_hold() {
+        let mut rig = hdr_game_on_left();
+        rig.reconnect_to_restarted_service(at(2.3));
+        assert_eq!(rig.run(Some(GAME), 2_300..5_000), NO_CHANGE);
+        // A glance at the chat window, back before it settles as the owner.
+        rig.env.focus(CHAT, LEFT);
+        assert!(rig.changes(at(5.0)).is_empty());
+        rig.env.focus(GAME, LEFT);
+        assert_eq!(rig.run(Some(GAME), 5_100..8_000), [(7_100, LEFT, Correction::On)]);
+    }
+
+    #[test]
+    fn another_owner_does_not_inherit_the_hdr_mode() {
+        let mut rig = hdr_game_on_left();
+        rig.present(CHAT, Format::R10G10B10A2_UNORM, None, at(1.0));
+        // The chat window takes the display while the service restarts.
+        rig.env.focus(CHAT, LEFT);
+        rig.reconnect_to_restarted_service(at(2.3));
+        assert_eq!(rig.tick(at(2.3))[LEFT].verdict.source, Source::DxgiRundownFormat);
+        assert_eq!(rig.run(Some(CHAT), 2_400..4_000), [(2_600, LEFT, Correction::On)]);
+    }
+
+    #[test]
+    fn unknown_for_a_color_space_seen_is_not_held() {
+        // A color space this build has no name for: Unknown, but not for want of history.
+        let mut rig = hdr_game_on_left();
+        let custom = Observation::ColorSpaceSet { key: swapchain_of(GAME), color_space: ColorSpace::CUSTOM };
+        rig.state.apply(&Stamped::new(at(1.0), custom));
+        assert_eq!(rig.run(Some(GAME), 1_000..4_000), [(3_000, LEFT, Correction::On)]);
     }
 }
