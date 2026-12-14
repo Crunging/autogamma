@@ -204,6 +204,9 @@ mod tests {
         fn children_of(&self, _: Pid) -> Vec<Pid> {
             Vec::new()
         }
+        fn client_size(&self, _: Hwnd) -> Option<(u32, u32)> {
+            None
+        }
     }
 
     impl Environment for FakeEnv {
