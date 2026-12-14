@@ -3,6 +3,8 @@
 //! - A new owner (alt-tab) applies after a short settle, so switching feels instant.
 //! - The same owner starting native HDR (a video starting to play, a game turning HDR on) applies
 //!   almost as fast: until it does, the correction darkens the HDR picture.
+//! - So does a browser page turning HDR from SDR: browser HDR is left uncorrected by default, and until
+//!   the change applies the correction sits on top of the HDR page.
 //! - Any other change by the same owner must hold for longer: rides out swapchain re-creation, loading
 //!   screens that briefly drop to SDR, and Chromium rebuilding a video's swapchain on play, seek or a
 //!   player resize (0.3 to 0.8 s of SDR in recordings).
@@ -18,6 +20,9 @@ pub struct StabilizerConfig {
     pub settle_new_owner: Duration,
     /// The same owner moving into native HDR applies after this.
     pub enter_native_hdr: Duration,
+    /// The same owner moving from a non-HDR mode into browser HDR applies after this. From another kind
+    /// of HDR it is a change of kind, which waits the full same-owner hold.
+    pub enter_browser_hdr: Duration,
     /// Any other change by the same owner applies after this.
     pub hold_same_owner: Duration,
     pub unknown_as: PresentationMode,
@@ -28,6 +33,7 @@ impl Default for StabilizerConfig {
         Self {
             settle_new_owner: Duration::from_millis(250),
             enter_native_hdr: Duration::from_millis(500),
+            enter_browser_hdr: Duration::from_millis(500),
             hold_same_owner: Duration::from_secs(2),
             unknown_as: PresentationMode::Sdr,
         }
@@ -96,6 +102,8 @@ impl<K: Copy + Eq> Stabilizer<K> {
             Some((k, stable)) if k == owner => {
                 if mode.is_native_hdr() && !stable.is_native_hdr() {
                     self.cfg.enter_native_hdr
+                } else if mode == PresentationMode::BrowserHdr && !stable.is_hdr() {
+                    self.cfg.enter_browser_hdr
                 } else {
                     self.cfg.hold_same_owner
                 }
@@ -108,7 +116,7 @@ impl<K: Copy + Eq> Stabilizer<K> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::PresentationMode::{Hdr10, ScRgb, Sdr, Unknown};
+    use crate::PresentationMode::{AutoHdr, BrowserHdr, Hdr10, ScRgb, Sdr, Unknown};
 
     const T0: MonoTime = MonoTime::from_ticks(1_000_000_000);
 
@@ -181,6 +189,34 @@ mod tests {
     }
 
     #[test]
+    fn a_page_turning_browser_hdr_applies_sooner_than_leaving_it() {
+        let mut s = new();
+        s.update(2, Sdr, T0);
+        s.update(2, Sdr, at(1.0));
+        assert_eq!(s.update(2, BrowserHdr, at(2.0)), None);
+        assert_eq!(s.deadline(), Some(at(2.5)));
+        assert_eq!(s.update(2, BrowserHdr, at(2.5)), Some((2, BrowserHdr)));
+        assert_eq!(s.update(2, Sdr, at(3.0)), None);
+        assert_eq!(s.deadline(), Some(at(5.0)));
+        assert_eq!(s.update(2, Sdr, at(4.9)), None);
+        assert_eq!(s.update(2, Sdr, at(5.0)), Some((2, Sdr)));
+    }
+
+    #[test]
+    fn a_shorter_browser_hdr_blip_is_ignored() {
+        let mut s = new();
+        s.update(2, Sdr, T0);
+        s.update(2, Sdr, at(1.0));
+        assert_eq!(s.update(2, BrowserHdr, at(2.0)), None);
+        assert_eq!(s.deadline(), Some(at(2.5)));
+        assert_eq!(s.update(2, BrowserHdr, at(2.4)), None);
+        assert_eq!(s.update(2, Sdr, at(2.45)), None);
+        assert_eq!(s.deadline(), None);
+        assert_eq!(s.update(2, Sdr, at(5.0)), None);
+        assert_eq!(s.stable(), Some((2, Sdr)));
+    }
+
+    #[test]
     fn video_swapchain_rebuilds_do_not_reach_the_display() {
         // SDR gaps measured while Brave rebuilt an RTX Video HDR swapchain (play, seek, theater mode).
         let mut s = new();
@@ -198,11 +234,13 @@ mod tests {
 
     #[test]
     fn moving_between_kinds_of_hdr_waits_the_full_hold() {
-        let mut s = new();
-        s.update(2, ScRgb, T0);
-        s.update(2, ScRgb, at(1.0));
-        assert_eq!(s.update(2, Hdr10, at(2.0)), None);
-        assert_eq!(s.deadline(), Some(at(4.0)));
+        for (from, to) in [(ScRgb, Hdr10), (Hdr10, BrowserHdr), (AutoHdr, BrowserHdr)] {
+            let mut s = new();
+            s.update(2, from, T0);
+            s.update(2, from, at(1.0));
+            assert_eq!(s.update(2, to, at(2.0)), None);
+            assert_eq!(s.deadline(), Some(at(4.0)), "{from} to {to}");
+        }
     }
 
     #[test]

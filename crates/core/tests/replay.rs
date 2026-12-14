@@ -216,11 +216,11 @@ fn brave_youtube_session_beside_a_second_window() {
         &replay(include_str!("replay/brave-video.txt")),
         &[
             (0.3, Sdr, "an SDR page"),
-            (34.5, BrowserHdr, "a page drawn in FP16 for 3 s"),
+            (33.1, BrowserHdr, "a page drawn in FP16 for 3 s"),
             (37.9, Sdr, "an SDR page again"),
             (59.7, Hdr10, "an SDR video, made HDR10 by RTX Video HDR"),
             (217.4, Sdr, "the video left for another page"),
-            (272.4, BrowserHdr, "an HDR video drawn into an FP16 page"),
+            (270.9, BrowserHdr, "an HDR video drawn into an FP16 page"),
             (418.9, Sdr, "the FP16 page gone, after the 2 s hold"),
         ],
     );
