@@ -550,11 +550,11 @@ impl App {
         if self.beats.is_multiple_of(replica::PRUNE_INTERVAL.as_secs()) {
             self.shared.replica().prune(autogamma_etw::now(), replica::live_window);
         }
-        if !self.config.paused {
-            let restored = self.corrector.verify_and_restore();
-            if restored > 0 {
-                tracing::info!(restored, "re-applied gamma ramps something else overwrote");
-            }
+        // Also while paused or disconnected: nothing is guarded then, but a correction whose removal
+        // failed is retried until it is gone.
+        let restored = self.corrector.verify_and_restore();
+        if restored > 0 {
+            tracing::info!(restored, "re-applied gamma ramps something else overwrote");
         }
         self.drain_work();
         self.update_tick();
@@ -899,7 +899,11 @@ impl App {
             Glyph::Paused
         } else if self.managed.is_empty() || self.assessments.iter().all(|a| a.stable.is_none()) {
             Glyph::Idle
-        } else if self.managed.iter().any(|d| self.controller.issued(d) == Some(Correction::On)) {
+        } else if self
+            .managed
+            .iter()
+            .any(|d| self.corrector.is_correcting(d) || self.corrector.is_releasing(d))
+        {
             Glyph::Correcting
         } else {
             Glyph::Passthrough
@@ -934,11 +938,24 @@ impl App {
                     let app = s.exe.as_deref().unwrap_or("desktop");
                     let mode =
                         if s.mode == PresentationMode::Unknown { PresentationMode::Sdr } else { s.mode };
-                    let action = match s.decision.correction {
-                        Correction::On => "correcting",
-                        Correction::Off => "not correcting",
+                    // What the display actually shows, which a failed write or a pause can keep from
+                    // matching the decision.
+                    let correcting = self.corrector.is_correcting(&a.display);
+                    let wanted = s.decision.correction == Correction::On && !self.config.paused;
+                    let action = if self.corrector.is_releasing(&a.display) {
+                        "switching correction off…"
+                    } else if correcting == wanted {
+                        if correcting { "correcting" } else { "not correcting" }
+                    } else if wanted {
+                        "correction failed, retrying"
+                    } else {
+                        "correcting"
                     };
-                    let why = if s.decision.reason == Reason::AppOverride { " (your choice)" } else { "" };
+                    let why = if s.decision.reason == Reason::AppOverride && correcting == wanted {
+                        " (your choice)"
+                    } else {
+                        ""
+                    };
                     format!("{name}: {app} · {mode} · {action}{why}")
                 }
             };
@@ -1011,7 +1028,6 @@ impl App {
         }
     }
 
-    /// Puts identity on every managed display, guarded or not.
     /// The service has been gone for [`outage::GRACE`]: hand the displays back to Windows (see
     /// [`outage`]).
     fn release_for_outage(&mut self) {
@@ -1026,6 +1042,7 @@ impl App {
         self.controller.reissue_all();
     }
 
+    /// Puts identity on every managed display, guarded or not.
     fn release_managed(&mut self) {
         for id in &self.managed {
             if let Some(screen) = self.displays.iter().find(|d| d.id == *id)
