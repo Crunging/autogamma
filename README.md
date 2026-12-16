@@ -16,18 +16,24 @@ helps: on for SDR, off for native HDR, switching as you move between apps.
 | Windows Auto HDR game (SDR content, upgraded by Windows) | on (tray toggle) |
 | Native HDR game or player (HDR10, scRGB, HLG) | off |
 | Browser video sent as HDR (HDR video, or SDR video expanded by NVIDIA RTX Video HDR) | off |
-| Browser page drawn in HDR (HDR video or images in the page, wide-gamut photos) | off (tray toggle) |
+| Browser page drawn in HDR while the browser decodes HDR video (playing or paused) | off (tray toggle) |
+| Browser page drawn in HDR for wide-gamut color (a phone or Mac photo, Brave's New Tab page) | on |
 | Can't tell | on |
 
-Brave draws its New Tab page in HDR for its wide-gamut background photo. Tick "Correct browser HDR" to
-keep correcting it, at the cost of HDR video that plays inside a page.
+Chromium-based browsers and apps draw a whole page in HDR both for HDR video and for wide-gamut SDR
+color. autogamma tells them apart by whether the browser is decoding video that may be HDR: a
+wide-gamut photo stays corrected, while HDR video in a page, playing or paused, does not (and neither,
+while it lasts, do the browser's other pages drawn in HDR). If your PC decodes HDR video in software,
+autogamma cannot see it: add `wide_color = "off"` under `[policy]` in the settings file to leave every
+page drawn in HDR uncorrected, as earlier versions did.
 
 Any app can be overridden from the tray menu ("Always correct" / "Never correct").
 
 ## How it works
 
 - **Detection** uses Event Tracing for Windows: DXGI swapchain creation, `SetColorSpace1`, buffer
-  formats and presents, plus DWM's view of each window's surface. This is the same out-of-process
+  formats and presents, DWM's view of each window's surface, and Direct3D 11 video decoders' output
+  formats and decoded frames (HDR video decodes to 10 bits or more). This is the same out-of-process
   tracing PresentMon, CapFrameX and FrameView use. autogamma never injects into, hooks, opens or
   reads the memory of another process, so it is safe alongside kernel anti-cheat.
 - **Correction** is Gloam's SDR-to-2.2 lookup table, ported to Rust and tested bit-exact against
@@ -73,7 +79,8 @@ NVIDIA and AMD both apply them to the final PQ signal, which is what Gloam's cor
 
 - `displays`: each display's HDR state, SDR white level and current gamma ramp.
 - `inspect [--exe brave.exe] [--seconds N] [--record FILE]`: what the running service sees for an
-  app (every swapchain and the verdict), live. No administrator rights needed. `--record` also saves
+  app (every swapchain, the video its processes decode, and the verdict), live. No administrator
+  rights needed. `--record` also saves
   the service's whole stream after the greeting to `FILE` (overwriting it), for replaying a session
   later. `--exe` only filters what is printed, so a recording holds every app's swapchains, windows
   and process ids: don't post one publicly.

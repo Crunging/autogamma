@@ -1,5 +1,5 @@
 //! The ETW side: one real-time session decoded into a shared presentation state, fanned out to
-//! subscribers as a snapshot followed by a compacted event stream.
+//! subscribers as a snapshot followed by a compacted event stream and thinned video decoding reports.
 //!
 //! Runs in the service (`LocalSystem`, session 0) for the tray, or in-process for the probe. Either way
 //! subscribers see the same message sequence the pipe carries, so both paths share one consumer.
@@ -11,9 +11,10 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use autogamma_core::compact::{Compactor, CompactorConfig};
-use autogamma_core::decode::{Provider, RawEvent, decode};
+use autogamma_core::decode::{Decoded, Provider, RawEvent, VideoEvent, decode};
 use autogamma_core::protocol::{Health, ServerMessage};
-use autogamma_core::{MonoTime, PresentationState, Stamped};
+use autogamma_core::video::VideoDecoders;
+use autogamma_core::{MonoTime, Observation, PresentationState, Stamped};
 use autogamma_etw::{Consumer, ConsumerFailure, EtwError, EventRecord, Session, SessionConfig};
 
 /// Session name used by the service.
@@ -43,6 +44,7 @@ pub struct Hub {
 struct HubInner {
     state: PresentationState,
     compactor: Compactor,
+    video: VideoDecoders,
     subscribers: Vec<SyncSender<ServerMessage>>,
     health: Health,
     /// `(provider, id, version)` layouts that failed to decode, each logged once.
@@ -55,6 +57,7 @@ impl Default for Hub {
             inner: Mutex::new(HubInner {
                 state: PresentationState::new(),
                 compactor: Compactor::new(CompactorConfig::default()),
+                video: VideoDecoders::new(),
                 subscribers: Vec::new(),
                 health: Health::default(),
                 bad_layouts: HashSet::new(),
@@ -69,7 +72,7 @@ impl Hub {
     }
 
     /// Feeds one ETW event. Runs on the consumer thread for every event, so it stays allocation-free on
-    /// the hot path (presents and DWM heartbeats).
+    /// the hot path (presents, DWM heartbeats and decoded video frames).
     pub fn on_event(&self, record: &EventRecord<'_>) {
         if let Some(raw) = record.as_raw_event() {
             self.on_raw(&raw, record.time());
@@ -81,7 +84,8 @@ impl Hub {
         let mut inner = self.lock();
         inner.health.events += 1;
         match decoded {
-            Ok(Some(observation)) => inner.ingest(Stamped::new(time, observation)),
+            Ok(Some(Decoded::Observation(observation))) => inner.ingest(Stamped::new(time, observation)),
+            Ok(Some(Decoded::Video(event))) => inner.ingest_video(event, time),
             Ok(None) => {}
             Err(e) => {
                 inner.health.decode_errors += 1;
@@ -122,6 +126,7 @@ impl Hub {
             inner
                 .state
                 .prune(now, SURFACE_MAX_AGE, |link| now.saturating_since(link.last_seen) <= LINK_MAX_AGE);
+            inner.video.prune(now);
         }
         if let Some(stats) = health {
             inner.health.events_lost = stats.events_lost;
@@ -134,10 +139,22 @@ impl Hub {
 
 impl HubInner {
     fn ingest(&mut self, stamped: Stamped) {
+        if let Observation::ProcessStarted { pid, .. } | Observation::ProcessExited { pid } =
+            stamped.observation
+        {
+            self.video.forget_process(pid, stamped.time);
+        }
         let effect = self.state.apply(&stamped);
         if self.compactor.admit(&stamped, effect) {
             self.health.forwarded += 1;
             self.broadcast(&ServerMessage::Event(stamped));
+        }
+    }
+
+    fn ingest_video(&mut self, event: VideoEvent, time: MonoTime) {
+        if let Some(report) = self.video.apply(event, time) {
+            self.health.forwarded += 1;
+            self.broadcast(&ServerMessage::Video(report));
         }
     }
 
@@ -175,7 +192,7 @@ impl Pump {
     ) -> Result<Self, EtwError> {
         let session = Arc::new(Session::start(&SessionConfig::realtime(name))?);
         // Process lifetimes first, so a recycled PID's start is seen before its new swapchains.
-        for provider in [Provider::KernelProcess, Provider::DwmCore, Provider::Dxgi] {
+        for provider in [Provider::KernelProcess, Provider::DwmCore, Provider::Dxgi, Provider::Direct3D11] {
             session.enable(provider)?;
         }
         let hub = Arc::new(Hub::default());
@@ -280,8 +297,9 @@ fn maintenance_loop(hub: &Hub, session: &Session, stop: &(Mutex<bool>, Condvar))
 
 #[cfg(test)]
 mod tests {
-    use autogamma_core::decode::{PointerSize, dwm};
-    use autogamma_core::{Format, Hwnd, Observation, SurfaceLuid, SwapChainDesc, SwapChainKey};
+    use autogamma_core::decode::{OPCODE_START, OPCODE_STOP, PointerSize, d3d11, dwm};
+    use autogamma_core::video::{VideoDecoded, VideoDepth};
+    use autogamma_core::{Format, Hwnd, Pid, SurfaceLuid, SwapChainDesc, SwapChainKey};
 
     use super::*;
 
@@ -324,7 +342,10 @@ mod tests {
             provider: Provider::DwmCore,
             id: dwm::WINDOWED_FLIP_CONSUMED,
             version,
-            pid: autogamma_core::Pid(1),
+            task: 0,
+            opcode: 0,
+            pid: Pid(1),
+            tid: 1,
             pointer_size: PointerSize::Eight,
             data: &flip,
         };
@@ -340,15 +361,99 @@ mod tests {
         );
     }
 
+    /// Feeds a Direct3D 11 event of process 20, thread 7, as the session delivers it.
+    fn d3d11(hub: &Hub, id: u16, task: u16, opcode: u8, data: &[u8], ms: u64) {
+        let raw = RawEvent {
+            provider: Provider::Direct3D11,
+            id,
+            version: 0,
+            task,
+            opcode,
+            pid: Pid(20),
+            tid: 7,
+            pointer_size: PointerSize::Eight,
+            data,
+        };
+        hub.on_raw(&raw, at(ms));
+    }
+
+    /// A decoder at 0xD0 created at `from` ms with `output` (a DXGI format number), then decoding at
+    /// 60 fps for 1.2 s.
+    fn play(hub: &Hub, output: u32, from: u64) {
+        let mut start = vec![0u8; 8 + 16 + 4 + 4];
+        start.extend(output.to_le_bytes());
+        start.extend([0u8; 8 + 8 + 8]); // the configuration and ppDecoder
+        let mut stop = 0u32.to_le_bytes().to_vec();
+        stop.extend(0xD0u64.to_le_bytes());
+        d3d11(
+            hub,
+            d3d11::CREATE_VIDEO_DECODER_START,
+            d3d11::TASK_CREATE_VIDEO_DECODER,
+            OPCODE_START,
+            &start,
+            from,
+        );
+        d3d11(
+            hub,
+            d3d11::CREATE_VIDEO_DECODER_STOP,
+            d3d11::TASK_CREATE_VIDEO_DECODER,
+            OPCODE_STOP,
+            &stop,
+            from + 2,
+        );
+        let mut frame = 0x1000u64.to_le_bytes().to_vec();
+        frame.extend(0xD0u64.to_le_bytes());
+        frame.extend([0u8; 8 + 4 + 8]); // the output view, ContentKeySize and pContentKey
+        for i in 0..72 {
+            let t = from + 10 + i * 17;
+            d3d11(
+                hub,
+                d3d11::DECODER_BEGIN_FRAME_START,
+                d3d11::TASK_DECODER_BEGIN_FRAME,
+                OPCODE_START,
+                &frame,
+                t,
+            );
+        }
+    }
+
+    fn reports(rx: &Receiver<ServerMessage>) -> Vec<VideoDecoded> {
+        rx.try_iter()
+            .filter_map(|m| match m {
+                ServerMessage::Video(report) => Some(report),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn decoded_frames_are_reported_by_their_decoders_output_twice_a_second() {
+        let hub = Hub::default();
+        let rx = hub.subscribe();
+        play(&hub, 104, 0); // P010
+        let sent = reports(&rx);
+        assert_eq!(sent.len(), 3, "{sent:?}");
+        assert!(sent.iter().all(|r| r.pid == Pid(20) && r.depth == VideoDepth::PossiblyHdr), "{sent:?}");
+        assert_eq!(hub.health().forwarded, 3);
+        assert_eq!(hub.lock().video.decoder_count(), 1);
+
+        // The process exits; a new one under its ID decodes NV12 with a decoder at the same address.
+        hub.lock().ingest(Stamped::new(at(5_000), Observation::ProcessExited { pid: Pid(20) }));
+        assert_eq!(hub.lock().video.decoder_count(), 0);
+        hub.lock()
+            .ingest(Stamped::new(at(6_000), Observation::ProcessStarted { pid: Pid(20), parent: Pid(1) }));
+        play(&hub, 103, 6_000); // NV12
+        let sent = reports(&rx);
+        assert_eq!(sent.len(), 3, "{sent:?}");
+        assert!(sent.iter().all(|r| r.depth == VideoDepth::EightBit), "{sent:?}");
+    }
+
     #[test]
     fn dropped_receivers_unsubscribe() {
         let hub = Hub::default();
         drop(hub.subscribe());
         let _kept = hub.subscribe();
-        hub.lock().ingest(Stamped::new(
-            at(0),
-            Observation::ProcessStarted { pid: autogamma_core::Pid(1), parent: autogamma_core::Pid(0) },
-        ));
+        hub.lock().ingest(Stamped::new(at(0), Observation::ProcessStarted { pid: Pid(1), parent: Pid(0) }));
         hub.maintain(at(1), false, Some(Health::default()));
         assert_eq!(hub.subscriber_count(), 1);
     }

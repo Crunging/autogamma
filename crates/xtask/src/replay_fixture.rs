@@ -1,9 +1,10 @@
 //! `replay-fixture`: reduces an `autogamma-cli inspect --record` capture to a replay test fixture.
 //!
 //! A capture holds the whole service stream: every app's swapchains, windows and process ids. A fixture
-//! keeps only what resolving one browser window needs (its GPU process's swapchains and the window's DWM
-//! evidence), renames every id to a small synthetic one and counts time from the capture's first event,
-//! so it can live in a public repository. The format is read by `crates/core/tests/replay.rs`.
+//! keeps only what resolving one browser window needs (its GPU process's swapchains and video decoding,
+//! and the window's DWM evidence), renames every id to a small synthetic one and counts time from the
+//! capture's first event, so it can live in a public repository. The format is read by
+//! `crates/core/tests/replay.rs`.
 //!
 //! Presents are thinned to one per [`PRESENT_SPACING_MS`] per swapchain. The last present before every
 //! longer gap is kept, so when each swapchain went idle stays exact. A `SetColorSpace1` that repeats the
@@ -18,6 +19,7 @@ use std::path::Path;
 use anyhow::{Context as _, bail};
 use autogamma_core::protocol::{ProtocolError, ServerMessage, read_message};
 use autogamma_core::state::History;
+use autogamma_core::video::{VideoDecoded, VideoDepth};
 use autogamma_core::{
     Hwnd, MonoTime, Observation, Pid, PresentationState, Stamped, SurfaceLuid, SwapChainKey,
 };
@@ -54,34 +56,36 @@ impl Ids {
 }
 
 pub(crate) fn run(opts: &Options<'_>) -> anyhow::Result<String> {
-    let (snapshot, events) = read_capture(opts.capture)?;
+    let (snapshot, events, decoded) = read_capture(opts.capture)?;
     let start = events.first().context("the capture has no events")?.time;
     let mut writer =
         Writer { opts, start, out: String::new(), ids: Ids::default(), color_spaces: HashMap::new() };
     writer.header()?;
     writer.snapshot(&snapshot)?;
-    writer.events(&events, snapshot.window_link(opts.window).map(|l| l.surface))?;
+    writer.events(&events, &decoded, snapshot.window_link(opts.window).map(|l| l.surface))?;
     Ok(writer.out)
 }
 
-/// The snapshot a capture starts with, and every event after it.
-fn read_capture(path: &Path) -> anyhow::Result<(PresentationState, Vec<Stamped>)> {
+/// The snapshot a capture starts with, every event after it, and every video decoding report.
+fn read_capture(path: &Path) -> anyhow::Result<(PresentationState, Vec<Stamped>, Vec<VideoDecoded>)> {
     let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let mut reader = BufReader::new(file);
     let mut snapshot: Option<PresentationState> = None;
     let mut events: Vec<Stamped> = Vec::new();
+    let mut decoded: Vec<VideoDecoded> = Vec::new();
     loop {
         match read_message(&mut reader) {
             Ok(ServerMessage::Snapshot(state)) if snapshot.is_none() => snapshot = Some(*state),
             Ok(ServerMessage::Snapshot(_)) => bail!("the capture holds a second snapshot (a reconnect)"),
             Ok(ServerMessage::Event(event)) => events.push(event),
+            Ok(ServerMessage::Video(report)) => decoded.push(report),
             Ok(_) => {}
             Err(ProtocolError::Closed) => break,
             Err(ProtocolError::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
             Err(e) => return Err(e).context("reading the capture"),
         }
     }
-    Ok((snapshot.context("the capture has no snapshot")?, events))
+    Ok((snapshot.context("the capture has no snapshot")?, events, decoded))
 }
 
 struct Writer<'a> {
@@ -155,8 +159,13 @@ impl Writer<'_> {
     }
 
     /// The recorded stream: the GPU process's swapchains, with presents thinned and repeated color spaces
-    /// dropped, and the window's DWM flips and the surfaces they flipped from.
-    fn events(&mut self, events: &[Stamped], snapshot_surface: Option<SurfaceLuid>) -> std::fmt::Result {
+    /// dropped, its video decoding, and the window's DWM flips and the surfaces they flipped from.
+    fn events(
+        &mut self,
+        events: &[Stamped],
+        decoded: &[VideoDecoded],
+        snapshot_surface: Option<SurfaceLuid>,
+    ) -> std::fmt::Result {
         let window = self.opts.window;
         let mut linked: HashSet<SurfaceLuid> = events
             .iter()
@@ -169,7 +178,11 @@ impl Writer<'_> {
         let kept = thinned_presents(events, &|key| self.ours(key), &|t| self.ms(t));
 
         writeln!(self.out, "events")?;
+        let mut reports = decoded.iter().filter(|r| r.pid == self.opts.gpu).peekable();
         for (index, event) in events.iter().enumerate() {
+            while let Some(report) = reports.next_if(|r| r.time <= event.time) {
+                self.decoded(report)?;
+            }
             let t = self.ms(event.time);
             let ours = |key| self.ours(key);
             match event.observation {
@@ -213,7 +226,18 @@ impl Writer<'_> {
                 _ => {}
             }
         }
+        for report in reports {
+            self.decoded(report)?;
+        }
         Ok(())
+    }
+
+    fn decoded(&mut self, report: &VideoDecoded) -> std::fmt::Result {
+        let depth = match report.depth {
+            VideoDepth::PossiblyHdr => "possible-hdr",
+            VideoDepth::EightBit => "8-bit",
+        };
+        writeln!(self.out, "{} decode {depth}", self.ms(report.time))
     }
 }
 

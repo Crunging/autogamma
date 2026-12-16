@@ -1,4 +1,4 @@
-//! The decision side's mirror of the hub's presentation state.
+//! The decision side's mirror of the hub's presentation state, and what each process decodes.
 //!
 //! Fed by a hub subscription, in-process (probe) or over the service pipe (tray). It also does what the
 //! service cannot from session 0: tie DWM window links to the process that owns the window, and drop
@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use autogamma_core::protocol::{Health, ServerMessage};
 use autogamma_core::state::{DwmWindowLink, Effect};
+use autogamma_core::video::VideoActivity;
 use autogamma_core::{Hwnd, MonoTime, Observation, Pid, PresentationState};
 
 use crate::pump::SURFACE_MAX_AGE;
@@ -15,6 +16,8 @@ use crate::pump::SURFACE_MAX_AGE;
 #[derive(Debug, Default)]
 pub struct Replica {
     state: PresentationState,
+    /// Starts empty with each snapshot: a paused HDR video counts again once it plays.
+    video: VideoActivity,
     health: Health,
     synced: bool,
     service_version: Option<String>,
@@ -37,6 +40,7 @@ impl Replica {
             }
             ServerMessage::Snapshot(state) => {
                 self.state = *state;
+                self.video = VideoActivity::new();
                 self.synced = true;
                 self.snapshots += 1;
                 let unowned: Vec<Hwnd> =
@@ -50,6 +54,7 @@ impl Replica {
             }
             ServerMessage::Event(stamped) => {
                 let effect = self.state.apply(&stamped);
+                self.video.observe(&self.state, &stamped);
                 if let Observation::DwmWindowFlip { hwnd, .. } = stamped.observation
                     && self.state.window_link(hwnd).is_some_and(|l| l.owner.is_none())
                     && let Some(pid) = owner_of(hwnd)
@@ -62,6 +67,7 @@ impl Replica {
                 self.health = health;
                 false
             }
+            ServerMessage::Video(report) => self.video.decoded(&self.state, report),
         }
     }
 
@@ -69,6 +75,7 @@ impl Replica {
     /// DWM's next flip of the new window recreates the link with the right owner.
     pub fn prune(&mut self, now: MonoTime, mut window_alive: impl FnMut(&DwmWindowLink) -> bool) {
         self.state.prune(now, SURFACE_MAX_AGE, |link| window_alive(link));
+        self.video.prune(now);
     }
 
     /// Forgets everything but [`Self::snapshots`], e.g. when the connection to the service drops.
@@ -86,6 +93,11 @@ impl Replica {
     #[must_use]
     pub const fn state(&self) -> &PresentationState {
         &self.state
+    }
+
+    #[must_use]
+    pub const fn video(&self) -> &VideoActivity {
+        &self.video
     }
 
     #[must_use]
@@ -120,7 +132,8 @@ pub const PRUNE_INTERVAL: Duration = Duration::from_secs(5);
 #[cfg(test)]
 mod tests {
     use autogamma_core::compact::{Compactor, CompactorConfig};
-    use autogamma_core::{Stamped, SurfaceLuid, SwapChainKey};
+    use autogamma_core::video::{VideoDecoded, VideoDepth};
+    use autogamma_core::{Format, Stamped, SurfaceLuid, SwapChainDesc, SwapChainKey};
 
     use super::*;
 
@@ -185,6 +198,31 @@ mod tests {
         // Firefox presents a covered, playing video about once a second.
         let covered = (0..30).map(|s| ms(s * 1000 + s % 3 * 50));
         assert_eq!(ticks_for_presents(covered), vec![ms(0)]);
+    }
+
+    #[test]
+    fn hdr_video_starting_is_worth_a_tick_and_a_snapshot_forgets_it() {
+        let key = SwapChainKey::new(20, 0xA);
+        let desc = SwapChainDesc { format: Format::R16G16B16A16_FLOAT, ..SwapChainDesc::UNKNOWN };
+        let page = ServerMessage::Event(Stamped::new(
+            T,
+            Observation::SwapChainCreated { key, desc, rundown: false },
+        ));
+        let decoded = |secs, depth| {
+            ServerMessage::Video(VideoDecoded { time: T + Duration::from_secs(secs), pid: Pid(20), depth })
+        };
+        let mut replica = Replica::new();
+        replica.apply(ServerMessage::Snapshot(Box::default()), |_| None);
+        replica.apply(page, |_| None);
+        assert!(!replica.apply(decoded(1, VideoDepth::EightBit), |_| None), "8-bit video is not HDR");
+        assert!(replica.apply(decoded(1, VideoDepth::PossiblyHdr), |_| None));
+        assert!(!replica.apply(decoded(2, VideoDepth::PossiblyHdr), |_| None), "already showing it");
+        let later = T + Duration::from_secs(600);
+        assert!(replica.video().shows_hdr_video(Pid(20), later), "paused, the page still there");
+        replica.prune(later, |_| true);
+        assert!(replica.video().shows_hdr_video(Pid(20), later));
+        replica.apply(ServerMessage::Snapshot(Box::default()), |_| None);
+        assert!(replica.video().process(Pid(20)).is_none());
     }
 
     #[test]

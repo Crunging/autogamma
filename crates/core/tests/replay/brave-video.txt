@@ -845,15 +845,27 @@ events
 267973 present 2
 268060 present 1
 268550 present 3
+# Decode lines added by hand: the capture predates decode reporting. The HDR video's possible-HDR
+# (P010) decoding as the service reports it, from 0.9 s before the page turns scRGB as an ETW trace
+# of HDR YouTube in Brave showed, for 3.5 s. After that only the scRGB page keeps it HDR video, as
+# while paused.
+268830 decode possible-hdr
 269014 present 2
 269063 present 1
+269330 decode possible-hdr
 269730 create 4 10 3440x1438 flags=0x0 complete
 269730 color-space 4 1
+269830 decode possible-hdr
+270330 decode possible-hdr
 270398 present 4
 270400 destroy 1
 270402 present 2
+270830 decode possible-hdr
+271330 decode possible-hdr
 271402 present 4
 271464 present 2
+271830 decode possible-hdr
+272330 decode possible-hdr
 272405 present 4
 272519 present 2
 273418 present 4

@@ -12,6 +12,7 @@ use autogamma_core::policy::{Correction, Decision, Policy};
 use autogamma_core::resolve::{Desktop, Evidence, ResolveConfig, Source, Target, Verdict, resolve};
 use autogamma_core::stabilizer::{Stabilizer, StabilizerConfig};
 use autogamma_core::state::SwapChain;
+use autogamma_core::video::VideoActivity;
 use autogamma_core::{MonoTime, Pid, PresentationMode, PresentationState, SwapChainKey};
 
 /// Desktop facts the controller needs beyond what the resolver uses.
@@ -157,6 +158,7 @@ impl<D: Clone + Eq + Hash + fmt::Debug> Controller<D> {
         &mut self,
         env: &E,
         state: &PresentationState,
+        video: &VideoActivity,
         policy: &Policy,
         managed: &[D],
         now: MonoTime,
@@ -174,7 +176,14 @@ impl<D: Clone + Eq + Hash + fmt::Debug> Controller<D> {
                 let slot = self.slots.entry(display.clone()).or_insert_with(|| Slot::new(stabilize));
                 let owner = self.arbiter.owner(display);
                 let verdict = owner.map_or_else(Verdict::unknown, |o| {
-                    resolve(state, Target { window: o.window, pid: o.pid }, now, env, &self.cfg.resolve)
+                    resolve(
+                        state,
+                        video,
+                        Target { window: o.window, pid: o.pid },
+                        now,
+                        env,
+                        &self.cfg.resolve,
+                    )
                 });
                 let mode = slot.mode_for(owner, &verdict);
                 if slot.stabilizer.update(owner, mode, now).is_some() {
@@ -249,6 +258,7 @@ mod tests {
     use std::time::Duration;
 
     use autogamma_core::policy::Reason;
+    use autogamma_core::video::{VideoDecoded, VideoDepth};
     use autogamma_core::{
         ColorSpace, Format, Hwnd, Observation, Stamped, SwapChainDesc, SwapChainKey, arbiter::Owner as O,
     };
@@ -258,6 +268,8 @@ mod tests {
     const T0: MonoTime = MonoTime::from_ticks(10_000_000_000);
     const GAME: O = O { window: Hwnd(0x100), pid: Pid(10) };
     const CHAT: O = O { window: Hwnd(0x200), pid: Pid(20) };
+    /// The chat app's GPU process (it is built on Chromium), which composites its pages.
+    const CHAT_GPU: Pid = Pid(21);
     const LEFT: &str = "left";
     const RIGHT: &str = "right";
 
@@ -296,8 +308,8 @@ mod tests {
         fn owner_of(&self, hwnd: Hwnd) -> Option<Pid> {
             [GAME, CHAT].into_iter().find(|o| o.window == hwnd).map(|o| o.pid)
         }
-        fn children_of(&self, _: Pid) -> Vec<Pid> {
-            Vec::new()
+        fn children_of(&self, pid: Pid) -> Vec<Pid> {
+            if pid == CHAT.pid { vec![CHAT_GPU] } else { Vec::new() }
         }
         fn client_size(&self, _: Hwnd) -> Option<(u32, u32)> {
             None
@@ -332,6 +344,7 @@ mod tests {
     struct Rig {
         env: FakeEnv,
         state: PresentationState,
+        video: VideoActivity,
         policy: Policy,
         ctl: Controller<&'static str>,
         managed: Vec<&'static str>,
@@ -342,6 +355,7 @@ mod tests {
             Self {
                 env: FakeEnv::new(),
                 state: PresentationState::new(),
+                video: VideoActivity::new(),
                 policy: Policy::default(),
                 ctl: Controller::new(ControllerConfig::default()),
                 managed: vec![LEFT, RIGHT],
@@ -370,7 +384,7 @@ mod tests {
 
         fn tick(&mut self, t: MonoTime) -> HashMap<&'static str, Assessment<&'static str>> {
             self.ctl
-                .tick(&self.env, &self.state, &self.policy, &self.managed, t)
+                .tick(&self.env, &self.state, &self.video, &self.policy, &self.managed, t)
                 .into_iter()
                 .map(|a| (a.display, a))
                 .collect()
@@ -431,6 +445,22 @@ mod tests {
 
         fn destroy(&mut self, key: SwapChainKey, t: MonoTime) {
             self.state.apply(&Stamped::new(t, Observation::SwapChainDestroyed { key }));
+        }
+
+        /// The chat app's page at `t`: its GPU process replaces the page swapchain with one in `format`.
+        fn chat_page(&mut self, format: Format, t: MonoTime) {
+            let old = self.state.swapchains().find(|s| s.key.pid == CHAT_GPU).map(|s| s.key);
+            let key = SwapChainKey { pid: CHAT_GPU, ptr: old.map_or(1, |k| k.ptr + 1) };
+            let desc = SwapChainDesc { format, width: 3440, height: 1440, ..SwapChainDesc::UNKNOWN };
+            let observations = old.map(|key| Observation::SwapChainDestroyed { key }).into_iter().chain([
+                Observation::SwapChainCreated { key, desc, rundown: false },
+                Observation::Presented { key },
+            ]);
+            for o in observations {
+                let stamped = Stamped::new(t, o);
+                self.state.apply(&stamped);
+                self.video.observe(&self.state, &stamped);
+            }
         }
     }
 
@@ -567,6 +597,48 @@ mod tests {
         assert!(rig.changes(at(2.5)).is_empty());
         assert!(rig.changes(at(5.0)).is_empty());
         assert_eq!(rig.ctl.issued(&LEFT), Some(Correction::Off));
+    }
+
+    /// The chat app on the left display showing an SDR page, then from 1 s on a Display P3 screenshot,
+    /// which its GPU process composites in scRGB. Returns the corrections that changed from then on.
+    fn chat_shows_a_wide_gamut_image(rig: &mut Rig) -> Vec<(u64, &'static str, Correction)> {
+        rig.env.focus(CHAT, LEFT);
+        rig.chat_page(Format::B8G8R8A8_UNORM, at(0.0));
+        rig.run(None, 0..1000);
+        assert_eq!(rig.ctl.issued(&LEFT), Some(Correction::On));
+        rig.chat_page(Format::R16G16B16A16_FLOAT, at(1.0));
+        rig.run(None, 1000..4000)
+    }
+
+    #[test]
+    fn a_wide_gamut_image_keeps_the_correction() {
+        let mut rig = Rig::new();
+        assert_eq!(chat_shows_a_wide_gamut_image(&mut rig), NO_CHANGE);
+        let left = rig.tick(at(4.0)).remove(LEFT).unwrap();
+        let stable = left.stable.unwrap();
+        assert_eq!((stable.mode, stable.decision.reason), (PresentationMode::WideColor, Reason::WideColor));
+    }
+
+    #[test]
+    fn wide_color_set_off_takes_the_correction_off_like_browser_hdr() {
+        let mut rig = Rig::new();
+        rig.policy.wide_color = Correction::Off;
+        assert_eq!(chat_shows_a_wide_gamut_image(&mut rig), [(1500, LEFT, Correction::Off)]);
+    }
+
+    #[test]
+    fn hdr_video_in_the_page_takes_the_correction_off() {
+        let mut rig = Rig::new();
+        // Decoding P010 from 0.1 s before the page turns scRGB, then twice a second.
+        for t in [0.9, 1.4, 1.9, 2.4] {
+            rig.video.decoded(
+                &rig.state,
+                VideoDecoded { time: at(t), pid: CHAT_GPU, depth: VideoDepth::PossiblyHdr },
+            );
+        }
+        assert_eq!(chat_shows_a_wide_gamut_image(&mut rig), [(1500, LEFT, Correction::Off)]);
+        let stable = rig.tick(at(4.0)).remove(LEFT).unwrap().stable.unwrap();
+        assert_eq!(stable.mode, PresentationMode::BrowserHdr, "paused: the page stays");
     }
 
     #[test]
