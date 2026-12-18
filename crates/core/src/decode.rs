@@ -95,8 +95,8 @@ impl Provider {
     }
 }
 
-pub const LEVEL_INFORMATIONAL: u8 = 4;
-pub const LEVEL_VERBOSE: u8 = 5;
+const LEVEL_INFORMATIONAL: u8 = 4;
+const LEVEL_VERBOSE: u8 = 5;
 
 /// How a provider is enabled: level, keywords, an event-ID allow list (filtered in the provider, so
 /// unwanted events never reach our buffers), and whether to request capture-state rundown.

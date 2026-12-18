@@ -14,7 +14,7 @@ use crate::{
 
 /// How recently a swapchain must have presented to count as on screen. Stream compaction forwards
 /// presents about once a second, so this stays comfortably above that.
-pub const ACTIVITY_WINDOW: Duration = Duration::from_secs(3);
+const ACTIVITY_WINDOW: Duration = Duration::from_secs(3);
 
 /// Whether a swapchain's whole life was observed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]

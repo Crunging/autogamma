@@ -22,7 +22,7 @@ use crate::{PresentationState, Stamped};
 pub const PROTOCOL_VERSION: u16 = 2;
 
 /// Snapshots are the largest messages; a few thousand objects is a few hundred KiB.
-pub const MAX_FRAME_LEN: usize = 16 << 20;
+const MAX_FRAME_LEN: usize = 16 << 20;
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum ServerMessage {
