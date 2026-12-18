@@ -31,15 +31,11 @@ enum Ramp {
     Untouched,
     /// Taking the correction off failed and is being retried; it most likely still shows.
     Releasing,
-    /// Another program kept replacing the correction, so the display is left to it.
-    Yielded,
 }
 
 impl Ramp {
     fn of(corrector: &Corrector, id: &DisplayId) -> Self {
-        if corrector.is_yielded(id) {
-            Self::Yielded
-        } else if corrector.is_releasing(id) {
+        if corrector.is_releasing(id) {
             Self::Releasing
         } else if corrector.is_correcting(id) {
             Self::Correcting
@@ -52,7 +48,6 @@ impl Ramp {
     /// (`wanted`) or off.
     const fn action(self, wanted: bool) -> &'static str {
         match self {
-            Self::Yielded => "another app controls its gamma",
             Self::Releasing => "switching correction off…",
             Self::Correcting => "correcting",
             Self::Untouched if wanted => "correction failed, retrying",
@@ -65,7 +60,6 @@ impl Ramp {
         match self {
             Self::Correcting => wanted,
             Self::Untouched | Self::Releasing => !wanted,
-            Self::Yielded => false,
         }
     }
 }
@@ -268,14 +262,6 @@ mod tests {
     fn creates_a_real_icon() {
         let icon = create_icon(IconSpec { glyph: Glyph::Idle, alert: true }, 32).unwrap();
         assert!(!icon.is_invalid());
-    }
-
-    #[test]
-    fn a_display_left_to_another_program_says_so() {
-        for wanted in [true, false] {
-            assert_eq!(Ramp::Yielded.action(wanted), "another app controls its gamma");
-            assert!(!Ramp::Yielded.follows(wanted), "no reason of ours explains its ramp");
-        }
     }
 
     #[test]

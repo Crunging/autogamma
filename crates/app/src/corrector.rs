@@ -55,18 +55,6 @@ impl Corrector {
         self.gamma.reassert(Instant::now())
     }
 
-    /// Tries the correction once more on displays left to another program that kept replacing
-    /// it, for after a display change or a resume, when that program may be gone.
-    pub fn retry_yielded(&mut self) {
-        self.gamma.retry_yielded();
-    }
-
-    /// Stops counting the corrections overwritten so far toward leaving a display to another
-    /// program: the user switched windows or the displays changed, which explains them.
-    pub fn forgive_overwrites(&mut self) {
-        self.gamma.forgive_overwrites();
-    }
-
     /// Starts the pacing of pending rewrites over, for once display events settle: a display
     /// that ignored writes may take them again.
     pub fn restart_retries(&mut self) {
@@ -90,8 +78,7 @@ impl Corrector {
         self.gamma.release_if_ours(display)
     }
 
-    /// Restores identity everywhere we wrote, except on displays left to another program. Call on
-    /// shutdown and pause.
+    /// Restores identity everywhere we wrote. Call on shutdown and pause.
     pub fn release_all(&mut self) -> Vec<(DisplayId, RampError)> {
         self.gamma.release_all()
     }
@@ -113,12 +100,5 @@ impl Corrector {
     #[must_use]
     pub fn is_releasing(&self, id: &DisplayId) -> bool {
         self.gamma.is_releasing(id)
-    }
-
-    /// Whether `id` is left to another program that kept replacing the correction. Nothing is
-    /// written to it until the correction is tried again.
-    #[must_use]
-    pub fn is_yielded(&self, id: &DisplayId) -> bool {
-        self.gamma.is_yielded(id)
     }
 }
