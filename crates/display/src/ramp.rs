@@ -33,9 +33,9 @@ pub enum RampError {
     /// envelope ([`gdi_envelope`](crate::lut::gdi_envelope)) and the range is not unlocked.
     #[error("{0} rejected the gamma ramp")]
     Write(String),
-    /// `SetDeviceGammaRamp` succeeded, but read-back still shows the ramp that was there: a busy
-    /// driver or a display still waking up dropped the write.
-    #[error("{0} accepted the gamma ramp but still shows the one before")]
+    /// `SetDeviceGammaRamp` succeeded, but read-back shows another ramp. Most often a busy driver
+    /// or a display still waking up dropped the write, and the ramp from before is still there.
+    #[error("{0} accepted the gamma ramp but does not show it")]
     Ignored(String),
 }
 
