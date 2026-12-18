@@ -32,7 +32,6 @@ use std::thread::JoinHandle;
 use std::time::Instant;
 
 use anyhow::Context as _;
-use autogamma_core::Hwnd;
 use autogamma_core::policy::Correction;
 use autogamma_display::{Display, DisplayId, active_displays};
 use windows::Win32::Foundation::{
@@ -266,8 +265,6 @@ struct App {
     display_power_notify: Option<Owned<HPOWERNOTIFY>>,
     status: LinkStatus,
     desktop: Win32Desktop,
-    /// The foreground window last seen, to notice a switch.
-    foreground: Option<Hwnd>,
     displays: Vec<Display>,
     managed: Vec<DisplayId>,
     controller: Controller<DisplayId>,
@@ -328,7 +325,6 @@ impl App {
             display_power_notify: None,
             status: LinkStatus::Connecting,
             desktop: Win32Desktop::new(),
-            foreground: None,
             corrector: Corrector::new(config.gamma.into()),
             displays,
             managed,
@@ -441,7 +437,6 @@ impl App {
             }
             WM_APP_FOCUS => {
                 FOCUS_POSTED.store(false, Ordering::Release);
-                self.note_foreground();
                 self.evaluate();
             }
             WM_APP_LINK => self.on_link_status(),
@@ -518,9 +513,11 @@ impl App {
         self.shared.state_seen();
         self.unstick_link();
         FOCUS_POSTED.store(false, Ordering::Release);
-        self.note_foreground();
-        let beat = self.settle.beat();
-        if beat.refresh {
+        // While display events settle the displays are left alone: the settled refresh is moments
+        // away. Otherwise they are re-read every beat, since Windows sends no message to rely on when
+        // the SDR content brightness slider moves, and the correction depends on that level.
+        let settling = self.settle.pending();
+        if !settling {
             self.refresh_displays(false);
         }
         if self.beats.is_multiple_of(2) {
@@ -531,7 +528,7 @@ impl App {
         }
         // Also while paused or disconnected: nothing is guarded then, but a correction whose removal
         // failed is retried until it is gone.
-        if beat.guard {
+        if !settling {
             let restored = self.corrector.verify_and_restore();
             if restored > 0 {
                 tracing::info!(restored, "re-applied gamma ramps something else overwrote");

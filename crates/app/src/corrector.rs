@@ -28,19 +28,9 @@ impl Corrector {
         self.target = target;
     }
 
-    #[must_use]
-    pub const fn target(&self) -> GammaTarget {
-        self.target
-    }
-
-    /// The ramp `On` means for `display`, at its current SDR white level.
-    #[must_use]
-    pub fn ramp_for(&self, display: &Display) -> GammaRamp {
-        GammaRamp::hdr_correction(self.target, display.sdr_white_nits, self.envelope)
-    }
-
     pub fn apply(&mut self, display: &Display, correction: Correction) -> Result<(), RampError> {
-        let ramp = (correction == Correction::On).then(|| self.ramp_for(display));
+        let ramp = (correction == Correction::On)
+            .then(|| GammaRamp::hdr_correction(self.target, display.sdr_white_nits, self.envelope));
         self.gamma.set(display, ramp.as_ref())
     }
 
@@ -53,18 +43,6 @@ impl Corrector {
     /// a driver may have dropped a ramp without read-back showing it.
     pub fn reassert(&mut self) -> usize {
         self.gamma.reassert(Instant::now())
-    }
-
-    /// Tries the correction once more on displays left to another program that kept replacing
-    /// it, for after a display change or a resume, when that program may be gone.
-    pub fn retry_yielded(&mut self) {
-        self.gamma.retry_yielded();
-    }
-
-    /// Stops counting the corrections overwritten so far toward leaving a display to another
-    /// program: the user switched windows or the displays changed, which explains them.
-    pub fn forgive_overwrites(&mut self) {
-        self.gamma.forgive_overwrites();
     }
 
     /// Starts the pacing of pending rewrites over, for once display events settle: a display
@@ -90,8 +68,7 @@ impl Corrector {
         self.gamma.release_if_ours(display)
     }
 
-    /// Restores identity everywhere we wrote, except on displays left to another program. Call on
-    /// shutdown and pause.
+    /// Restores identity everywhere we wrote. Call on shutdown and pause.
     pub fn release_all(&mut self) -> Vec<(DisplayId, RampError)> {
         self.gamma.release_all()
     }
@@ -113,12 +90,5 @@ impl Corrector {
     #[must_use]
     pub fn is_releasing(&self, id: &DisplayId) -> bool {
         self.gamma.is_releasing(id)
-    }
-
-    /// Whether `id` is left to another program that kept replacing the correction. Nothing is
-    /// written to it until the correction is tried again.
-    #[must_use]
-    pub fn is_yielded(&self, id: &DisplayId) -> bool {
-        self.gamma.is_yielded(id)
     }
 }

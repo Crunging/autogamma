@@ -79,7 +79,7 @@ pub enum RampDomain {
     PqSignal,
     /// The ramp reshapes SDR values (sRGB-encoded, relative to SDR white) before the driver
     /// encodes PQ: [`sdr_signal_correction_lut`]. Once reported for AMD drivers, but AMD measures
-    /// as [`Self::PqSignal`]; no driver is known to do this. Kept so tests can model it.
+    /// as [`Self::PqSignal`]; no driver is known to do this. Kept for the tool that measures it.
     SdrSignal,
 }
 

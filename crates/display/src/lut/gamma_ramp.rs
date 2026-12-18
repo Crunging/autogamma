@@ -52,12 +52,6 @@ impl GammaRamp {
     /// The pass-through ramp: entry `i` is `i * 257`, spanning `0..=65535` in even steps.
     pub const IDENTITY: Self = Self::uniform(identity_channel());
 
-    /// The pass-through ramp ([`GammaRamp::IDENTITY`]).
-    #[must_use]
-    pub const fn identity() -> Self {
-        Self::IDENTITY
-    }
-
     /// A ramp that applies the same curve to all three channels.
     #[must_use]
     pub const fn uniform(channel: [u16; RAMP_SIZE]) -> Self {
@@ -295,7 +289,7 @@ mod tests {
 
     #[test]
     fn identity_spans_full_scale_in_even_steps() {
-        let identity = GammaRamp::identity();
+        let identity = GammaRamp::IDENTITY;
         for (index, &word) in (0_u16..).zip(&identity.red) {
             assert_eq!(word, index * 257);
         }
@@ -307,7 +301,7 @@ mod tests {
 
     #[test]
     fn sample_interpolates_between_entries() {
-        let identity = GammaRamp::identity();
+        let identity = GammaRamp::IDENTITY;
         for input in [0.0, 0.1, 0.5, 0.731, 1.0] {
             assert!((identity.sample(input) - input).abs() < 1e-12, "{input}");
         }

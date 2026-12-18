@@ -4,9 +4,7 @@
 //! stop. Until then the heartbeat leaves the displays alone: one may be switching out of HDR, and
 //! re-asserting a correction there would put it on an SDR signal. Waking from sleep, unlocking and
 //! a display powering back on can also leave a driver's gamma ramp reset while read-back still
-//! reports the one written before, so after those every guarded ramp is written again. A display
-//! change or a resume may also mean that a program the guard left a display to has gone, so its
-//! correction is tried again.
+//! reports the one written before, so after those every guarded ramp is written again.
 
 use std::time::{Duration, Instant};
 
@@ -34,27 +32,6 @@ pub(super) struct Settle {
     /// When the first event still waiting came in.
     since: Option<Instant>,
     reassert: bool,
-    retry_yielded: bool,
-}
-
-/// What to do now that the displays have settled.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct Settled {
-    /// Write every guarded ramp again: a driver may have dropped one without read-back showing it.
-    pub(super) reassert: bool,
-    /// Try the correction again on displays left to another program.
-    pub(super) retry_yielded: bool,
-}
-
-/// What the display side of one heartbeat does.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Beat {
-    /// Re-read the displays. Windows sends no message to rely on when the SDR content brightness
-    /// slider moves, and the correction depends on that level, so re-reading every beat is how a
-    /// new one is followed within a second.
-    pub(super) refresh: bool,
-    /// Verify guarded ramps and retry releases.
-    pub(super) guard: bool,
 }
 
 impl Settle {
@@ -64,7 +41,6 @@ impl Settle {
         let since = *self.since.get_or_insert(now);
         self.reassert |=
             matches!(event, DisplayEvent::Resumed | DisplayEvent::Unlocked | DisplayEvent::DisplayOn);
-        self.retry_yielded |= matches!(event, DisplayEvent::Changed | DisplayEvent::Resumed);
         now.saturating_duration_since(since) < SETTLE_MAX
     }
 
@@ -73,18 +49,10 @@ impl Settle {
         self.since.is_some()
     }
 
-    /// The settle timer fired: what the events since the last one call for.
-    pub(super) fn settled(&mut self) -> Settled {
-        let settled = Settled { reassert: self.reassert, retry_yielded: self.retry_yielded };
-        *self = Self::default();
-        settled
-    }
-
-    /// What a heartbeat does with the displays: nothing while display events settle (the settled
-    /// refresh is moments away), else re-read them and verify the guarded ramps.
-    pub(super) const fn beat(&self) -> Beat {
-        let quiet = !self.pending();
-        Beat { refresh: quiet, guard: quiet }
+    /// The settle timer fired. Returns whether the events since the last one call for writing every
+    /// guarded ramp again: a driver may have dropped one without read-back showing it.
+    pub(super) fn settled(&mut self) -> bool {
+        std::mem::take(self).reassert
     }
 }
 
@@ -127,8 +95,8 @@ mod tests {
             let mut settle = Settle::default();
             settle.note(DisplayEvent::Changed, now);
             settle.note(event, now);
-            assert!(settle.settled().reassert, "{event:?}");
-            assert_eq!(settle.settled(), Settled::default(), "{event:?} is handled once");
+            assert!(settle.settled(), "{event:?}");
+            assert!(!settle.settled(), "{event:?} is handled once");
         }
     }
 
@@ -136,38 +104,17 @@ mod tests {
     fn a_display_change_alone_does_not_reassert() {
         let mut settle = Settle::default();
         settle.note(DisplayEvent::Changed, Instant::now());
-        assert!(!settle.settled().reassert);
+        assert!(!settle.settled());
     }
 
     #[test]
-    fn a_display_change_or_a_resume_tries_yielded_displays_again() {
-        let now = Instant::now();
-        for (event, retry) in [
-            (DisplayEvent::Changed, true),
-            (DisplayEvent::Resumed, true),
-            (DisplayEvent::Unlocked, false),
-            (DisplayEvent::DisplayOn, false),
-        ] {
-            let mut settle = Settle::default();
-            settle.note(event, now);
-            assert_eq!(settle.settled().retry_yielded, retry, "{event:?}");
-        }
-    }
-
-    #[test]
-    fn the_heartbeat_leaves_the_displays_alone_while_events_settle() {
+    fn events_are_pending_until_the_displays_settle() {
         let mut settle = Settle::default();
+        assert!(!settle.pending());
         settle.note(DisplayEvent::Changed, Instant::now());
-        assert_eq!(settle.beat(), Beat { refresh: false, guard: false });
+        assert!(settle.pending());
         settle.settled();
-        assert_eq!(settle.beat(), Beat { refresh: true, guard: true });
-    }
-
-    #[test]
-    fn every_quiet_heartbeat_re_reads_the_displays() {
-        // So a new SDR white level, which comes with no message to rely on, is followed within a beat.
-        let settle = Settle::default();
-        assert_eq!(settle.beat(), Beat { refresh: true, guard: true });
+        assert!(!settle.pending());
     }
 
     #[test]
