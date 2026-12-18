@@ -115,6 +115,9 @@ pub mod dxgi {
     pub const PRESENT_START: u16 = 42;
     pub const RESIZE_BUFFERS_STOP: u16 = 46;
     pub const SET_COLOR_SPACE1: u16 = 69;
+    /// `DXGI_PRESENT_TEST` in `Present_Start`'s `Flags`: the call shows nothing. Apps make it to ask
+    /// whether their window is visible (or still fullscreen) before presenting for real.
+    pub const PRESENT_TEST: u32 = 0x1;
 }
 
 pub mod dwm {
@@ -238,7 +241,15 @@ fn decode_dxgi(ev: &RawEvent<'_>, r: &mut Reader<'_>) -> Result<Option<Observati
             Observation::SwapChainCreated { key: key(ptr), desc, rundown: ev.id == dxgi::SWAPCHAIN_DC_START }
         }
         dxgi::SWAPCHAIN_STOP => Observation::SwapChainDestroyed { key: key(r.ptr()?) },
-        dxgi::PRESENT_START => Observation::Presented { key: key(r.ptr()?) },
+        dxgi::PRESENT_START => {
+            let ptr = r.ptr()?;
+            // Version 0 has Flags right after the pointer (then SyncInterval, DirtyRects, ScrollRects).
+            // Another version may have moved it, so such a present counts, as every present used to.
+            if ev.version == 0 && r.u32()? & dxgi::PRESENT_TEST != 0 {
+                return Ok(None);
+            }
+            Observation::Presented { key: key(ptr) }
+        }
         dxgi::SET_COLOR_SPACE1 => {
             let ptr = r.ptr()?;
             Observation::ColorSpaceSet { key: key(ptr), color_space: ColorSpace(r.u32()?) }
@@ -531,6 +542,46 @@ mod tests {
         assert_eq!(
             run(Provider::Dxgi, dxgi::PRESENT_START, 0, 29984, &data),
             Some(Observation::Presented { key: SwapChainKey::new(29984, 0x2b1_0369_80d0) })
+        );
+    }
+
+    /// `Present_Start` version 0 from a process with `width` pointers: swapchain 0xA, `flags`, and
+    /// zero `SyncInterval`, `DirtyRects` and `ScrollRects`.
+    fn present_start(width: PointerSize, flags: u32) -> Vec<u8> {
+        let mut data = Vec::new();
+        push_ptr(&mut data, width, 0xA);
+        data.extend_from_slice(&flags.to_le_bytes());
+        data.extend([0; 12]);
+        data
+    }
+
+    fn decode_present(width: PointerSize, version: u8, data: &[u8]) -> Result<Option<Decoded>, Problem> {
+        let ev =
+            RawEvent { pointer_size: width, ..event(Provider::Dxgi, dxgi::PRESENT_START, version, data) };
+        decode(&ev).map_err(|e| e.problem)
+    }
+
+    #[test]
+    fn a_test_present_is_not_a_present() {
+        for width in [PointerSize::Four, PointerSize::Eight] {
+            let probe = present_start(width, dxgi::PRESENT_TEST);
+            assert_eq!(decode_present(width, 0, &probe), Ok(None), "{width:?}");
+            // DXGI_PRESENT_DO_NOT_WAIT | DXGI_PRESENT_ALLOW_TEARING: a frame all the same.
+            let frame = present_start(width, 0x8 | 0x200);
+            let presented = Decoded::Observation(Observation::Presented { key: SwapChainKey::new(1, 0xA) });
+            assert_eq!(decode_present(width, 0, &frame), Ok(Some(presented)), "{width:?}");
+        }
+    }
+
+    #[test]
+    fn present_flags_are_read_only_where_their_place_is_known() {
+        // Another version may have moved Flags: its presents count, whatever follows the pointer.
+        let probe = present_start(PointerSize::Eight, dxgi::PRESENT_TEST);
+        assert!(matches!(decode_present(PointerSize::Eight, 1, &probe), Ok(Some(_))));
+        // Version 0 cut short before Flags.
+        assert_eq!(
+            decode_present(PointerSize::Eight, 0, &probe[..10]),
+            Err(Problem::Short { len: 10, needed: 12 })
         );
     }
 

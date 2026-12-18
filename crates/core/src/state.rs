@@ -49,6 +49,23 @@ impl SwapChain {
         }
     }
 
+    /// Whether only a `SetColorSpace1` or a present made it, so far: no start or rundown described it.
+    fn is_placeholder(&self) -> bool {
+        self.desc.format == Format::UNKNOWN && self.history == History::PreSession
+    }
+
+    /// Whether this holds evidence of a swapchain gone before one created at `t`, so a start at `t`
+    /// with the same key is a new swapchain at a recycled address, and the old one's destroy event
+    /// was lost: a start or rundown stamped before `t`, or a present stamped before `t`.
+    ///
+    /// Anything stamped at `t` or later is the new swapchain's, delivered ahead of its start: an
+    /// address is only reused once the swapchain at it is gone. So is a placeholder that an early
+    /// `SetColorSpace1` made with no present before `t`: Auto HDR sets G10 inside `CreateSwapChain`,
+    /// just before the start event is logged.
+    fn predates(&self, t: MonoTime) -> bool {
+        (!self.is_placeholder() && self.first_seen < t) || self.last_present.is_some_and(|p| p < t)
+    }
+
     /// The mode DXGI is certain of, or `None` when the color space may have been set before we watched.
     #[must_use]
     pub fn definitive_mode(&self) -> Option<PresentationMode> {
@@ -176,10 +193,17 @@ impl PresentationState {
                 }
                 Entry::Occupied(o) => {
                     let sc = o.into_mut();
+                    // A new swapchain at the address of one whose destroy event was lost: nothing the old
+                    // one did says anything about it (see `predates`).
+                    if !rundown && sc.predates(t) {
+                        *sc =
+                            SwapChain { desc, history: History::Complete, ..SwapChain::placeholder(key, t) };
+                        return Effect::Changed;
+                    }
                     let mut changed = sc.desc != desc;
                     // A placeholder made by an earlier SetColorSpace1 or Present (Auto HDR sets G10 inside
                     // CreateSwapChain, before the start event): a real start means we saw the whole life.
-                    if !rundown && sc.desc.format == Format::UNKNOWN && sc.history == History::PreSession {
+                    if !rundown && sc.is_placeholder() {
                         sc.history = History::Complete;
                         changed = true;
                     }
@@ -379,6 +403,67 @@ mod tests {
         assert_eq!(sc.history, History::Complete);
         assert_eq!(sc.color_space, Some(ColorSpace(1)));
         assert_eq!(sc.definitive_mode(), Some(PresentationMode::AutoHdr));
+    }
+
+    #[test]
+    fn auto_hdr_color_space_logged_just_before_the_start_is_kept() {
+        let mut s = PresentationState::new();
+        apply(&mut s, T0, Observation::ColorSpaceSet { key: KEY, color_space: ColorSpace(1) });
+        let start = T0 + Duration::from_millis(1);
+        assert_eq!(apply(&mut s, start, created(Format::B8G8R8A8_UNORM, false)), Effect::Changed);
+        let sc = s.swapchain(KEY).unwrap();
+        assert_eq!((sc.history, sc.color_space), (History::Complete, Some(ColorSpace(1))));
+        assert_eq!(sc.first_seen, T0);
+    }
+
+    #[test]
+    fn a_new_swapchain_at_a_recycled_address_starts_afresh() {
+        // The HDR10 swapchain's destroy event was lost, and another one was created at its address.
+        let mut s = PresentationState::new();
+        apply(&mut s, T0, created(Format::R10G10B10A2_UNORM, false));
+        apply(&mut s, T0, Observation::ColorSpaceSet { key: KEY, color_space: ColorSpace(12) });
+        apply(&mut s, at(1), Observation::Presented { key: KEY });
+        assert_eq!(apply(&mut s, at(5), created(Format::B8G8R8A8_UNORM, false)), Effect::Changed);
+        let sc = s.swapchain(KEY).unwrap();
+        assert_eq!(sc.desc.format, Format::B8G8R8A8_UNORM);
+        assert_eq!((sc.color_space, sc.history, sc.first_seen), (None, History::Complete, at(5)));
+        assert_eq!((sc.last_present, sc.presents), (None, 0));
+        assert_eq!(sc.definitive_mode(), Some(PresentationMode::Sdr));
+
+        // Likewise one known only from its color space and presents.
+        let other = SwapChainKey::new(100, 0xB);
+        apply(&mut s, T0, Observation::ColorSpaceSet { key: other, color_space: ColorSpace(12) });
+        apply(&mut s, at(1), Observation::Presented { key: other });
+        let desc = SwapChainDesc { format: Format::B8G8R8A8_UNORM, ..SwapChainDesc::UNKNOWN };
+        apply(&mut s, at(5), Observation::SwapChainCreated { key: other, desc, rundown: false });
+        assert_eq!(s.swapchain(other).unwrap().color_space, None);
+    }
+
+    #[test]
+    fn evidence_stamped_after_the_start_is_the_new_swapchains() {
+        // A present and a rundown of the new swapchain, delivered ahead of its start.
+        let mut s = PresentationState::new();
+        apply(&mut s, at(2), Observation::Presented { key: KEY });
+        apply(&mut s, at(2), created(Format::R10G10B10A2_UNORM, true));
+        apply(&mut s, at(2), Observation::ColorSpaceSet { key: KEY, color_space: ColorSpace(12) });
+        assert_eq!(apply(&mut s, at(1), created(Format::R10G10B10A2_UNORM, false)), Effect::Refreshed);
+        let sc = s.swapchain(KEY).unwrap();
+        assert_eq!((sc.color_space, sc.last_present, sc.presents), (Some(ColorSpace(12)), Some(at(2)), 1));
+    }
+
+    #[test]
+    fn a_rundown_of_a_known_swapchain_keeps_what_is_known() {
+        let mut s = PresentationState::new();
+        apply(&mut s, T0, created(Format::R10G10B10A2_UNORM, false));
+        apply(&mut s, T0, Observation::ColorSpaceSet { key: KEY, color_space: ColorSpace(12) });
+        apply(&mut s, at(1), Observation::Presented { key: KEY });
+        assert_eq!(apply(&mut s, at(5), created(Format::R10G10B10A2_UNORM, true)), Effect::Refreshed);
+        let sc = s.swapchain(KEY).unwrap();
+        assert_eq!(
+            (sc.color_space, sc.history, sc.first_seen),
+            (Some(ColorSpace(12)), History::Complete, T0)
+        );
+        assert_eq!(sc.last_present, Some(at(1)));
     }
 
     #[test]
