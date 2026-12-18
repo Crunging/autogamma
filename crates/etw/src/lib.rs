@@ -1,6 +1,6 @@
 //! A small, safe layer over Event Tracing for Windows, scoped to what autogamma needs.
 //!
-//! - [`Session`]: a private real-time (or `.etl` file) session. Providers are enabled with an event-ID
+//! - [`Session`]: a private real-time session. Providers are enabled with an event-ID
 //!   allow list, so filtered events are dropped inside the provider and never cost a buffer.
 //! - [`Consumer`]: delivers events on a dedicated thread as borrowed [`EventRecord`] views, with raw
 //!   QPC timestamps converted to the core crate's [`MonoTime`](autogamma_core::MonoTime).

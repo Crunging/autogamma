@@ -1,4 +1,3 @@
-use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use autogamma_core::decode::Provider;
@@ -7,8 +6,7 @@ use windows::Win32::System::Diagnostics::Etw::{
     CONTROLTRACE_HANDLE, ControlTraceW, ENABLE_TRACE_PARAMETERS, ENABLE_TRACE_PARAMETERS_VERSION_2,
     EVENT_CONTROL_CODE_CAPTURE_STATE, EVENT_CONTROL_CODE_ENABLE_PROVIDER, EVENT_FILTER_DESCRIPTOR,
     EVENT_FILTER_TYPE_EVENT_ID, EVENT_TRACE_CONTROL, EVENT_TRACE_CONTROL_QUERY, EVENT_TRACE_CONTROL_STOP,
-    EVENT_TRACE_FILE_MODE_SEQUENTIAL, EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE, EnableTraceEx2,
-    StartTraceW, WNODE_FLAG_TRACED_GUID,
+    EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE, EnableTraceEx2, StartTraceW, WNODE_FLAG_TRACED_GUID,
 };
 use windows::core::{GUID, PCWSTR};
 
@@ -22,8 +20,6 @@ const CLOCK_QPC: u32 = 1;
 #[derive(Clone, Debug)]
 pub struct SessionConfig {
     pub name: String,
-    /// `None` for a real-time session, or the `.etl` file to write.
-    pub log_file: Option<PathBuf>,
     pub buffer_kb: u32,
     pub min_buffers: u32,
     pub max_buffers: u32,
@@ -36,17 +32,11 @@ impl SessionConfig {
     pub fn realtime(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
-            log_file: None,
             buffer_kb: 64,
             min_buffers: 4,
             max_buffers: 64,
             flush: Duration::from_millis(100),
         }
-    }
-
-    #[must_use]
-    pub fn file(name: impl Into<String>, path: impl Into<PathBuf>) -> Self {
-        Self { log_file: Some(path.into()), ..Self::realtime(name) }
     }
 }
 
@@ -73,12 +63,12 @@ impl Session {
         let mut ms_flush = true;
         let mut replaced = false;
         loop {
-            let mut props = Properties::new(&cfg.name, cfg.log_file.as_deref());
+            let mut props = Properties::new(&cfg.name);
             props.configure(cfg, ms_flush);
             let mut handle = CONTROLTRACE_HANDLE::default();
             let name = wide(&cfg.name);
             // SAFETY: `handle` is a valid out pointer, `name` is NUL-terminated, and `props` is a
-            // correctly sized EVENT_TRACE_PROPERTIES buffer with room for the session and file names.
+            // correctly sized EVENT_TRACE_PROPERTIES buffer with room for the session name.
             let status = unsafe { StartTraceW(&raw mut handle, PCWSTR(name.as_ptr()), props.as_mut_ptr()) };
             match status {
                 ERROR_SUCCESS => {
@@ -213,15 +203,8 @@ struct Properties {
 impl Properties {
     const HEADER: usize = size_of::<EVENT_TRACE_PROPERTIES>();
 
-    fn new(name: &str, log_file: Option<&Path>) -> Self {
-        let file = log_file.map(|p| wide(&p.to_string_lossy()));
-        let mut props =
-            Self::with_capacity(name.encode_utf16().count() + 1, file.as_ref().map_or(0, Vec::len));
-        if let Some(file) = file {
-            let offset = props.header().LogFileNameOffset as usize;
-            props.tail_mut(offset)[..file.len()].copy_from_slice(&file);
-        }
-        props
+    fn new(name: &str) -> Self {
+        Self::with_capacity(name.encode_utf16().count() + 1, 0)
     }
 
     /// Room for `name_chars` and `file_chars` UTF-16 units (each including its NUL).
@@ -239,13 +222,12 @@ impl Properties {
     }
 
     fn configure(&mut self, cfg: &SessionConfig, ms_flush: bool) {
-        let is_file = cfg.log_file.is_some();
         let h = self.header_mut();
         h.Wnode.ClientContext = CLOCK_QPC;
         h.BufferSize = cfg.buffer_kb;
         h.MinimumBuffers = cfg.min_buffers;
         h.MaximumBuffers = cfg.max_buffers;
-        h.LogFileMode = if is_file { EVENT_TRACE_FILE_MODE_SEQUENTIAL } else { EVENT_TRACE_REAL_TIME_MODE };
+        h.LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
         if ms_flush {
             h.LogFileMode |= EVENT_TRACE_USE_MS_FLUSH_TIMER;
             h.FlushTimer = u32::try_from(cfg.flush.as_millis()).unwrap_or(u32::MAX).max(1);
@@ -263,14 +245,6 @@ impl Properties {
     fn header_mut(&mut self) -> &mut EVENT_TRACE_PROPERTIES {
         // SAFETY: as in `header`, and `&mut self` guarantees exclusive access.
         unsafe { &mut *self.buf.as_mut_ptr().cast::<EVENT_TRACE_PROPERTIES>() }
-    }
-
-    /// The UTF-16 region starting `byte_offset` bytes into the buffer.
-    fn tail_mut(&mut self, byte_offset: usize) -> &mut [u16] {
-        let words = self.buf.len() * 4;
-        // SAFETY: u16 has weaker alignment than u64 and the slice covers exactly the buffer's bytes.
-        let all = unsafe { std::slice::from_raw_parts_mut(self.buf.as_mut_ptr().cast::<u16>(), words) };
-        &mut all[byte_offset / 2..]
     }
 
     fn as_mut_ptr(&mut self) -> *mut EVENT_TRACE_PROPERTIES {
@@ -297,18 +271,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn properties_layout_leaves_room_for_names() {
-        let p = Properties::new("autogamma", Some(Path::new(r"C:\t\x.etl")));
+    fn properties_layout_leaves_room_for_the_name() {
+        let p = Properties::new("autogamma");
         let h = p.header();
         assert_eq!(h.LoggerNameOffset as usize, Properties::HEADER);
-        assert_eq!(h.LogFileNameOffset as usize, Properties::HEADER + 2 * 10);
-        assert!(h.Wnode.BufferSize as usize >= Properties::HEADER + 2 * (10 + 11));
+        assert!(h.Wnode.BufferSize as usize >= Properties::HEADER + 2 * 10);
         assert!(p.buf.len() * 8 >= h.Wnode.BufferSize as usize);
     }
 
     #[test]
     fn realtime_config_uses_millisecond_flush() {
-        let mut p = Properties::new("x", None);
+        let mut p = Properties::new("x");
         p.configure(&SessionConfig::realtime("x"), true);
         let h = p.header();
         assert_eq!(h.LogFileMode, EVENT_TRACE_REAL_TIME_MODE | EVENT_TRACE_USE_MS_FLUSH_TIMER);

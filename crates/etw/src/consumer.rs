@@ -1,6 +1,5 @@
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
@@ -80,7 +79,7 @@ impl Consumer {
             qpc_frequency: qpc_frequency(),
             attached: attached.clone(),
             failed: false,
-            on_failure: Some(Arc::clone(&on_failure)),
+            on_failure: Arc::clone(&on_failure),
         }));
         let mut logfile = EVENT_TRACE_LOGFILEW {
             LoggerName: PWSTR(name.as_ptr().cast_mut()),
@@ -132,32 +131,6 @@ impl Consumer {
         }
     }
 
-    /// Replays an `.etl` file synchronously, returning once every event was delivered.
-    pub fn replay_file<F>(path: &Path, callback: F) -> Result<(), EtwError>
-    where
-        F: FnMut(&EventRecord<'_>),
-    {
-        let file = wide(&path.to_string_lossy());
-        let mut ctx =
-            Context { callback, qpc_frequency: 1, attached: Arc::default(), failed: false, on_failure: None };
-        let mut logfile = EVENT_TRACE_LOGFILEW {
-            LogFileName: PWSTR(file.as_ptr().cast_mut()),
-            Context: (&raw mut ctx).cast(),
-            ..Default::default()
-        };
-        logfile.Anonymous1.ProcessTraceMode =
-            PROCESS_TRACE_MODE_EVENT_RECORD | PROCESS_TRACE_MODE_RAW_TIMESTAMP;
-        logfile.Anonymous2.EventRecordCallback = Some(on_event::<F>);
-        let handle = open(&mut logfile)?;
-        // The session that wrote the file stamped events with QPC; its frequency is in the header.
-        ctx.qpc_frequency = u64::try_from(logfile.LogfileHeader.PerfFreq).unwrap_or(0).max(1);
-        // SAFETY: `handle` is valid; `ctx` lives on this stack frame until after ProcessTrace returns.
-        let status = unsafe { ProcessTrace(&[handle], None, None) };
-        // SAFETY: `handle` is valid and processing has finished.
-        let _ = unsafe { CloseTrace(handle) };
-        EtwError::check("ProcessTrace", status)
-    }
-
     /// Waits until the first buffer or event arrives, which proves the consumer is connected (needed
     /// before requesting rundown, or the rundown events could go to a session nobody reads yet).
     #[must_use]
@@ -198,8 +171,7 @@ struct Context<F> {
     qpc_frequency: u64,
     attached: Arc<Latch>,
     failed: bool,
-    /// `None` when replaying a file, where a panic simply ends the replay early.
-    on_failure: Option<OnFailure>,
+    on_failure: OnFailure,
 }
 
 /// Calls `on_failure` without letting a panic in it unwind into ETW.
@@ -236,9 +208,7 @@ unsafe extern "system" fn on_event<F: FnMut(&EventRecord<'_>)>(record: *mut EVEN
             .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
             .unwrap_or("<non-string panic>");
         tracing::error!("ETW callback panicked; dropping further events: {message}");
-        if let Some(on_failure) = &ctx.on_failure {
-            report(on_failure, ConsumerFailure::Panicked(message.to_owned()));
-        }
+        report(&ctx.on_failure, ConsumerFailure::Panicked(message.to_owned()));
     }
 }
 

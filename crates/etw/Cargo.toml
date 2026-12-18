@@ -1,6 +1,6 @@
 [package]
 name = "autogamma-etw"
-description = "Minimal real-time and file ETW consumer for the providers autogamma uses."
+description = "Minimal real-time ETW consumer for the providers autogamma uses."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
