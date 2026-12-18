@@ -15,7 +15,7 @@ mod session;
 
 pub use clock::now;
 use clock::qpc_frequency;
-pub use consumer::{Consumer, ConsumerFailure};
+pub use consumer::Consumer;
 pub use error::EtwError;
 pub use event::EventRecord;
 pub use session::{Session, SessionStats};

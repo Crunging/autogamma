@@ -15,7 +15,7 @@ use autogamma_core::decode::{Decoded, Provider, RawEvent, VideoEvent, decode};
 use autogamma_core::protocol::{Health, ServerMessage};
 use autogamma_core::video::VideoDecoders;
 use autogamma_core::{MonoTime, Observation, PresentationState, Stamped};
-use autogamma_etw::{Consumer, ConsumerFailure, EtwError, EventRecord, Session};
+use autogamma_etw::{Consumer, EtwError, EventRecord, Session};
 
 /// Session name used by the service.
 pub const SERVICE_SESSION: &str = "autogamma";
@@ -184,12 +184,9 @@ impl Pump {
     /// Starts session `name`, enables the providers, attaches a consumer, and requests a rundown of
     /// swapchains that already exist. Needs administrator rights (or Performance Log Users).
     ///
-    /// `on_failure` hears if events stop flowing while the pump runs (see [`Consumer::realtime`]).
+    /// `on_failure` hears why, if events stop flowing while the pump runs (see [`Consumer::realtime`]).
     /// The hub then holds stale state while its health messages carry on, so the owner should stop.
-    pub fn start(
-        name: &str,
-        on_failure: impl Fn(ConsumerFailure) + Send + Sync + 'static,
-    ) -> Result<Self, EtwError> {
+    pub fn start(name: &str, on_failure: impl Fn(String) + Send + Sync + 'static) -> Result<Self, EtwError> {
         let session = Arc::new(Session::start(name)?);
         // Process lifetimes first, so a recycled PID's start is seen before its new swapchains.
         for provider in [Provider::KernelProcess, Provider::DwmCore, Provider::Dxgi, Provider::Direct3D11] {

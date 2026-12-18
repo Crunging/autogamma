@@ -8,7 +8,6 @@ use std::ffi::OsString;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use autogamma_etw::ConsumerFailure;
 use windows_service::service::{
     ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState, ServiceStatus, ServiceType,
 };
@@ -62,8 +61,8 @@ fn run_service() -> anyhow::Result<()> {
     let status = service_control_handler::register(SERVICE_NAME, handler)?;
     report(status, ServiceState::StartPending, 0, Duration::from_secs(15))?;
 
-    let on_failure = move |failure: ConsumerFailure| {
-        let _ = failed_tx.send(Stop::DetectorFailed(failure.to_string()));
+    let on_failure = move |reason| {
+        let _ = failed_tx.send(Stop::DetectorFailed(reason));
     };
     let started = Pump::start(SERVICE_SESSION, on_failure)
         .map_err(anyhow::Error::from)

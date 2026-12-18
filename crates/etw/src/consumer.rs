@@ -20,29 +20,8 @@ const INVALID_PROCESSTRACE_HANDLE: u64 = u64::MAX;
 /// `CloseTrace` while `ProcessTrace` is still draining buffers.
 const ERROR_CTX_CLOSE_PENDING: WIN32_ERROR = WIN32_ERROR(7007);
 
-/// Why a real-time consumer stopped delivering events before it was closed.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ConsumerFailure {
-    /// `ProcessTrace` returned: the session was stopped from outside, or broke.
-    Ended(WIN32_ERROR),
-    /// The callback panicked. Every later event is dropped.
-    Panicked(String),
-}
-
-impl fmt::Display for ConsumerFailure {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Ended(status) if *status == ERROR_SUCCESS => f.write_str("event processing ended"),
-            Self::Ended(status) => {
-                write!(f, "event processing ended: {}", windows::core::Error::from(*status))
-            }
-            Self::Panicked(message) => write!(f, "event callback panicked: {message}"),
-        }
-    }
-}
-
-/// Called once, on the consumer thread, when a consumer fails.
-type OnFailure = Arc<dyn Fn(ConsumerFailure) + Send + Sync>;
+/// Called once, on the consumer thread, with the reason a consumer failed.
+type OnFailure = Arc<dyn Fn(String) + Send + Sync>;
 
 /// A real-time consumer delivering events on its own thread. Closed on drop.
 pub struct Consumer {
@@ -62,13 +41,13 @@ impl fmt::Debug for Consumer {
 impl Consumer {
     /// Attaches to the running real-time session `session` and calls `callback` for every event.
     ///
-    /// `on_failure` hears, once, if events stop flowing before the consumer is dropped: the
+    /// `on_failure` hears, once, why events stopped flowing before the consumer was dropped: the
     /// session ended under it, or `callback` panicked. A panicking callback is caught (unwinding
     /// into ETW would abort the process); the consumer then drops all further events.
     pub fn realtime<F, G>(session: &str, callback: F, on_failure: G) -> Result<Self, EtwError>
     where
         F: FnMut(&EventRecord<'_>) + Send + 'static,
-        G: Fn(ConsumerFailure) + Send + Sync + 'static,
+        G: Fn(String) + Send + Sync + 'static,
     {
         let attached = Arc::new(Latch::default());
         let closing = Arc::new(AtomicBool::new(false));
@@ -111,11 +90,17 @@ impl Consumer {
             if closed.load(Ordering::Acquire) {
                 return;
             }
-            tracing::error!(
-                "ProcessTrace returned while still in use: {}",
-                windows::core::Error::from(status)
+            // The session was stopped from outside, or broke.
+            let error = windows::core::Error::from(status);
+            tracing::error!("ProcessTrace returned while still in use: {error}");
+            report(
+                &on_failure,
+                if status == ERROR_SUCCESS {
+                    "event processing ended".to_owned()
+                } else {
+                    format!("event processing ended: {error}")
+                },
             );
-            report(&on_failure, ConsumerFailure::Ended(status));
         });
         match spawned {
             Ok(thread) => Ok(Self { handle, thread: Some(thread), attached, closing }),
@@ -173,8 +158,8 @@ struct Context<F> {
 }
 
 /// Calls `on_failure` without letting a panic in it unwind into ETW.
-fn report(on_failure: &OnFailure, failure: ConsumerFailure) {
-    if catch_unwind(AssertUnwindSafe(|| on_failure(failure))).is_err() {
+fn report(on_failure: &OnFailure, reason: String) {
+    if catch_unwind(AssertUnwindSafe(|| on_failure(reason))).is_err() {
         tracing::error!("ETW consumer failure handler panicked");
     }
 }
@@ -206,7 +191,7 @@ unsafe extern "system" fn on_event<F: FnMut(&EventRecord<'_>)>(record: *mut EVEN
             .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
             .unwrap_or("<non-string panic>");
         tracing::error!("ETW callback panicked; dropping further events: {message}");
-        report(&ctx.on_failure, ConsumerFailure::Panicked(message.to_owned()));
+        report(&ctx.on_failure, format!("event callback panicked: {message}"));
     }
 }
 
