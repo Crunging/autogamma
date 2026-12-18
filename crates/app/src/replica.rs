@@ -16,7 +16,8 @@ use crate::pump::SURFACE_MAX_AGE;
 #[derive(Debug, Default)]
 pub struct Replica {
     state: PresentationState,
-    /// Starts empty with each snapshot: a paused HDR video counts again once it plays.
+    /// Kept into each snapshot only for the processes whose HDR page is still there
+    /// ([`VideoActivity::carry_over`]): a paused HDR video decodes nothing that would say so again.
     video: VideoActivity,
     synced: bool,
     /// See [`Self::snapshots`].
@@ -34,8 +35,8 @@ impl Replica {
         match message {
             ServerMessage::Hello { .. } | ServerMessage::Health(_) => false,
             ServerMessage::Snapshot(state) => {
+                self.video.carry_over(&self.state, &state);
                 self.state = *state;
-                self.video = VideoActivity::new();
                 self.synced = true;
                 self.snapshots += 1;
                 let unowned: Vec<Hwnd> =
@@ -69,9 +70,10 @@ impl Replica {
         self.video.prune(now);
     }
 
-    /// Forgets everything but [`Self::snapshots`], e.g. when the connection to the service drops.
+    /// Marks the replica out of sync, e.g. when the connection to the service drops. What it knew stays
+    /// until the next snapshot replaces the state, which keeps only the video evidence that still applies.
     pub fn reset(&mut self) {
-        *self = Self { snapshots: self.snapshots, ..Self::default() };
+        self.synced = false;
     }
 
     /// How many snapshots have replaced the state, counted across resets: a reader that sees the count
@@ -181,7 +183,7 @@ mod tests {
     }
 
     #[test]
-    fn hdr_video_starting_is_worth_a_tick_and_a_snapshot_forgets_it() {
+    fn hdr_video_starting_is_worth_a_tick_and_lasts_into_a_snapshot_only_with_its_page() {
         let key = SwapChainKey::new(20, 0xA);
         let desc = SwapChainDesc { format: Format::R16G16B16A16_FLOAT, ..SwapChainDesc::UNKNOWN };
         let page = ServerMessage::Event(Stamped::new(
@@ -200,6 +202,11 @@ mod tests {
         let later = T + Duration::from_secs(600);
         assert!(replica.video().shows_hdr_video(Pid(20), later), "paused, the page still there");
         replica.prune(later, |_| true);
+        assert!(replica.video().shows_hdr_video(Pid(20), later));
+        // The link drops and comes back to a snapshot with the same page, then to one without it.
+        let same = replica.state().clone();
+        replica.reset();
+        replica.apply(ServerMessage::Snapshot(Box::new(same)), |_| None);
         assert!(replica.video().shows_hdr_video(Pid(20), later));
         replica.apply(ServerMessage::Snapshot(Box::default()), |_| None);
         assert!(replica.video().process(Pid(20)).is_none());
