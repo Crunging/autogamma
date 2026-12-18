@@ -10,7 +10,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use autogamma_core::compact::{Compactor, CompactorConfig};
+use autogamma_core::compact::Compactor;
 use autogamma_core::decode::{Decoded, Provider, RawEvent, VideoEvent, decode};
 use autogamma_core::protocol::{Health, ServerMessage};
 use autogamma_core::video::VideoDecoders;
@@ -56,7 +56,7 @@ impl Default for Hub {
         Self {
             inner: Mutex::new(HubInner {
                 state: PresentationState::new(),
-                compactor: Compactor::new(CompactorConfig::default()),
+                compactor: Compactor::new(),
                 video: VideoDecoders::new(),
                 subscribers: Vec::new(),
                 health: Health::default(),

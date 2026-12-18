@@ -112,7 +112,7 @@ pub const PRUNE_INTERVAL: Duration = Duration::from_secs(5);
 
 #[cfg(test)]
 mod tests {
-    use autogamma_core::compact::{Compactor, CompactorConfig};
+    use autogamma_core::compact::Compactor;
     use autogamma_core::video::{VideoDecoded, VideoDepth};
     use autogamma_core::{Format, Stamped, SurfaceLuid, SwapChainDesc, SwapChainKey};
 
@@ -156,8 +156,7 @@ mod tests {
     /// returns when the replica asked for a tick.
     fn ticks_for_presents(times: impl IntoIterator<Item = MonoTime>) -> Vec<MonoTime> {
         let key = SwapChainKey::new(10, 0xA);
-        let (mut service, mut compactor) =
-            (PresentationState::new(), Compactor::new(CompactorConfig::default()));
+        let (mut service, mut compactor) = (PresentationState::new(), Compactor::new());
         let mut replica = Replica::new();
         replica.apply(ServerMessage::Snapshot(Box::default()), |_| None);
         times
