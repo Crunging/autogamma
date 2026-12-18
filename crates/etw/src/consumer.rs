@@ -1,4 +1,3 @@
-use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -24,18 +23,13 @@ const ERROR_CTX_CLOSE_PENDING: WIN32_ERROR = WIN32_ERROR(7007);
 type OnFailure = Arc<dyn Fn(String) + Send + Sync>;
 
 /// A real-time consumer delivering events on its own thread. Closed on drop.
+#[derive(Debug)]
 pub struct Consumer {
     handle: PROCESSTRACE_HANDLE,
     thread: Option<JoinHandle<()>>,
     attached: Arc<Latch>,
     /// Set before closing, so the consumer thread can tell its own shutdown from a failure.
     closing: Arc<AtomicBool>,
-}
-
-impl fmt::Debug for Consumer {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Consumer").field("handle", &self.handle.Value).finish_non_exhaustive()
-    }
 }
 
 impl Consumer {
