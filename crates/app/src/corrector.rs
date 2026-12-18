@@ -28,19 +28,9 @@ impl Corrector {
         self.target = target;
     }
 
-    #[must_use]
-    pub const fn target(&self) -> GammaTarget {
-        self.target
-    }
-
-    /// The ramp `On` means for `display`, at its current SDR white level.
-    #[must_use]
-    pub fn ramp_for(&self, display: &Display) -> GammaRamp {
-        GammaRamp::hdr_correction(self.target, display.sdr_white_nits, self.envelope)
-    }
-
     pub fn apply(&mut self, display: &Display, correction: Correction) -> Result<(), RampError> {
-        let ramp = (correction == Correction::On).then(|| self.ramp_for(display));
+        let ramp = (correction == Correction::On)
+            .then(|| GammaRamp::hdr_correction(self.target, display.sdr_white_nits, self.envelope));
         self.gamma.set(display, ramp.as_ref())
     }
 
