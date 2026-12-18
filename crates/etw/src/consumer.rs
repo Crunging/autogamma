@@ -13,7 +13,7 @@ use windows::Win32::System::Diagnostics::Etw::{
 use windows::core::PWSTR;
 
 use crate::session::wide;
-use crate::{EtwError, EventRecord, qpc_frequency};
+use crate::{EtwError, EventRecord};
 
 /// `(TRACEHANDLE)INVALID_HANDLE_VALUE`, what `OpenTraceW` returns on failure in 64-bit processes.
 const INVALID_PROCESSTRACE_HANDLE: u64 = u64::MAX;
@@ -76,7 +76,6 @@ impl Consumer {
         let name = wide(session);
         let ctx = Box::into_raw(Box::new(Context {
             callback,
-            qpc_frequency: qpc_frequency(),
             attached: attached.clone(),
             failed: false,
             on_failure: Arc::clone(&on_failure),
@@ -168,7 +167,6 @@ fn open(logfile: &mut EVENT_TRACE_LOGFILEW) -> Result<PROCESSTRACE_HANDLE, EtwEr
 
 struct Context<F> {
     callback: F,
-    qpc_frequency: u64,
     attached: Arc<Latch>,
     failed: bool,
     on_failure: OnFailure,
@@ -199,7 +197,7 @@ unsafe extern "system" fn on_event<F: FnMut(&EventRecord<'_>)>(record: *mut EVEN
         return;
     }
     // SAFETY: the record is the one ETW delivered to this callback.
-    let event = unsafe { EventRecord::from_raw(record, ctx.qpc_frequency) };
+    let event = unsafe { EventRecord::from_raw(record) };
     if let Err(panic) = catch_unwind(AssertUnwindSafe(|| (ctx.callback)(&event))) {
         ctx.failed = true;
         let message = panic

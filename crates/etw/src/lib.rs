@@ -13,7 +13,8 @@ mod error;
 mod event;
 mod session;
 
-pub use clock::{now, qpc_frequency};
+pub use clock::now;
+use clock::qpc_frequency;
 pub use consumer::{Consumer, ConsumerFailure};
 pub use error::EtwError;
 pub use event::EventRecord;

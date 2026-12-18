@@ -65,31 +65,17 @@ impl Session {
         }
     }
 
-    /// Stops a session by name (no handle needed), returning its final counters.
-    pub fn stop_by_name(name: &str) -> Result<SessionStats, EtwError> {
+    /// Stops a session by name (no handle needed).
+    fn stop_by_name(name: &str) -> Result<SessionStats, EtwError> {
         control(CONTROLTRACE_HANDLE::default(), Some(name), EVENT_TRACE_CONTROL_STOP)
     }
 
-    #[must_use]
-    pub fn name(&self) -> &str {
-        &self.name
-    }
-
-    /// Enables a provider with its standard subscription.
+    /// Enables a provider with its standard subscription. A non-empty event-ID list is applied as an
+    /// in-provider allow list.
     pub fn enable(&self, provider: Provider) -> Result<(), EtwError> {
         let s = provider.subscription();
-        self.enable_with(provider.guid(), s.level, s.keywords, s.event_ids)
-    }
-
-    /// Enables a provider. A non-empty `event_ids` is applied as an in-provider allow list.
-    pub fn enable_with(
-        &self,
-        provider: u128,
-        level: u8,
-        keywords: u64,
-        event_ids: &[u16],
-    ) -> Result<(), EtwError> {
-        let guid = GUID::from_u128(provider);
+        let (level, keywords, event_ids) = (s.level, s.keywords, s.event_ids);
+        let guid = GUID::from_u128(provider.guid());
         // EVENT_FILTER_EVENT_ID as u16 words: { FilterIn: TRUE, Reserved: 0 }, Count, Events[Count].
         let count = u16::try_from(event_ids.len()).expect("fewer than 65536 event IDs");
         let filter: Vec<u16> = [1, count].into_iter().chain(event_ids.iter().copied()).collect();

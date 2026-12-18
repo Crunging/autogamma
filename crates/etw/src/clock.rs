@@ -5,7 +5,7 @@ use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerforma
 
 /// The QPC frequency in Hz. Fixed at boot, so it is read once.
 #[must_use]
-pub fn qpc_frequency() -> u64 {
+pub(crate) fn qpc_frequency() -> u64 {
     static FREQUENCY: OnceLock<u64> = OnceLock::new();
     *FREQUENCY.get_or_init(|| {
         let mut f = 0i64;

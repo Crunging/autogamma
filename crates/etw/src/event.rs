@@ -4,6 +4,8 @@ use windows::Win32::System::Diagnostics::Etw::{
     EVENT_HEADER_FLAG_32_BIT_HEADER, EVENT_HEADER_FLAG_64_BIT_HEADER, EVENT_RECORD,
 };
 
+use crate::qpc_frequency;
+
 /// A borrowed, safe view of one delivered event. Valid only inside the consumer callback.
 #[derive(Clone, Copy, Debug)]
 pub struct EventRecord<'a> {
@@ -23,7 +25,7 @@ impl<'a> EventRecord<'a> {
     /// # Safety
     /// `record` must be a record ETW delivered to the current callback: its `UserData` points to
     /// `UserDataLength` readable bytes for the lifetime `'a`.
-    pub(crate) unsafe fn from_raw(record: &'a EVENT_RECORD, qpc_frequency: u64) -> Self {
+    pub(crate) unsafe fn from_raw(record: &'a EVENT_RECORD) -> Self {
         let header = &record.EventHeader;
         let len = usize::from(record.UserDataLength);
         let data = if len == 0 || record.UserData.is_null() {
@@ -43,35 +45,9 @@ impl<'a> EventRecord<'a> {
             flags: header.Flags,
             // Raw QPC because the session uses ClientContext = 1 and the consumer
             // PROCESS_TRACE_MODE_RAW_TIMESTAMP.
-            time: MonoTime::from_qpc(header.TimeStamp.unsigned_abs(), qpc_frequency),
+            time: MonoTime::from_qpc(header.TimeStamp.unsigned_abs(), qpc_frequency()),
             data,
         }
-    }
-
-    #[must_use]
-    pub const fn provider_guid(&self) -> u128 {
-        self.provider
-    }
-
-    #[must_use]
-    pub const fn id(&self) -> u16 {
-        self.id
-    }
-
-    #[must_use]
-    pub const fn version(&self) -> u8 {
-        self.version
-    }
-
-    /// Process that logged the event (event header, not a process query).
-    #[must_use]
-    pub const fn pid(&self) -> Pid {
-        Pid(self.pid)
-    }
-
-    #[must_use]
-    pub const fn tid(&self) -> u32 {
-        self.tid
     }
 
     #[must_use]
@@ -79,14 +55,8 @@ impl<'a> EventRecord<'a> {
         self.time
     }
 
-    #[must_use]
-    pub const fn data(&self) -> &'a [u8] {
-        self.data
-    }
-
     /// Pointer width of the logging process.
-    #[must_use]
-    pub fn pointer_size(&self) -> PointerSize {
+    fn pointer_size(&self) -> PointerSize {
         let flags = u32::from(self.flags);
         if flags & EVENT_HEADER_FLAG_32_BIT_HEADER != 0 {
             PointerSize::Four
@@ -106,7 +76,8 @@ impl<'a> EventRecord<'a> {
             version: self.version,
             task: self.task,
             opcode: self.opcode,
-            pid: self.pid(),
+            // The process that logged the event, from the event header, not a process query.
+            pid: Pid(self.pid),
             tid: self.tid,
             pointer_size: self.pointer_size(),
             data: self.data,
