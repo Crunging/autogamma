@@ -34,8 +34,7 @@ pub fn window_owner(hwnd: Hwnd) -> Option<Pid> {
 }
 
 /// The top-level window containing `hwnd`.
-#[must_use]
-pub fn window_root(hwnd: Hwnd) -> Option<Hwnd> {
+fn window_root(hwnd: Hwnd) -> Option<Hwnd> {
     // SAFETY: GetAncestor validates the handle.
     let root = unsafe { GetAncestor(to_hwnd(hwnd), GA_ROOT) };
     (!root.is_invalid()).then(|| from_hwnd(root))
@@ -77,19 +76,6 @@ pub fn monitor_of(hwnd: Hwnd) -> Option<HMONITOR> {
     (!monitor.is_invalid()).then_some(monitor)
 }
 
-/// The size of the window's client area in physical pixels, as swapchain sizes are: both executables
-/// are per-monitor DPI aware by their manifest (`app.manifest`), where a DPI-unaware process would get
-/// the size scaled to 96 DPI. `None` if the window is gone or has no client area (minimized).
-#[must_use]
-pub fn client_size(hwnd: Hwnd) -> Option<(u32, u32)> {
-    let mut rect = RECT::default();
-    // SAFETY: GetClientRect validates the handle and writes only to `rect`.
-    unsafe { GetClientRect(to_hwnd(hwnd), &raw mut rect) }.ok()?;
-    let width = u32::try_from(rect.right - rect.left).ok()?;
-    let height = u32::try_from(rect.bottom - rect.top).ok()?;
-    (width > 0 && height > 0).then_some((width, height))
-}
-
 fn is_cloaked(hwnd: HWND) -> bool {
     let mut cloaked = 0u32;
     // SAFETY: DWMWA_CLOAKED writes a DWORD into `cloaked`, whose size we pass.
@@ -113,8 +99,7 @@ pub fn foreground_window() -> Option<Hwnd> {
 /// Shell surfaces that take focus without being "what you are looking at": Start, search, Alt-Tab, the
 /// taskbar, the desktop, notification and quick-settings flyouts, menus. Focusing one must not hand a
 /// display to it, or opening Start over a paused HDR game would flip the correction on.
-#[must_use]
-pub fn is_shell_transient(class: &str, exe: Option<&str>) -> bool {
+fn is_shell_transient(class: &str, exe: Option<&str>) -> bool {
     const CLASSES: &[&str] = &[
         "Shell_TrayWnd",
         "Shell_SecondaryTrayWnd",
@@ -146,14 +131,14 @@ pub fn is_shell_transient(class: &str, exe: Option<&str>) -> bool {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Process {
-    pub parent: Pid,
-    pub exe: Box<str>,
+struct Process {
+    parent: Pid,
+    exe: Box<str>,
 }
 
 /// A cached Toolhelp process list: executable names and parents without opening any process.
 #[derive(Debug, Default)]
-pub struct ProcessTable {
+struct ProcessTable {
     entries: HashMap<Pid, Process>,
     taken: Option<Instant>,
 }
@@ -164,7 +149,7 @@ impl ProcessTable {
     /// A miss refreshes the table, but at most this often (a dead PID must not cause a snapshot storm).
     const MISS_INTERVAL: Duration = Duration::from_millis(250);
 
-    pub fn refresh(&mut self) -> windows::core::Result<()> {
+    fn refresh(&mut self) -> windows::core::Result<()> {
         // SAFETY: no preconditions.
         let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }?;
         // SAFETY: the snapshot handle is ours to close.
@@ -185,8 +170,7 @@ impl ProcessTable {
         Ok(())
     }
 
-    #[must_use]
-    pub fn get(&mut self, pid: Pid) -> Option<&Process> {
+    fn get(&mut self, pid: Pid) -> Option<&Process> {
         let age = self.taken.map_or(Duration::MAX, |t| t.elapsed());
         if (age > Self::MAX_AGE || (!self.entries.contains_key(&pid) && age > Self::MISS_INTERVAL))
             && let Err(e) = self.refresh()
@@ -196,8 +180,7 @@ impl ProcessTable {
         self.entries.get(&pid)
     }
 
-    #[must_use]
-    pub fn children_of(&mut self, pid: Pid) -> Vec<Pid> {
+    fn children_of(&mut self, pid: Pid) -> Vec<Pid> {
         if self.get(pid).is_none() {
             return Vec::new();
         }
@@ -205,7 +188,7 @@ impl ProcessTable {
     }
 
     /// Every running process whose executable is `exe` (case-insensitive), from a fresh snapshot.
-    pub fn named(&mut self, exe: &str) -> windows::core::Result<Vec<Pid>> {
+    fn named(&mut self, exe: &str) -> windows::core::Result<Vec<Pid>> {
         self.refresh()?;
         Ok(self
             .entries
@@ -278,8 +261,17 @@ impl Desktop for Win32Desktop {
         self.processes.borrow_mut().children_of(pid)
     }
 
+    /// The size of the window's client area in physical pixels, as swapchain sizes are: both
+    /// executables are per-monitor DPI aware by their manifest (`app.manifest`), where a DPI-unaware
+    /// process would get the size scaled to 96 DPI. `None` if the window is gone or has no client area
+    /// (minimized).
     fn client_size(&self, hwnd: Hwnd) -> Option<(u32, u32)> {
-        client_size(hwnd)
+        let mut rect = RECT::default();
+        // SAFETY: GetClientRect validates the handle and writes only to `rect`.
+        unsafe { GetClientRect(to_hwnd(hwnd), &raw mut rect) }.ok()?;
+        let width = u32::try_from(rect.right - rect.left).ok()?;
+        let height = u32::try_from(rect.bottom - rect.top).ok()?;
+        (width > 0 && height > 0).then_some((width, height))
     }
 
     fn windows_of(&self, pid: Pid) -> Vec<Hwnd> {

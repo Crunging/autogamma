@@ -1,14 +1,10 @@
-use std::path::{Path, PathBuf};
-use std::time::Duration;
-
 use autogamma_core::decode::Provider;
-use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_INVALID_PARAMETER, ERROR_SUCCESS, WIN32_ERROR};
+use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_SUCCESS, WIN32_ERROR};
 use windows::Win32::System::Diagnostics::Etw::{
     CONTROLTRACE_HANDLE, ControlTraceW, ENABLE_TRACE_PARAMETERS, ENABLE_TRACE_PARAMETERS_VERSION_2,
     EVENT_CONTROL_CODE_CAPTURE_STATE, EVENT_CONTROL_CODE_ENABLE_PROVIDER, EVENT_FILTER_DESCRIPTOR,
     EVENT_FILTER_TYPE_EVENT_ID, EVENT_TRACE_CONTROL, EVENT_TRACE_CONTROL_QUERY, EVENT_TRACE_CONTROL_STOP,
-    EVENT_TRACE_FILE_MODE_SEQUENTIAL, EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE, EnableTraceEx2,
-    StartTraceW, WNODE_FLAG_TRACED_GUID,
+    EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE, EnableTraceEx2, StartTraceW, WNODE_FLAG_TRACED_GUID,
 };
 use windows::core::{GUID, PCWSTR};
 
@@ -18,37 +14,11 @@ use crate::EtwError;
 const EVENT_TRACE_USE_MS_FLUSH_TIMER: u32 = 0x0000_0010;
 /// `Wnode.ClientContext`: stamp events with raw QPC.
 const CLOCK_QPC: u32 = 1;
-
-#[derive(Clone, Debug)]
-pub struct SessionConfig {
-    pub name: String,
-    /// `None` for a real-time session, or the `.etl` file to write.
-    pub log_file: Option<PathBuf>,
-    pub buffer_kb: u32,
-    pub min_buffers: u32,
-    pub max_buffers: u32,
-    /// How often partly filled buffers are flushed: the floor on delivery latency for quiet providers.
-    pub flush: Duration,
-}
-
-impl SessionConfig {
-    #[must_use]
-    pub fn realtime(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            log_file: None,
-            buffer_kb: 64,
-            min_buffers: 4,
-            max_buffers: 64,
-            flush: Duration::from_millis(100),
-        }
-    }
-
-    #[must_use]
-    pub fn file(name: impl Into<String>, path: impl Into<PathBuf>) -> Self {
-        Self { log_file: Some(path.into()), ..Self::realtime(name) }
-    }
-}
+const BUFFER_KB: u32 = 64;
+const MIN_BUFFERS: u32 = 4;
+const MAX_BUFFERS: u32 = 64;
+/// How often partly filled buffers are flushed: the floor on delivery latency for quiet providers.
+const FLUSH_MS: u32 = 100;
 
 /// Counters ETW keeps for a session.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -68,59 +38,44 @@ pub struct Session {
 }
 
 impl Session {
-    /// Starts the session, replacing a stale one with the same name (left behind by a crash).
-    pub fn start(cfg: &SessionConfig) -> Result<Self, EtwError> {
-        let mut ms_flush = true;
+    /// Starts a real-time session `name`, replacing a stale one with the same name (left behind by a
+    /// crash).
+    pub fn start(name: &str) -> Result<Self, EtwError> {
         let mut replaced = false;
         loop {
-            let mut props = Properties::new(&cfg.name, cfg.log_file.as_deref());
-            props.configure(cfg, ms_flush);
+            let mut props = Properties::new(name);
             let mut handle = CONTROLTRACE_HANDLE::default();
-            let name = wide(&cfg.name);
-            // SAFETY: `handle` is a valid out pointer, `name` is NUL-terminated, and `props` is a
-            // correctly sized EVENT_TRACE_PROPERTIES buffer with room for the session and file names.
-            let status = unsafe { StartTraceW(&raw mut handle, PCWSTR(name.as_ptr()), props.as_mut_ptr()) };
+            let wide_name = wide(name);
+            // SAFETY: `handle` is a valid out pointer, `wide_name` is NUL-terminated, and `props` is a
+            // correctly sized EVENT_TRACE_PROPERTIES buffer with room for the session name.
+            let status =
+                unsafe { StartTraceW(&raw mut handle, PCWSTR(wide_name.as_ptr()), props.as_mut_ptr()) };
             match status {
                 ERROR_SUCCESS => {
-                    tracing::debug!(name = cfg.name, ms_flush, "ETW session started");
-                    return Ok(Self { handle, name: cfg.name.clone(), running: true });
+                    tracing::debug!(name, "ETW session started");
+                    return Ok(Self { handle, name: name.to_owned(), running: true });
                 }
                 ERROR_ALREADY_EXISTS if !replaced => {
-                    tracing::info!(name = cfg.name, "stopping stale ETW session");
+                    tracing::info!(name, "stopping stale ETW session");
                     replaced = true;
-                    Self::stop_by_name(&cfg.name)?;
+                    Self::stop_by_name(name)?;
                 }
-                ERROR_INVALID_PARAMETER if ms_flush => ms_flush = false,
                 other => return Err(EtwError::from_status("StartTraceW", other)),
             }
         }
     }
 
-    /// Stops a session by name (no handle needed), returning its final counters.
-    pub fn stop_by_name(name: &str) -> Result<SessionStats, EtwError> {
+    /// Stops a session by name (no handle needed).
+    fn stop_by_name(name: &str) -> Result<SessionStats, EtwError> {
         control(CONTROLTRACE_HANDLE::default(), Some(name), EVENT_TRACE_CONTROL_STOP)
     }
 
-    #[must_use]
-    pub fn name(&self) -> &str {
-        &self.name
-    }
-
-    /// Enables a provider with its standard subscription.
+    /// Enables a provider with its standard subscription. A non-empty event-ID list is applied as an
+    /// in-provider allow list.
     pub fn enable(&self, provider: Provider) -> Result<(), EtwError> {
         let s = provider.subscription();
-        self.enable_with(provider.guid(), s.level, s.keywords, s.event_ids)
-    }
-
-    /// Enables a provider. A non-empty `event_ids` is applied as an in-provider allow list.
-    pub fn enable_with(
-        &self,
-        provider: u128,
-        level: u8,
-        keywords: u64,
-        event_ids: &[u16],
-    ) -> Result<(), EtwError> {
-        let guid = GUID::from_u128(provider);
+        let (level, keywords, event_ids) = (s.level, s.keywords, s.event_ids);
+        let guid = GUID::from_u128(provider.guid());
         // EVENT_FILTER_EVENT_ID as u16 words: { FilterIn: TRUE, Reserved: 0 }, Count, Events[Count].
         let count = u16::try_from(event_ids.len()).expect("fewer than 65536 event IDs");
         let filter: Vec<u16> = [1, count].into_iter().chain(event_ids.iter().copied()).collect();
@@ -213,14 +168,16 @@ struct Properties {
 impl Properties {
     const HEADER: usize = size_of::<EVENT_TRACE_PROPERTIES>();
 
-    fn new(name: &str, log_file: Option<&Path>) -> Self {
-        let file = log_file.map(|p| wide(&p.to_string_lossy()));
-        let mut props =
-            Self::with_capacity(name.encode_utf16().count() + 1, file.as_ref().map_or(0, Vec::len));
-        if let Some(file) = file {
-            let offset = props.header().LogFileNameOffset as usize;
-            props.tail_mut(offset)[..file.len()].copy_from_slice(&file);
-        }
+    /// The properties of real-time session `name`.
+    fn new(name: &str) -> Self {
+        let mut props = Self::with_capacity(name.encode_utf16().count() + 1, 0);
+        let h = props.header_mut();
+        h.Wnode.ClientContext = CLOCK_QPC;
+        h.BufferSize = BUFFER_KB;
+        h.MinimumBuffers = MIN_BUFFERS;
+        h.MaximumBuffers = MAX_BUFFERS;
+        h.LogFileMode = EVENT_TRACE_REAL_TIME_MODE | EVENT_TRACE_USE_MS_FLUSH_TIMER;
+        h.FlushTimer = FLUSH_MS;
         props
     }
 
@@ -238,22 +195,6 @@ impl Properties {
         props
     }
 
-    fn configure(&mut self, cfg: &SessionConfig, ms_flush: bool) {
-        let is_file = cfg.log_file.is_some();
-        let h = self.header_mut();
-        h.Wnode.ClientContext = CLOCK_QPC;
-        h.BufferSize = cfg.buffer_kb;
-        h.MinimumBuffers = cfg.min_buffers;
-        h.MaximumBuffers = cfg.max_buffers;
-        h.LogFileMode = if is_file { EVENT_TRACE_FILE_MODE_SEQUENTIAL } else { EVENT_TRACE_REAL_TIME_MODE };
-        if ms_flush {
-            h.LogFileMode |= EVENT_TRACE_USE_MS_FLUSH_TIMER;
-            h.FlushTimer = u32::try_from(cfg.flush.as_millis()).unwrap_or(u32::MAX).max(1);
-        } else {
-            h.FlushTimer = u32::try_from(cfg.flush.as_secs()).unwrap_or(u32::MAX).max(1);
-        }
-    }
-
     fn header(&self) -> &EVENT_TRACE_PROPERTIES {
         // SAFETY: the buffer is at least HEADER bytes, 8-byte aligned (as the struct requires), and the
         // struct is plain old data for which any bit pattern, including all zeros, is valid.
@@ -263,14 +204,6 @@ impl Properties {
     fn header_mut(&mut self) -> &mut EVENT_TRACE_PROPERTIES {
         // SAFETY: as in `header`, and `&mut self` guarantees exclusive access.
         unsafe { &mut *self.buf.as_mut_ptr().cast::<EVENT_TRACE_PROPERTIES>() }
-    }
-
-    /// The UTF-16 region starting `byte_offset` bytes into the buffer.
-    fn tail_mut(&mut self, byte_offset: usize) -> &mut [u16] {
-        let words = self.buf.len() * 4;
-        // SAFETY: u16 has weaker alignment than u64 and the slice covers exactly the buffer's bytes.
-        let all = unsafe { std::slice::from_raw_parts_mut(self.buf.as_mut_ptr().cast::<u16>(), words) };
-        &mut all[byte_offset / 2..]
     }
 
     fn as_mut_ptr(&mut self) -> *mut EVENT_TRACE_PROPERTIES {
@@ -297,19 +230,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn properties_layout_leaves_room_for_names() {
-        let p = Properties::new("autogamma", Some(Path::new(r"C:\t\x.etl")));
+    fn properties_layout_leaves_room_for_the_name() {
+        let p = Properties::new("autogamma");
         let h = p.header();
         assert_eq!(h.LoggerNameOffset as usize, Properties::HEADER);
-        assert_eq!(h.LogFileNameOffset as usize, Properties::HEADER + 2 * 10);
-        assert!(h.Wnode.BufferSize as usize >= Properties::HEADER + 2 * (10 + 11));
+        assert!(h.Wnode.BufferSize as usize >= Properties::HEADER + 2 * 10);
         assert!(p.buf.len() * 8 >= h.Wnode.BufferSize as usize);
     }
 
     #[test]
     fn realtime_config_uses_millisecond_flush() {
-        let mut p = Properties::new("x", None);
-        p.configure(&SessionConfig::realtime("x"), true);
+        let p = Properties::new("x");
         let h = p.header();
         assert_eq!(h.LogFileMode, EVENT_TRACE_REAL_TIME_MODE | EVENT_TRACE_USE_MS_FLUSH_TIMER);
         assert_eq!(h.FlushTimer, 100);

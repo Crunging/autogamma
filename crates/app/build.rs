@@ -35,9 +35,6 @@ const LANGUAGE: u16 = 0x0409;
 const CODE_PAGE: u16 = 1200;
 const STRING_TABLE: &str = "040904B0";
 
-/// A version whose crate version has a pre-release part (`0.3.0-beta.1`).
-const VS_FF_PRERELEASE: u32 = 0x2;
-
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/tray/icon.rs");
@@ -151,15 +148,12 @@ fn version_info(bin: &str) -> Vec<u8> {
     };
     let high = part("CARGO_PKG_VERSION_MAJOR") << 16 | part("CARGO_PKG_VERSION_MINOR");
     let low = part("CARGO_PKG_VERSION_PATCH") << 16;
-    let prerelease = env::var("CARGO_PKG_VERSION_PRE").is_ok_and(|pre| !pre.is_empty());
-    let flags = if prerelease { VS_FF_PRERELEASE } else { 0 };
     // VS_FIXEDFILEINFO: signature, structure version 1.0, file and product version, which flags are
-    // valid and which are set, VOS_NT_WINDOWS32, VFT_APP, no subtype and no date.
-    let fixed: Vec<u8> =
-        [0xFEEF_04BD, 0x0001_0000, high, low, high, low, 0x3F, flags, 0x0004_0004, 1, 0, 0, 0]
-            .into_iter()
-            .flat_map(u32::to_le_bytes)
-            .collect();
+    // valid and which are set (none), VOS_NT_WINDOWS32, VFT_APP, no subtype and no date.
+    let fixed: Vec<u8> = [0xFEEF_04BD, 0x0001_0000, high, low, high, low, 0x3F, 0, 0x0004_0004, 1, 0, 0, 0]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
     let file_name = format!("{bin}.exe");
     let strings = [
         ("FileDescription", "autogamma"),

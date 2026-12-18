@@ -15,7 +15,7 @@ use autogamma_core::decode::{Decoded, Provider, RawEvent, VideoEvent, decode};
 use autogamma_core::protocol::{Health, ServerMessage};
 use autogamma_core::video::VideoDecoders;
 use autogamma_core::{MonoTime, Observation, PresentationState, Stamped};
-use autogamma_etw::{Consumer, ConsumerFailure, EtwError, EventRecord, Session, SessionConfig};
+use autogamma_etw::{Consumer, EtwError, EventRecord, Session};
 
 /// Session name used by the service.
 pub const SERVICE_SESSION: &str = "autogamma";
@@ -114,11 +114,6 @@ impl Hub {
         self.lock().health
     }
 
-    #[must_use]
-    pub fn subscriber_count(&self) -> usize {
-        self.lock().subscribers.len()
-    }
-
     fn maintain(&self, now: MonoTime, prune: bool, health: Option<Health>) {
         let mut inner = self.lock();
         inner.compactor.prune(now, Duration::from_secs(60));
@@ -184,13 +179,10 @@ impl Pump {
     /// Starts session `name`, enables the providers, attaches a consumer, and requests a rundown of
     /// swapchains that already exist. Needs administrator rights (or Performance Log Users).
     ///
-    /// `on_failure` hears if events stop flowing while the pump runs (see [`Consumer::realtime`]).
+    /// `on_failure` hears why, if events stop flowing while the pump runs (see [`Consumer::realtime`]).
     /// The hub then holds stale state while its health messages carry on, so the owner should stop.
-    pub fn start(
-        name: &str,
-        on_failure: impl Fn(ConsumerFailure) + Send + Sync + 'static,
-    ) -> Result<Self, EtwError> {
-        let session = Arc::new(Session::start(&SessionConfig::realtime(name))?);
+    pub fn start(name: &str, on_failure: impl Fn(String) + Send + Sync + 'static) -> Result<Self, EtwError> {
+        let session = Arc::new(Session::start(name)?);
         // Process lifetimes first, so a recycled PID's start is seen before its new swapchains.
         for provider in [Provider::KernelProcess, Provider::DwmCore, Provider::Dxgi, Provider::Direct3D11] {
             session.enable(provider)?;
@@ -455,6 +447,6 @@ mod tests {
         let _kept = hub.subscribe();
         hub.lock().ingest(Stamped::new(at(0), Observation::ProcessStarted { pid: Pid(1), parent: Pid(0) }));
         hub.maintain(at(1), false, Some(Health::default()));
-        assert_eq!(hub.subscriber_count(), 1);
+        assert_eq!(hub.lock().subscribers.len(), 1);
     }
 }

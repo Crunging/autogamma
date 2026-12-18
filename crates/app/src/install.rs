@@ -112,7 +112,7 @@ pub fn install() -> anyhow::Result<PathBuf> {
 /// `None`, leaving the files alone, when repairing from the installed copy itself, or when `exe` is the
 /// build already installed (whose CLI then matches).
 fn manual_payload(exe: &Path, target: &Path) -> anyhow::Result<Option<Payload>> {
-    if exe.parent().is_some_and(|dir| same_dir(dir, target)) {
+    if exe.parent().is_some_and(|dir| same_path(dir, target)) {
         return Ok(None);
     }
     let image = read_image(exe)?;
@@ -369,7 +369,8 @@ fn restrict_privileges(service: &windows_service::service::Service) -> anyhow::R
     .context("restricting the service's privileges")
 }
 
-fn same_dir(a: &Path, b: &Path) -> bool {
+/// Whether `a` and `b` are the same existing file or folder.
+pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
     match (a.canonicalize(), b.canonicalize()) {
         (Ok(a), Ok(b)) => a == b,
         _ => false,
