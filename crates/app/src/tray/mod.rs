@@ -570,9 +570,11 @@ impl App {
             // The settings in effect stay, and the icon, tooltip and menu say what is wrong. Whoever
             // just saved the file is also told, once per mistake: not again for a save that leaves it
             // in, and not at startup, where nobody is editing.
+            // A file that cannot be read is tried again at every check, so the log gets one line
+            // per mistake too, not one every two seconds for as long as it lasts.
             Err(e) => {
-                tracing::error!("{e}");
                 if !self.config_error.as_ref().is_some_and(|known| known.same_as(&e)) {
+                    tracing::error!("{e}");
                     let text = format!("{}: {}", e.summary(), e.reason());
                     self.balloon("autogamma settings not applied", &text, true);
                 }
