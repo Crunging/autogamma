@@ -295,7 +295,7 @@ fn brave_video_session_beside_two_more_windows() {
     );
 }
 
-/// The user's own session in Steam's client, whose store pages are Chromium, in a 1930x1187 window. Pages
+/// A recorded session in Steam's client, whose store pages are Chromium, in a 1930x1187 window. Pages
 /// switch between SDR and FP16 for wide color, both corrected, while 8-bit video decodes. RTX Video HDR
 /// makes two videos HDR10: a 306x172 one at 227 s and a 780x438 store trailer at 374 s, 15% of the
 /// window. While an eighth of the window was enough, the trailer took the correction off for 2.2 s.
