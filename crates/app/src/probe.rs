@@ -20,7 +20,7 @@ use windows::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT, SetConsole
 use windows::core::BOOL;
 
 use crate::config::{Config, ConfigFile};
-use crate::controller::{Assessment, Controller, ControllerConfig};
+use crate::controller::{Assessment, Controller};
 use crate::corrector::Corrector;
 use crate::desktop::{Win32Desktop, window_owner};
 use crate::live::LiveEnvironment;
@@ -98,7 +98,7 @@ impl Probe {
             rx,
             desktop: Win32Desktop::new(),
             replica: Replica::new(),
-            controller: Controller::new(ControllerConfig::default()),
+            controller: Controller::default(),
             printed: HashMap::new(),
             started: Instant::now(),
         })

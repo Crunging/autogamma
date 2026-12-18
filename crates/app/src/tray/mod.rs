@@ -68,7 +68,7 @@ use self::setup::{HelperOutcome, HelperTask};
 use self::state::StateFile;
 use self::updates::{UpdateDone, Updates};
 use crate::config::{self, Config, ConfigError, ConfigFile};
-use crate::controller::{Assessment, Controller, ControllerConfig};
+use crate::controller::{Assessment, Controller};
 use crate::corrector::Corrector;
 use crate::desktop::Win32Desktop;
 use crate::install::autostart;
@@ -332,7 +332,7 @@ impl App {
             corrector: Corrector::new(config.gamma.into()),
             displays,
             managed,
-            controller: Controller::new(ControllerConfig::default()),
+            controller: Controller::default(),
             snapshots: 0,
             config_file,
             config,

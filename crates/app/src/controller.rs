@@ -30,12 +30,6 @@ pub trait Environment: Desktop {
     fn exe_name(&self, pid: Pid) -> Option<String>;
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-pub struct ControllerConfig {
-    pub resolve: ResolveConfig,
-    pub stabilize: StabilizerConfig,
-}
-
 /// One managed display after a tick.
 #[derive(Clone, Debug)]
 pub struct Assessment<D> {
@@ -67,8 +61,8 @@ struct Slot {
 }
 
 impl Slot {
-    fn new(cfg: StabilizerConfig) -> Self {
-        Self { stabilizer: Stabilizer::new(cfg), issued: None, hold: Hold::Ready }
+    fn new() -> Self {
+        Self { stabilizer: Stabilizer::new(StabilizerConfig::default()), issued: None, hold: Hold::Ready }
     }
 
     /// The mode `verdict` feeds the stabilizer for `owner`: its own, or the stable mode a [`Hold`] keeps.
@@ -141,17 +135,17 @@ fn pre_session_swapchain(verdict: &Verdict) -> Option<&SwapChain> {
 
 #[derive(Debug)]
 pub struct Controller<D> {
-    cfg: ControllerConfig,
     arbiter: Arbiter<D>,
     slots: HashMap<D, Slot>,
 }
 
-impl<D: Clone + Eq + Hash + fmt::Debug> Controller<D> {
-    #[must_use]
-    pub fn new(cfg: ControllerConfig) -> Self {
-        Self { cfg, arbiter: Arbiter::new(), slots: HashMap::new() }
+impl<D> Default for Controller<D> {
+    fn default() -> Self {
+        Self { arbiter: Arbiter::default(), slots: HashMap::new() }
     }
+}
 
+impl<D: Clone + Eq + Hash + fmt::Debug> Controller<D> {
     /// Re-evaluates every display in `managed`. Displays that are no longer managed are forgotten (the
     /// caller restores them).
     pub fn tick<E>(
@@ -169,21 +163,14 @@ impl<D: Clone + Eq + Hash + fmt::Debug> Controller<D> {
         self.arbiter.update(env.focus(), |owner| env.shown_on(owner));
         self.slots.retain(|display, _| managed.contains(display));
 
+        let cfg = ResolveConfig::default();
         managed
             .iter()
             .map(|display| {
-                let stabilize = self.cfg.stabilize;
-                let slot = self.slots.entry(display.clone()).or_insert_with(|| Slot::new(stabilize));
+                let slot = self.slots.entry(display.clone()).or_insert_with(Slot::new);
                 let owner = self.arbiter.owner(display);
                 let verdict = owner.map_or_else(Verdict::unknown, |o| {
-                    resolve(
-                        state,
-                        video,
-                        Target { window: o.window, pid: o.pid },
-                        now,
-                        env,
-                        &self.cfg.resolve,
-                    )
+                    resolve(state, video, Target { window: o.window, pid: o.pid }, now, env, &cfg)
                 });
                 let mode = slot.mode_for(owner, &verdict);
                 if slot.stabilizer.update(owner, mode, now).is_some() {
@@ -357,7 +344,7 @@ mod tests {
                 state: PresentationState::new(),
                 video: VideoActivity::new(),
                 policy: Policy::default(),
-                ctl: Controller::new(ControllerConfig::default()),
+                ctl: Controller::default(),
                 managed: vec![LEFT, RIGHT],
             }
         }
