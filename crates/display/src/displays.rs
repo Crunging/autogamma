@@ -1,5 +1,4 @@
-//! Enumerating the active displays: identity, desktop placement, HDR state, SDR white level and
-//! the GPU driving each one.
+//! Enumerating the active displays: identity, desktop placement, HDR state and SDR white level.
 //!
 //! The source of truth is the display configuration (`QueryDisplayConfig` +
 //! `DisplayConfigGetDeviceInfo`), which knows every active path's GDI source, monitor identity
@@ -12,7 +11,6 @@ use std::ptr;
 
 use tracing::{debug, warn};
 use windows::Win32::Devices::Display::{
-    DISPLAYCONFIG_ADAPTER_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME,
     DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO, DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL,
     DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
     DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_DEVICE_INFO_TYPE, DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO,
@@ -89,71 +87,6 @@ impl From<RECT> for Rect {
     }
 }
 
-/// The maker of the GPU whose display engine drives a display, and so applies its gamma ramp.
-///
-/// Read from the adapter's PCI vendor ID. On a hybrid laptop this is the GPU the panel is wired
-/// to, which is not necessarily the one rendering.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum GpuVendor {
-    /// NVIDIA (PCI vendor `10DE`).
-    Nvidia,
-    /// AMD (PCI vendor `1002`, or `1022` on some APUs).
-    Amd,
-    /// Intel (PCI vendor `8086`).
-    Intel,
-    /// Microsoft's software adapters (Basic Display, Remote Desktop), PCI vendor `1414`.
-    Microsoft,
-    /// Another PCI vendor.
-    Other(u16),
-    /// The adapter has no PCI vendor ID (virtual and indirect displays), or it could not be read.
-    Unknown,
-}
-
-impl GpuVendor {
-    /// The vendor with PCI vendor ID `id`.
-    #[must_use]
-    pub const fn from_pci_id(id: u16) -> Self {
-        match id {
-            0x10DE => Self::Nvidia,
-            0x1002 | 0x1022 => Self::Amd,
-            0x8086 => Self::Intel,
-            0x1414 => Self::Microsoft,
-            other => Self::Other(other),
-        }
-    }
-
-    /// The vendor named by the `VEN_xxxx` part of an adapter device path such as
-    /// `\\?\PCI#VEN_10DE&DEV_2C02&...`, or [`GpuVendor::Unknown`] if it has none.
-    #[must_use]
-    pub fn from_device_path(path: &str) -> Self {
-        let upper = path.to_ascii_uppercase();
-        upper
-            .match_indices("VEN_")
-            .find_map(|(at, _)| {
-                let digits = upper.get(at + 4..at + 8)?;
-                if digits.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    u16::from_str_radix(digits, 16).ok()
-                } else {
-                    None
-                }
-            })
-            .map_or(Self::Unknown, Self::from_pci_id)
-    }
-}
-
-impl fmt::Display for GpuVendor {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Nvidia => f.write_str("NVIDIA"),
-            Self::Amd => f.write_str("AMD"),
-            Self::Intel => f.write_str("Intel"),
-            Self::Microsoft => f.write_str("Microsoft"),
-            Self::Other(id) => write!(f, "PCI vendor {id:04X}"),
-            Self::Unknown => f.write_str("unknown GPU"),
-        }
-    }
-}
-
 /// An active display, as found by [`active_displays`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct Display {
@@ -177,8 +110,6 @@ pub struct Display {
     /// The SDR content brightness in nits (Windows' "SDR content brightness" slider),
     /// [sanitized](sanitize_sdr_white). [`DEFAULT_SDR_WHITE_NITS`] if Windows does not report it.
     pub sdr_white_nits: f64,
-    /// The maker of the GPU driving the display, which decides where its gamma ramp applies.
-    pub gpu: GpuVendor,
 }
 
 /// Why the displays could not be enumerated.
@@ -256,21 +187,8 @@ fn describe(path: &DISPLAYCONFIG_PATH_INFO, monitors: &[DesktopMonitor]) -> Opti
         rect: monitor.map_or_else(Rect::default, |monitor| monitor.rect),
         hdr: hdr_active(target.adapterId, target.id),
         sdr_white_nits: sdr_white_nits(target.adapterId, target.id),
-        gpu: gpu_vendor(target.adapterId),
         gdi_name,
     })
-}
-
-/// The maker of `adapter`, from its device path. The target's adapter is the one with the
-/// display engine (and the gamma ramp), even when another GPU renders.
-fn gpu_vendor(adapter: LUID) -> GpuVendor {
-    match device_info::<DISPLAYCONFIG_ADAPTER_NAME>(adapter, 0) {
-        Ok(name) => GpuVendor::from_device_path(&from_wide_buf(&name.adapterDevicePath)),
-        Err(error) => {
-            debug!(code = error.0, "adapter name unavailable");
-            GpuVendor::Unknown
-        }
-    }
 }
 
 /// The active paths, retried when the topology changes between sizing and filling the buffers.
@@ -402,7 +320,6 @@ device_info_packets! {
     DISPLAYCONFIG_TARGET_DEVICE_NAME => DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
     DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO => DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
     DISPLAYCONFIG_SDR_WHITE_LEVEL => DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL,
-    DISPLAYCONFIG_ADAPTER_NAME => DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME,
     AdvancedColorInfo2 => DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2,
 }
 
@@ -502,7 +419,6 @@ mod tests {
             rect: Rect::default(),
             hdr: false,
             sdr_white_nits: DEFAULT_SDR_WHITE_NITS,
-            gpu: GpuVendor::Unknown,
         }
     }
 
@@ -532,27 +448,5 @@ mod tests {
         assert_eq!(size_of::<DISPLAYCONFIG_SDR_WHITE_LEVEL>(), 24);
         assert_eq!(size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>(), 84);
         assert_eq!(size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>(), 420);
-        assert_eq!(size_of::<DISPLAYCONFIG_ADAPTER_NAME>(), 276);
-    }
-
-    #[test]
-    fn vendor_from_adapter_paths() {
-        let cases = [
-            (
-                r"\\?\PCI#VEN_10DE&DEV_2C02&SUBSYS_205E1458&REV_A1#4&1b3a8d1&0&0019#{5b45201d}",
-                GpuVendor::Nvidia,
-            ),
-            (r"\\?\pci#ven_1002&dev_7480&subsys_0e361002&rev_c7#6&2c1f&0&0#{5b45201d}", GpuVendor::Amd),
-            (r"\\?\PCI#VEN_8086&DEV_A780#3&11583659&0&10#{5b45201d}", GpuVendor::Intel),
-            (r"\\?\PCI#VEN_1AB8&DEV_0010#x", GpuVendor::Other(0x1AB8)),
-            (r"\\?\ROOT#DISPLAY#0000#{5b45201d}", GpuVendor::Unknown),
-            ("VEN_12", GpuVendor::Unknown),
-            ("VEN_XYZW&VEN_10DE", GpuVendor::Nvidia),
-            ("", GpuVendor::Unknown),
-        ];
-        for (path, vendor) in cases {
-            assert_eq!(GpuVendor::from_device_path(path), vendor, "{path}");
-        }
-        assert_eq!(GpuVendor::Other(0x1AB8).to_string(), "PCI vendor 1AB8");
     }
 }
