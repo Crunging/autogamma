@@ -20,6 +20,10 @@
 //! unchanged. Where it reshapes SDR values before PQ encoding, [`sdr_signal_correction_lut`]
 //! does the same job in that domain.
 //!
+//! autogamma itself always builds the PQ-signal ramp. [`RampDomain`], [`sdr_signal_correction_lut`],
+//! [`GammaRamp::correction`], [`GammaRamp::sample`] and [`GpuVendor`] have no caller in this
+//! workspace: the tool that measures which domain a driver uses builds against this crate.
+//!
 //! [Gloam]: https://github.com/halideworks/gloam
 
 pub mod controller;
