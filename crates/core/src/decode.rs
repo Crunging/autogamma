@@ -215,9 +215,6 @@ pub enum Problem {
     /// A version whose layout nobody checked against the decoder: its fields may have moved.
     #[error("layout not verified against the decoder, so these events are skipped")]
     UnknownLayout,
-    /// A value its type does not define, so the field is not where the decoder read it.
-    #[error("{field} is {value}, which its type does not define")]
-    OutOfRange { field: &'static str, value: u32 },
 }
 
 /// Decodes one event. `Ok(None)` means the event is valid but carries nothing we track.
@@ -308,9 +305,9 @@ fn decode_dwm(id: u16, version: u8, r: &mut Reader<'_>) -> Result<Option<Observa
 fn candidate_attributes_v0(r: &mut Reader<'_>) -> Result<Observation, Problem> {
     let surface = SurfaceLuid(r.u64()?);
     r.skip(7 * 4)?; // DirectFlip/overlay compatibility flags, surface size
-    let format = r.format("PixelFormat")?;
+    let format = Format(r.u32()?); // PixelFormat
     r.skip(4 + 12 * 4 + 2 * 4)?; // Flags, src/dst/clip rects, Rotation, Blend
-    Ok(Observation::DwmSurface { surface, format, color_space: r.color_space("ColorSpace")? })
+    Ok(Observation::DwmSurface { surface, format, color_space: ColorSpace(r.u32()?) })
 }
 
 fn windowed_flip_consumed_v0(r: &mut Reader<'_>) -> Result<Observation, Problem> {
@@ -377,7 +374,8 @@ fn decode_d3d11(ev: &RawEvent<'_>, r: &mut Reader<'_>) -> Result<Option<VideoEve
 fn create_video_decoder_start_v0(ev: &RawEvent<'_>, r: &mut Reader<'_>) -> Result<VideoEvent, Problem> {
     r.skip_ptrs(1)?; // pThis
     r.skip(16 + 4 + 4)?; // decoder profile GUID, SampleWidth, SampleHeight
-    Ok(VideoEvent::DecoderRequested { pid: ev.pid, tid: ev.tid, output: r.format("OutputFormat")? })
+    let output = Format(r.u32()?); // OutputFormat
+    Ok(VideoEvent::DecoderRequested { pid: ev.pid, tid: ev.tid, output })
 }
 
 fn create_video_decoder_stop_v0(ev: &RawEvent<'_>, r: &mut Reader<'_>) -> Result<VideoEvent, Problem> {
@@ -437,16 +435,6 @@ impl Reader<'_> {
 
     fn ptr(&mut self) -> Result<u64, Problem> {
         if self.ptr == 4 { self.u32().map(u64::from) } else { self.u64() }
-    }
-
-    fn format(&mut self, field: &'static str) -> Result<Format, Problem> {
-        let value = self.u32()?;
-        Some(Format(value)).filter(|f| f.is_defined()).ok_or(Problem::OutOfRange { field, value })
-    }
-
-    fn color_space(&mut self, field: &'static str) -> Result<ColorSpace, Problem> {
-        let value = self.u32()?;
-        Some(ColorSpace(value)).filter(|cs| cs.is_defined()).ok_or(Problem::OutOfRange { field, value })
     }
 }
 
@@ -659,25 +647,6 @@ mod tests {
     }
 
     #[test]
-    fn dwm_formats_and_color_spaces_dxgi_does_not_define_are_rejected() {
-        let with = |offset: usize, value: u32| {
-            let mut data = candidate_attributes();
-            data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
-            data
-        };
-        for (offset, field, value) in
-            [(36, "PixelFormat", 116), (100, "ColorSpace", 25), (100, "ColorSpace", 0x8000)]
-        {
-            assert_eq!(
-                problem(Provider::DwmCore, dwm::CANDIDATE_ATTRIBUTES, 0, &with(offset, value)),
-                Problem::OutOfRange { field, value }
-            );
-        }
-        let custom = run(Provider::DwmCore, dwm::CANDIDATE_ATTRIBUTES, 0, 1, &with(100, u32::MAX));
-        assert!(matches!(custom, Some(Observation::DwmSurface { color_space: ColorSpace::CUSTOM, .. })));
-    }
-
-    #[test]
     fn process_start_v4_and_stop_v2() {
         let start = hex(concat!(
             "6C2E00001E160000000000000D586F510687DD01E83900003B12000000000000040000000000000003000000000000",
@@ -861,13 +830,6 @@ mod tests {
                 assert_eq!(error.problem, Problem::UnknownLayout, "event {id}, {what}");
             }
         }
-    }
-
-    #[test]
-    fn d3d11_output_formats_dxgi_does_not_define_are_rejected() {
-        let data = create_decoder_start(PointerSize::Eight, 116);
-        let error = decode(&d3d11_event(d3d11::CREATE_VIDEO_DECODER_START, PointerSize::Eight, &data));
-        assert_eq!(error.unwrap_err().problem, Problem::OutOfRange { field: "OutputFormat", value: 116 });
     }
 
     #[test]
