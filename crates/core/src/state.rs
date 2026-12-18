@@ -82,7 +82,6 @@ impl SwapChain {
         u64::from(self.desc.width) * u64::from(self.desc.height)
     }
 
-    /// Width and height in pixels.
     #[must_use]
     pub const fn size(&self) -> (u32, u32) {
         (self.desc.width, self.desc.height)

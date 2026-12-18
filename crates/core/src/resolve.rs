@@ -908,7 +908,7 @@ mod tests {
         // pages are candidates too and only their sizes tell them apart.
         let mut w = three_brave_windows();
         w.create_sized(20, 1, B8G8R8A8, false, 0, (3440, 1438), T0).present(20, 1, at(1.0));
-        // Everything idle: before, the other window's FP16 page won as the only HDR surface.
+        // Everything idle.
         let v = w.resolve(0x100, 10, at(10.0));
         assert_eq!(v.mode, Sdr, "{v}");
         // Only this window's page presenting counts as this window presenting.

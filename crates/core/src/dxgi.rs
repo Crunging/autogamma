@@ -295,7 +295,7 @@ mod tests {
     fn y210_is_ten_bit_under_its_own_number() {
         assert_eq!(Format(108).kind(), FormatKind::Bpc10);
         assert_eq!(Format(108).name(), Some("Y210"));
-        // 115 is a 4-bit format, once mistaken for Y210 here.
+        // 115 is a 4-bit format.
         assert_eq!(Format(115).kind(), FormatKind::Other);
     }
 
