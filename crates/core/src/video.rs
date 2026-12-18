@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::decode::VideoEvent;
 use crate::observation::Observation;
+use crate::state::SwapChain;
 use crate::{Format, MonoTime, Pid, PresentationState, Stamped};
 
 /// The bit depth class of decoded video.
@@ -172,7 +173,7 @@ const REPORT_MAX_AGE: Duration = Duration::from_secs(60);
 /// process exiting.
 ///
 /// Fed with every observation after it is applied ([`Self::observe`]) and every report
-/// ([`Self::decoded`]), in order.
+/// ([`Self::decoded`]), in order, and told when a new snapshot replaces the state ([`Self::carry_over`]).
 #[derive(Clone, Debug, Default)]
 pub struct VideoActivity {
     processes: HashMap<Pid, ProcessVideo>,
@@ -296,16 +297,35 @@ impl VideoActivity {
                 || p.possibly_hdr.max(p.eight_bit).is_some_and(|t| now.saturating_since(t) <= REPORT_MAX_AGE)
         });
     }
+
+    /// `snapshot` replaces `state`: the link to the service reconnected. Reports are not part of a
+    /// snapshot, so what each process decoded is kept, but only for a process that still has an HDR page
+    /// it had in `state`: the same swapchain, by its key and when it was first seen, still in HDR. A
+    /// paused HDR video then still counts, as it would had the link stayed up. A page that closed, left
+    /// HDR or was recreated meanwhile, a process that exited, and every page after a service restart
+    /// (it sees each swapchain anew) start afresh, with the next frame decoded.
+    pub fn carry_over(&mut self, state: &PresentationState, snapshot: &PresentationState) {
+        self.processes.retain(|&pid, _| {
+            state.swapchains().any(|before| {
+                before.key.pid == pid
+                    && is_hdr_page(before)
+                    && snapshot
+                        .swapchain(before.key)
+                        .is_some_and(|now| now.first_seen == before.first_seen && is_hdr_page(now))
+            })
+        });
+    }
 }
 
-/// Whether `pid` has a page swapchain in HDR: not a video swapchain, and native HDR by its color space
-/// or, for one older than the session, its format.
+/// Whether `pid` has a page swapchain in HDR.
 fn has_hdr_page(state: &PresentationState, pid: Pid) -> bool {
-    state.swapchains().any(|s| {
-        s.key.pid == pid
-            && !s.desc.is_video()
-            && s.definitive_mode().unwrap_or_else(|| s.tentative_mode()).is_native_hdr()
-    })
+    state.swapchains().any(|s| s.key.pid == pid && is_hdr_page(s))
+}
+
+/// Whether `s` is a page swapchain in HDR: not a video swapchain, and native HDR by its color space or,
+/// for one older than the session, its format.
+fn is_hdr_page(s: &SwapChain) -> bool {
+    !s.desc.is_video() && s.definitive_mode().unwrap_or_else(|| s.tentative_mode()).is_native_hdr()
 }
 
 #[cfg(test)]
@@ -667,6 +687,43 @@ mod tests {
         tray.video.prune(at(120.0));
         assert!(tray.video.process(OTHER).is_none());
         assert!(tray.hdr_video(GPU, at(120.0)), "paused, page still there");
+    }
+
+    #[test]
+    fn a_new_snapshot_keeps_hdr_video_only_for_the_same_hdr_page() {
+        let key = SwapChainKey { pid: GPU, ptr: 1 };
+        let desc = SwapChainDesc {
+            format: Format::R16G16B16A16_FLOAT,
+            width: 3440,
+            height: 1440,
+            ..SwapChainDesc::UNKNOWN
+        };
+        let created = |rundown| Observation::SwapChainCreated { key, desc, rundown };
+        let destroyed = Observation::SwapChainDestroyed { key };
+        let sdr = Observation::BuffersResized { key, format: Format::B8G8R8A8_UNORM, width: 0, height: 0 };
+        let exited = Observation::ProcessExited { pid: GPU };
+        let started = Observation::ProcessStarted { pid: GPU, parent: Pid(4) };
+        // What happened while the link was down, and whether the service restarted meanwhile.
+        let gaps = [
+            ("nothing", false, vec![], true),
+            ("the page closed", false, vec![destroyed], false),
+            ("the page left HDR", false, vec![sdr], false),
+            ("the page was recreated", false, vec![destroyed, created(false)], false),
+            ("another process took the ID", false, vec![exited, started, created(false)], false),
+            ("the service restarted", true, vec![created(true)], false),
+        ];
+        for (gap, restarted, observations, kept) in gaps {
+            let mut tray = Tray::new();
+            tray.page(GPU, 1, true, T0);
+            tray.decoding(GPU, VideoDepth::PossiblyHdr, 0.0..10.0);
+            let mut snapshot = if restarted { PresentationState::new() } else { tray.state.clone() };
+            for observation in observations {
+                snapshot.apply(&Stamped::new(at(30.0), observation));
+            }
+            tray.video.carry_over(&tray.state, &snapshot);
+            tray.state = snapshot;
+            assert_eq!(tray.hdr_video(GPU, at(60.0)), kept, "{gap}");
+        }
     }
 
     #[test]

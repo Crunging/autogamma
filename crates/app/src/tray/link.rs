@@ -18,6 +18,10 @@ use crate::replica::Replica;
 /// The service sends health every few seconds however quiet the desktop is, so this much silence on
 /// an open connection means it hung.
 pub(super) const SILENCE_LIMIT: Duration = Duration::from_secs(20);
+/// The tray checks for silence every second. A check this long after the one before means the tray
+/// did not run in between, so it could not have heard the service either: the PC slept (on Windows
+/// `Instant` counts the time asleep), or Windows suspended the tray.
+const CHECK_GAP: Duration = Duration::from_secs(5);
 
 /// Where the connection stands, for the icon, tooltip and menu.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,6 +49,8 @@ pub(super) struct Shared {
     state_posted: AtomicBool,
     /// When the service was last heard from, or a connection attempt began. `None` between attempts.
     heard: Mutex<Option<Instant>>,
+    /// When [`Self::gone_silent`] last ran.
+    checked: Mutex<Option<Instant>>,
 }
 
 impl Shared {
@@ -55,6 +61,7 @@ impl Shared {
             status: Mutex::new(LinkStatus::Connecting),
             state_posted: AtomicBool::new(false),
             heard: Mutex::new(None),
+            checked: Mutex::new(None),
         })
     }
 
@@ -73,14 +80,18 @@ impl Shared {
     }
 
     /// Whether an open connection (or an attempt) has gone [`SILENCE_LIMIT`] without a word. Each
-    /// `true` restarts the count, so a hang is reported once per limit.
+    /// `true` restarts the count, so a hang is reported once per limit. A check [`CHECK_GAP`] or more
+    /// after the one before restarts it too, and is never `true`: the time the tray did not run is no
+    /// silence of the service's.
     pub(super) fn gone_silent(&self, now: Instant) -> bool {
+        let last_check = self.checked.lock().unwrap_or_else(PoisonError::into_inner).replace(now);
+        let away = last_check.is_some_and(|at| now.saturating_duration_since(at) >= CHECK_GAP);
         let mut heard = self.heard.lock().unwrap_or_else(PoisonError::into_inner);
         let silent = heard.is_some_and(|at| now.saturating_duration_since(at) > SILENCE_LIMIT);
-        if silent {
-            *heard = Some(now);
+        if silent || away {
+            *heard = heard.map(|_| now);
         }
-        silent
+        silent && !away
     }
 
     fn set_heard(&self, at: Option<Instant>) {
@@ -185,19 +196,47 @@ fn set_status(shared: &Shared, notify: Notify, status: LinkStatus) {
 
 #[cfg(test)]
 mod tests {
+    use std::ops::RangeInclusive;
+
     use super::*;
+
+    /// Checks once a second over `secs` after `start`, as the tray's heartbeat does, and returns the
+    /// seconds at which the service counted as silent.
+    fn silent_at(shared: &Shared, start: Instant, secs: RangeInclusive<u64>) -> Vec<u64> {
+        secs.filter(|&s| shared.gone_silent(start + Duration::from_secs(s))).collect()
+    }
+
+    const NEVER: [u64; 0] = [];
 
     #[test]
     fn silence_counts_only_on_an_open_connection_and_is_reported_once_per_limit() {
         let shared = Shared::new();
         let start = Instant::now();
-        assert!(!shared.gone_silent(start + Duration::from_secs(60)), "not connected");
+        assert_eq!(silent_at(&shared, start, 0..=60), NEVER, "not connected");
 
-        shared.set_heard(Some(start));
-        assert!(!shared.gone_silent(start + SILENCE_LIMIT));
-        let late = start + SILENCE_LIMIT + Duration::from_secs(1);
-        assert!(shared.gone_silent(late));
-        assert!(!shared.gone_silent(late + Duration::from_secs(1)), "count restarted");
-        assert!(shared.gone_silent(late + SILENCE_LIMIT + Duration::from_secs(1)));
+        shared.set_heard(Some(start + Duration::from_secs(60)));
+        assert_eq!(silent_at(&shared, start, 61..=80), NEVER);
+        // Each time silence is reported, the count starts over.
+        assert_eq!(silent_at(&shared, start, 81..=110), [81, 102]);
+    }
+
+    #[test]
+    fn time_asleep_does_not_count_as_silence() {
+        let start = Instant::now();
+        // The service last spoke at 0 s; the PC sleeps from 5 s and wakes an hour later.
+        let asleep = || {
+            let shared = Shared::new();
+            shared.set_heard(Some(start));
+            assert_eq!(silent_at(&shared, start, 1..=5), NEVER);
+            shared
+        };
+        // The first check after waking comes before the service's next word, and that is no hang.
+        let shared = asleep();
+        assert_eq!(silent_at(&shared, start, 3_605..=3_605), NEVER);
+        shared.set_heard(Some(start + Duration::from_secs(3_606)));
+        assert_eq!(silent_at(&shared, start, 3_606..=3_620), NEVER);
+        // A service that stays silent after waking is still found out, a limit later.
+        let shared = asleep();
+        assert_eq!(silent_at(&shared, start, 3_605..=3_640), [3_626]);
     }
 }

@@ -253,12 +253,14 @@ mod tests {
     use std::time::Duration;
 
     use autogamma_core::policy::Reason;
+    use autogamma_core::protocol::ServerMessage;
     use autogamma_core::video::{VideoDecoded, VideoDepth};
     use autogamma_core::{
         ColorSpace, Format, Hwnd, Observation, Stamped, SwapChainDesc, SwapChainKey, arbiter::Owner as O,
     };
 
     use super::*;
+    use crate::replica::Replica;
 
     const T0: MonoTime = MonoTime::from_ticks(10_000_000_000);
     const GAME: O = O { window: Hwnd(0x100), pid: Pid(10) };
@@ -680,6 +682,33 @@ mod tests {
             (stable.mode, stable.decision.reason),
             (PresentationMode::BrowserHdr, Reason::AppOverride)
         );
+    }
+
+    #[test]
+    fn paused_hdr_video_in_the_page_stays_uncorrected_when_the_service_link_reconnects() {
+        let mut rig = Rig::new();
+        rig.env.focus(CHAT, LEFT);
+        rig.chat_page(Format::R16G16B16A16_FLOAT, at(0.0));
+        // The tray's replica hears the page's GPU process decode HDR video for a second, then the video
+        // is paused.
+        let snapshot = ServerMessage::Snapshot(Box::new(rig.state.clone()));
+        let mut replica = Replica::new();
+        replica.apply(snapshot.clone(), |_| None);
+        for t in [0.0, 0.5, 1.0] {
+            let report = VideoDecoded { time: at(t), pid: CHAT_GPU, depth: VideoDepth::PossiblyHdr };
+            replica.apply(ServerMessage::Video(report), |_| None);
+        }
+        rig.video = replica.video().clone();
+        rig.run(None, 0..5_000);
+        assert_eq!(rig.ctl.issued(&LEFT), Some(Correction::Off));
+
+        // The link drops and reconnects to the same service, which sends the same state again.
+        replica.reset();
+        replica.apply(snapshot, |_| None);
+        rig.video = replica.video().clone();
+        rig.ctl.state_replaced();
+        assert_eq!(rig.run(None, 5_000..65_000), NO_CHANGE);
+        assert_eq!(rig.tick(at(65.0))[LEFT].stable.as_ref().unwrap().mode, PresentationMode::BrowserHdr);
     }
 
     #[test]
