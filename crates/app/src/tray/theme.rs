@@ -84,7 +84,7 @@ pub(super) fn follow_app_theme() {
 }
 
 /// Lets the next menu pick up a new app theme, if this `WM_SETTINGCHANGE` announces one. For the window
-/// procedure itself: a modal loop (the menu's own, say) can keep the message from the app.
+/// procedure itself, while `lparam` is valid: the app may handle the message after it has returned.
 pub(super) fn on_setting_change(lparam: LPARAM) {
     if let Some(Some(uxtheme)) = UXTHEME.get()
         && names_theme_area(lparam)

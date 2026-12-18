@@ -3,9 +3,10 @@
 
 use std::path::{Path, PathBuf};
 
-use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, MB_ICONERROR, MB_OK};
+use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
 
-use super::{App, Done, claim_instance, message_box};
+use super::modal::Dialog;
+use super::{App, Done, claim_instance};
 use crate::install::{self, autostart};
 
 /// What the elevated helper (this executable, run as administrator) is asked to do.
@@ -94,11 +95,8 @@ impl App {
             (task, outcome) => {
                 let what = if matches!(task, HelperTask::Uninstall) { "removed" } else { "set up" };
                 let detail = outcome.failure().unwrap_or_default();
-                message_box(
-                    self.hwnd,
-                    &format!("The background service could not be {what}.\n\n{detail}"),
-                    MB_OK | MB_ICONERROR,
-                );
+                let text = format!("The background service could not be {what}.\n\n{detail}");
+                self.modals.dialog(Dialog::Error(text));
             }
         }
     }
@@ -127,6 +125,8 @@ impl App {
         // Release the single-instance mutex first so the new copy can start.
         drop(self.instance_mutex.take());
         let Err(error) = std::process::Command::new(exe).args(args).spawn() else {
+            // The ramps are the new copy's now.
+            self.leaving = true;
             self.remove_shell_icon();
             // SAFETY: our window.
             let _ = unsafe { DestroyWindow(self.hwnd) };

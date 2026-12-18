@@ -13,24 +13,26 @@ use windows::core::{HSTRING, Owned};
 use crate::config::Gamma;
 use crate::win::size_u32;
 
+/// What a menu item does. Settings carry the value the item showed it would set, not a toggle: the
+/// command runs once the menu has closed, and the setting may have changed while it was open.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Command {
-    TogglePause,
+    SetPaused(bool),
     SetGamma(Gamma),
-    ToggleAutoHdr,
+    SetAutoHdr(Correction),
     /// `None` returns the app to automatic.
     AppOverride {
         exe: String,
         correction: Option<Correction>,
     },
-    ToggleAutostart,
+    SetAutostart(bool),
     OpenConfig,
     OpenLogs,
     SetupService,
     RemoveService,
     InstallUpdate,
     CheckForUpdates,
-    ToggleUpdateChecks,
+    SetUpdateChecks(bool),
     ShowReleaseNotes,
     Exit,
 }
@@ -121,7 +123,7 @@ pub(super) fn build(state: &MenuState) -> Vec<Entry> {
     }
     entries.push(Entry::check(
         "Correct Auto HDR games",
-        Command::ToggleAutoHdr,
+        Command::SetAutoHdr(state.auto_hdr.toggled()),
         state.auto_hdr == Correction::On,
     ));
     entries.push(Entry::Submenu {
@@ -131,10 +133,15 @@ pub(super) fn build(state: &MenuState) -> Vec<Entry> {
             Entry::radio("2.4 (dark-room video)", Command::SetGamma(Gamma::G24), state.gamma == Gamma::G24),
         ],
     });
-    entries.push(Entry::item(if state.paused { "Resume" } else { "Pause" }, Command::TogglePause));
+    entries
+        .push(Entry::item(if state.paused { "Resume" } else { "Pause" }, Command::SetPaused(!state.paused)));
     entries.push(Entry::Separator);
 
-    entries.push(Entry::check("Start with Windows", Command::ToggleAutostart, state.autostart));
+    entries.push(Entry::check(
+        "Start with Windows",
+        Command::SetAutostart(!state.autostart),
+        state.autostart,
+    ));
     if let Some(updates) = &state.updates {
         let mut submenu = vec![Entry::Label(format!("autogamma {}", updates.current))];
         if updates.activity.is_none() {
@@ -144,7 +151,11 @@ pub(super) fn build(state: &MenuState) -> Vec<Entry> {
             submenu.push(Entry::item(format!("What's new in {version}"), Command::ShowReleaseNotes));
         }
         submenu.push(Entry::Separator);
-        submenu.push(Entry::check("Check automatically", Command::ToggleUpdateChecks, updates.automatic));
+        submenu.push(Entry::check(
+            "Check automatically",
+            Command::SetUpdateChecks(!updates.automatic),
+            updates.automatic,
+        ));
         entries.push(Entry::Submenu { text: "Updates".into(), entries: submenu });
     }
     entries.push(Entry::item("Open settings file", Command::OpenConfig));
@@ -162,7 +173,8 @@ pub(super) fn build(state: &MenuState) -> Vec<Entry> {
     entries
 }
 
-/// Shows `entries` at the cursor and returns the chosen command. Blocks in a modal menu loop.
+/// Shows `entries` at the cursor and returns the chosen command. Blocks in a modal menu loop, so only
+/// with the app released (see [`super::dispatch`]).
 pub(super) fn show(hwnd: HWND, entries: &[Entry]) -> Option<Command> {
     let mut commands = Vec::new();
     let menu = match render(entries, &mut commands) {
@@ -311,6 +323,35 @@ mod tests {
         assert!(find(&build(&s), "Pause").is_some());
         s.paused = true;
         assert!(find(&build(&s), "Resume").is_some());
+    }
+
+    /// The command of the item labelled `text`.
+    fn command(entries: &[Entry], text: &str) -> Command {
+        match find(entries, text) {
+            Some(Entry::Item { command, .. }) => command.clone(),
+            other => panic!("{text}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn settings_items_set_what_they_show_rather_than_toggle() {
+        // The command runs after the menu closes, against settings that may have changed meanwhile.
+        let mut s = state();
+        let entries = build(&s);
+        assert_eq!(command(&entries, "Pause"), Command::SetPaused(true));
+        assert_eq!(command(&entries, "Correct Auto HDR games"), Command::SetAutoHdr(Correction::Off));
+        assert_eq!(command(&entries, "Start with Windows"), Command::SetAutostart(true));
+        assert_eq!(command(&entries, "Check automatically"), Command::SetUpdateChecks(false));
+
+        s.paused = true;
+        s.auto_hdr = Correction::Off;
+        s.autostart = true;
+        s.updates.as_mut().unwrap().automatic = false;
+        let entries = build(&s);
+        assert_eq!(command(&entries, "Resume"), Command::SetPaused(false));
+        assert_eq!(command(&entries, "Correct Auto HDR games"), Command::SetAutoHdr(Correction::On));
+        assert_eq!(command(&entries, "Start with Windows"), Command::SetAutostart(false));
+        assert_eq!(command(&entries, "Check automatically"), Command::SetUpdateChecks(true));
     }
 
     #[test]
