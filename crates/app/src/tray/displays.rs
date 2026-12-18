@@ -16,7 +16,7 @@ impl App {
         let replica = self.shared.replica();
         if !replica.synced() {
             drop(replica);
-            if self.outage.should_release(Instant::now(), outage::GRACE) {
+            if self.outage.should_release(Instant::now()) {
                 self.release_for_outage();
             }
             self.assessments.clear();
