@@ -15,7 +15,7 @@ helps: on for SDR, off for native HDR, switching as you move between apps.
 | SDR app or game | on |
 | Windows Auto HDR game (SDR content, upgraded by Windows) | on (tray toggle) |
 | Native HDR game or player (HDR10, scRGB, HLG) | off |
-| Browser video sent as HDR (HDR video, or SDR video expanded by NVIDIA RTX Video HDR) | off |
+| Browser video sent as HDR (HDR video, or SDR video expanded by NVIDIA RTX Video HDR) covering a quarter of the window or more | off |
 | Browser page drawn in HDR while the browser decodes HDR video (playing or paused) | off (tray toggle) |
 | Browser page drawn in HDR for wide-gamut color (a phone or Mac photo, Brave's New Tab page) | on |
 | Can't tell | on |
@@ -26,6 +26,9 @@ wide-gamut photo stays corrected, while HDR video in a page, playing or paused, 
 while it lasts, do the browser's other pages drawn in HDR). If your PC decodes HDR video in software,
 autogamma cannot see it: add `wide_color = "off"` under `[policy]` in the settings file to leave every
 page drawn in HDR uncorrected, as earlier versions did.
+
+A smaller video, such as a hover preview, a small embed or a store trailer in Steam, leaves the page
+around it in charge, so the screen does not change for it.
 
 Any app can be overridden from the tray menu ("Always correct" / "Never correct").
 

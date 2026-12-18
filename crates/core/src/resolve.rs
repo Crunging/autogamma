@@ -25,8 +25,9 @@
 //! touches that video, so it stays native.
 //!
 //! A video swapchain counts while it exists, presenting or not: Chromium keeps it while the video is
-//! paused and destroys it once the video leaves the page. It must cover a fair share of the window,
-//! so a hover preview or a small embed leaves the page in charge.
+//! paused and destroys it once the video leaves the page. It must cover a quarter of the window, so a
+//! hover preview, a small embed or a store trailer in Steam leaves the page in charge, while a watch
+//! page's player (over a third of a maximized window) speaks for the window.
 
 use std::fmt;
 use std::time::Duration;
@@ -63,13 +64,15 @@ pub struct ResolveConfig {
     pub aux_area_divisor: u64,
     /// Video swapchains smaller than `1 / video_area_divisor` of the window's client area (else of the
     /// largest candidate) cannot outvote the page. On a maximized 3440x1440 window a watch page's player is
-    /// about 1/3 and a hover preview 1/18; a 640x360 embed in a 1920x1080 window is 1/9.
+    /// about 2/5, theater mode about 1/2 and a hover preview 1/18; a 640x360 embed in a 1920x1080 window
+    /// is 1/9, and a store trailer in Steam (780x438 in a 1930x1187 window) about 1/7. A quarter keeps
+    /// the players and leaves the rest to the page.
     pub video_area_divisor: u64,
 }
 
 impl Default for ResolveConfig {
     fn default() -> Self {
-        Self { aux_area_divisor: 4, video_area_divisor: 8 }
+        Self { aux_area_divisor: 4, video_area_divisor: 4 }
     }
 }
 
@@ -238,9 +241,10 @@ fn pick_dxgi(
     now: MonoTime,
     cfg: &ResolveConfig,
 ) -> DxgiPick {
-    // 2) Small videos cannot outvote the page, nor auxiliary swapchains the main surface. Unknown sizes
-    //    (placeholders) stay. Chromium drops its page swapchain while a video is on top of the page, so
-    //    a video is measured against the window rather than the largest candidate.
+    // 2) Videos under a quarter of the window (by default) cannot outvote the page, nor auxiliary
+    //    swapchains the main surface. Unknown sizes (placeholders) stay. Chromium drops its page
+    //    swapchain while a video is on top of the page, so a video is measured against the window
+    //    rather than the largest candidate.
     let max_area = |candidates: &[&SwapChain]| candidates.iter().map(|s| s.area()).max().unwrap_or(0);
     let page_area = window_area.filter(|&a| a > 0).unwrap_or_else(|| max_area(&candidates));
     candidates
@@ -780,11 +784,11 @@ mod tests {
 
     #[test]
     fn playing_video_survives_a_much_larger_idle_page() {
-        // YouTube's default player on a maximized 3440x1440 window is a fifth of the page's area.
+        // YouTube's default player on a maximized 3440x1440 window, as recorded: 38% of the page's area.
         let mut w = World::new();
         w.desktop.children.insert(Pid(10), vec![Pid(20)]);
         w.create_sized(20, 1, B8G8R8A8, false, 0, (3440, 1440), T0).present(20, 1, T0);
-        w.create_video(20, 2, R10G10B10A2, (1328, 748), at(1.0)).color_space(20, 2, 12, at(1.0));
+        w.create_video(20, 2, R10G10B10A2, (1840, 1036), at(1.0)).color_space(20, 2, 12, at(1.0));
         w.present(20, 2, at(5.0));
         assert_eq!(w.resolve(0x100, 10, at(5.0)).mode, Hdr10);
     }
@@ -868,6 +872,26 @@ mod tests {
         w.create_sized(20, 1, B8G8R8A8, false, 0, (1920, 1078), T0).present(20, 1, at(1.0));
         w.create_video(20, 2, R10G10B10A2, (640, 360), T0).color_space(20, 2, 12, T0).present(20, 2, at(1.0));
         assert_eq!(w.resolve(0x100, 10, at(1.0)).mode, Sdr);
+    }
+
+    #[test]
+    fn a_store_trailer_in_a_seventh_of_steams_window_leaves_the_page_in_charge() {
+        // Steam's client, as recorded: its store pages are Chromium, drawn by its GPU process, in a
+        // 1930x1187 window, with 8-bit video decoding. RTX Video HDR made a 780x438 trailer HDR10: 15% of
+        // the window. The page was SDR then, and FP16 for wide color a second before.
+        for (format, color_space, page) in [(B8G8R8A8, 0, Sdr), (FP16, 1, WideColor)] {
+            let mut w = World::new();
+            w.desktop.children.insert(Pid(10), vec![Pid(20)]);
+            w.desktop.client_sizes.insert(Hwnd(0x100), (1930, 1187));
+            w.create_sized(20, 1, format, false, 0, (1930, 1187), T0).color_space(20, 1, color_space, T0);
+            w.decoding(20, VideoDepth::EightBit, 0.0, 1.5);
+            w.create_video(20, 2, R10G10B10A2, (780, 438), at(1.0)).color_space(20, 2, 12, at(1.0));
+            w.present(20, 1, at(1.0)).present(20, 2, at(1.0)).present(20, 2, at(1.5));
+            let v = w.resolve(0x100, 10, at(1.5));
+            assert_eq!(v.mode, page, "{v}");
+            let Evidence::Dxgi { swapchain, .. } = &v.evidence else { panic!("{v}") };
+            assert_eq!(swapchain.key, SwapChainKey::new(20, 1), "{v}");
+        }
     }
 
     /// [`brave_window`] plus two more Brave windows, as recorded: one beside it showing the New Tab

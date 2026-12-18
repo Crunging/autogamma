@@ -9,12 +9,15 @@
 //! Presents are thinned to one per [`PRESENT_SPACING_MS`] per swapchain. The last present before every
 //! longer gap is kept, so when each swapchain went idle stays exact. A `SetColorSpace1` that repeats the
 //! swapchain's current color space (Chromium sets it every frame) changes nothing and is dropped.
+//!
+//! A capture can go on after the window leaves the front, with other apps; `until` ends the fixture there.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::{Context as _, bail};
 use autogamma_core::protocol::{ProtocolError, ServerMessage, read_message};
@@ -33,6 +36,8 @@ pub(crate) struct Options<'a> {
     pub(crate) gpu: Pid,
     pub(crate) size: (u32, u32),
     pub(crate) peers: &'a [(u32, u32)],
+    /// Keep only what was recorded this long after the capture's first event.
+    pub(crate) until: Option<Duration>,
     pub(crate) note: &'a str,
 }
 
@@ -57,11 +62,25 @@ impl Ids {
 
 pub(crate) fn run(opts: &Options<'_>) -> anyhow::Result<String> {
     let (snapshot, events, decoded) = read_capture(opts.capture)?;
+    reduce(opts, &snapshot, events, decoded)
+}
+
+fn reduce(
+    opts: &Options<'_>,
+    snapshot: &PresentationState,
+    mut events: Vec<Stamped>,
+    mut decoded: Vec<VideoDecoded>,
+) -> anyhow::Result<String> {
     let start = events.first().context("the capture has no events")?.time;
+    if let Some(until) = opts.until {
+        let end = start + until;
+        events.retain(|e| e.time <= end);
+        decoded.retain(|r| r.time <= end);
+    }
     let mut writer =
         Writer { opts, start, out: String::new(), ids: Ids::default(), color_spaces: HashMap::new() };
     writer.header()?;
-    writer.snapshot(&snapshot)?;
+    writer.snapshot(snapshot)?;
     writer.events(&events, &decoded, snapshot.window_link(opts.window).map(|l| l.surface))?;
     Ok(writer.out)
 }
@@ -270,4 +289,60 @@ fn thinned_presents(
         }
     }
     kept
+}
+
+#[cfg(test)]
+mod tests {
+    use autogamma_core::{Format, SwapChainDesc};
+
+    use super::*;
+
+    const GPU: Pid = Pid(20);
+    const T0: MonoTime = MonoTime::from_ticks(MonoTime::TICKS_PER_SECOND * 1000);
+
+    fn at(secs: u64) -> MonoTime {
+        T0 + Duration::from_secs(secs)
+    }
+
+    /// The window's page, presenting, then destroyed while another app is in front; a decoding report
+    /// either side of the cut.
+    fn reduced(until: Option<u64>) -> Vec<String> {
+        let key = SwapChainKey::new(GPU.0, 0xA);
+        let desc = SwapChainDesc {
+            hwnd: None,
+            format: Format::B8G8R8A8_UNORM,
+            width: 1930,
+            height: 1187,
+            swap_effect: 4,
+            flags: 0,
+        };
+        let events = vec![
+            Stamped::new(at(0), Observation::SwapChainCreated { key, desc, rundown: false }),
+            Stamped::new(at(1), Observation::Presented { key }),
+            Stamped::new(at(10), Observation::Presented { key }),
+            Stamped::new(at(11), Observation::SwapChainDestroyed { key }),
+        ];
+        let decoded =
+            [2, 12].map(|s| VideoDecoded { time: at(s), pid: GPU, depth: VideoDepth::EightBit }).to_vec();
+        let opts = Options {
+            capture: Path::new("session.rec"),
+            window: Hwnd(0x100),
+            gpu: GPU,
+            size: (1930, 1187),
+            peers: &[],
+            until: until.map(Duration::from_secs),
+            note: "a test",
+        };
+        let fixture = reduce(&opts, &PresentationState::new(), events, decoded).expect("reduced");
+        fixture.lines().skip_while(|l| *l != "events").skip(1).map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn until_ends_the_fixture_that_long_into_the_capture() {
+        let kept = ["0 create 1 87 1930x1187 flags=0x0 complete", "1000 present 1", "2000 decode 8-bit"];
+        let later = ["10000 present 1", "11000 destroy 1", "12000 decode 8-bit"];
+        assert_eq!(reduced(None), [kept, later].concat());
+        assert_eq!(reduced(Some(10)), [&kept[..], &later[..1]].concat());
+        assert_eq!(reduced(Some(5)), kept);
+    }
 }
