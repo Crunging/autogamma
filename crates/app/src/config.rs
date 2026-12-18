@@ -231,6 +231,7 @@ mod tests {
     use autogamma_core::policy::Correction;
 
     use super::*;
+    use crate::scratch::Scratch;
 
     #[test]
     fn round_trips_through_toml() {
@@ -287,24 +288,6 @@ mod tests {
         assert!(!file.changed_on_disk());
         assert_eq!(ConfigFile::at(file.path().to_owned()).load().unwrap(), config);
         fs::remove_dir_all(&dir).unwrap();
-    }
-
-    /// A temporary folder, removed on drop.
-    struct Scratch(PathBuf);
-
-    impl Scratch {
-        fn new(name: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!("autogamma-{name}-{}", std::process::id()));
-            let _ = fs::remove_dir_all(&dir);
-            fs::create_dir_all(&dir).unwrap();
-            Self(dir)
-        }
-    }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
     }
 
     /// Per-app choices with a typo in the last one.

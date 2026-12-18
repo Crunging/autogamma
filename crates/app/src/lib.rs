@@ -21,6 +21,8 @@ pub mod probe;
 pub mod protected_dir;
 pub mod pump;
 pub mod replica;
+#[cfg(test)]
+mod scratch;
 pub mod service;
 pub mod tray;
 pub mod update;
