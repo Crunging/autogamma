@@ -298,8 +298,7 @@ fn brave_video_session_beside_two_more_windows() {
 /// A recorded session in Steam's client, whose store pages are Chromium, in a 1930x1187 window. Pages
 /// switch between SDR and FP16 for wide color, both corrected, while 8-bit video decodes. RTX Video HDR
 /// makes two videos HDR10: a 306x172 one at 227 s and a 780x438 store trailer at 374 s, 15% of the
-/// window. While an eighth of the window was enough, the trailer took the correction off for 2.2 s.
-/// Neither covers a quarter, so the window is never HDR.
+/// window. Neither covers a quarter, so the window is never HDR.
 #[test]
 fn steam_store_trailer_leaves_the_page_in_charge() {
     const WIDE: &str = "a page drawn in FP16, only 8-bit video decoded";

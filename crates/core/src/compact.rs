@@ -10,23 +10,6 @@ use std::time::Duration;
 use crate::state::Effect;
 use crate::{Hwnd, MonoTime, Observation, Pid, Stamped, SurfaceLuid, SwapChainKey};
 
-#[derive(Clone, Copy, Debug)]
-pub struct CompactorConfig {
-    pub present_heartbeat: Duration,
-    pub window_heartbeat: Duration,
-    pub surface_heartbeat: Duration,
-}
-
-impl Default for CompactorConfig {
-    fn default() -> Self {
-        Self {
-            present_heartbeat: Duration::from_secs(1),
-            window_heartbeat: Duration::from_secs(1),
-            surface_heartbeat: Duration::from_secs(5),
-        }
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Subject {
     Presents(SwapChainKey),
@@ -36,14 +19,13 @@ enum Subject {
 
 #[derive(Debug, Default)]
 pub struct Compactor {
-    cfg: CompactorConfig,
     last_forwarded: HashMap<Subject, MonoTime>,
 }
 
 impl Compactor {
     #[must_use]
-    pub fn new(cfg: CompactorConfig) -> Self {
-        Self { cfg, last_forwarded: HashMap::new() }
+    pub fn new() -> Self {
+        Self::default()
     }
 
     /// Whether to forward `s`, given what applying it to the state did.
@@ -67,7 +49,7 @@ impl Compactor {
                 true
             }
             (Effect::Refreshed, Some(subject)) => {
-                let heartbeat = self.heartbeat(subject);
+                let heartbeat = heartbeat(subject);
                 let due = self
                     .last_forwarded
                     .get(&subject)
@@ -88,13 +70,12 @@ impl Compactor {
     fn forget_pid(&mut self, pid: Pid) {
         self.last_forwarded.retain(|s, _| !matches!(s, Subject::Presents(k) if k.pid == pid));
     }
+}
 
-    fn heartbeat(&self, subject: Subject) -> Duration {
-        match subject {
-            Subject::Presents(_) => self.cfg.present_heartbeat,
-            Subject::Window(_) => self.cfg.window_heartbeat,
-            Subject::Surface(_) => self.cfg.surface_heartbeat,
-        }
+const fn heartbeat(subject: Subject) -> Duration {
+    match subject {
+        Subject::Presents(_) | Subject::Window(_) => Duration::from_secs(1),
+        Subject::Surface(_) => Duration::from_secs(5),
     }
 }
 
@@ -121,7 +102,7 @@ mod tests {
     #[test]
     fn presents_are_thinned_to_heartbeats_and_replica_stays_equivalent() {
         let (mut origin, mut replica) = (PresentationState::new(), PresentationState::new());
-        let mut c = Compactor::new(CompactorConfig::default());
+        let mut c = Compactor::new();
         let key = SwapChainKey::new(1, 0xA);
         let mut forwarded = 0;
         for frame in 0..600u64 {
@@ -139,7 +120,7 @@ mod tests {
 
     #[test]
     fn changes_always_pass_and_ignored_never_do() {
-        let mut c = Compactor::new(CompactorConfig::default());
+        let mut c = Compactor::new();
         let s = Stamped::new(T0, Observation::DwmWindowFlip { hwnd: Hwnd(1), surface: SurfaceLuid(1) });
         assert!(c.admit(&s, Effect::Changed));
         assert!(c.admit(&s, Effect::Changed));
@@ -151,7 +132,7 @@ mod tests {
 
     #[test]
     fn exit_forgets_presents() {
-        let mut c = Compactor::new(CompactorConfig::default());
+        let mut c = Compactor::new();
         let key = SwapChainKey::new(7, 1);
         assert!(c.admit(&Stamped::new(T0, Observation::Presented { key }), Effect::Changed));
         c.admit(&Stamped::new(T0, Observation::ProcessExited { pid: Pid(7) }), Effect::Changed);
