@@ -34,17 +34,6 @@ pub(super) struct Settle {
     reassert: bool,
 }
 
-/// What the display side of one heartbeat does.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Beat {
-    /// Re-read the displays. Windows sends no message to rely on when the SDR content brightness
-    /// slider moves, and the correction depends on that level, so re-reading every beat is how a
-    /// new one is followed within a second.
-    pub(super) refresh: bool,
-    /// Verify guarded ramps and retry releases.
-    pub(super) guard: bool,
-}
-
 impl Settle {
     /// Notes `event` at `now`. Returns whether to (re)start the [`SETTLE`] timer: yes, unless
     /// events have kept coming for [`SETTLE_MAX`] and the timer already running should fire.
@@ -64,13 +53,6 @@ impl Settle {
     /// guarded ramp again: a driver may have dropped one without read-back showing it.
     pub(super) fn settled(&mut self) -> bool {
         std::mem::take(self).reassert
-    }
-
-    /// What a heartbeat does with the displays: nothing while display events settle (the settled
-    /// refresh is moments away), else re-read them and verify the guarded ramps.
-    pub(super) const fn beat(&self) -> Beat {
-        let quiet = !self.pending();
-        Beat { refresh: quiet, guard: quiet }
     }
 }
 
@@ -126,19 +108,13 @@ mod tests {
     }
 
     #[test]
-    fn the_heartbeat_leaves_the_displays_alone_while_events_settle() {
+    fn events_are_pending_until_the_displays_settle() {
         let mut settle = Settle::default();
+        assert!(!settle.pending());
         settle.note(DisplayEvent::Changed, Instant::now());
-        assert_eq!(settle.beat(), Beat { refresh: false, guard: false });
+        assert!(settle.pending());
         settle.settled();
-        assert_eq!(settle.beat(), Beat { refresh: true, guard: true });
-    }
-
-    #[test]
-    fn every_quiet_heartbeat_re_reads_the_displays() {
-        // So a new SDR white level, which comes with no message to rely on, is followed within a beat.
-        let settle = Settle::default();
-        assert_eq!(settle.beat(), Beat { refresh: true, guard: true });
+        assert!(!settle.pending());
     }
 
     #[test]

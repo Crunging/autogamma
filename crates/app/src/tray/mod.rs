@@ -513,8 +513,11 @@ impl App {
         self.shared.state_seen();
         self.unstick_link();
         FOCUS_POSTED.store(false, Ordering::Release);
-        let beat = self.settle.beat();
-        if beat.refresh {
+        // While display events settle the displays are left alone: the settled refresh is moments
+        // away. Otherwise they are re-read every beat, since Windows sends no message to rely on when
+        // the SDR content brightness slider moves, and the correction depends on that level.
+        let settling = self.settle.pending();
+        if !settling {
             self.refresh_displays(false);
         }
         if self.beats.is_multiple_of(2) {
@@ -525,7 +528,7 @@ impl App {
         }
         // Also while paused or disconnected: nothing is guarded then, but a correction whose removal
         // failed is retried until it is gone.
-        if beat.guard {
+        if !settling {
             let restored = self.corrector.verify_and_restore();
             if restored > 0 {
                 tracing::info!(restored, "re-applied gamma ramps something else overwrote");
