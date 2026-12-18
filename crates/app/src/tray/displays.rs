@@ -1,12 +1,12 @@
 //! Deciding and applying: what each managed display shows, and the gamma ramp it gets.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use autogamma_display::{Display, DisplayId, active_displays};
 use windows::Win32::UI::WindowsAndMessaging::SetTimer;
 
 use super::settle::{self, DisplayEvent};
-use super::{App, TIMER_DEADLINE, TIMER_DISPLAYS, outage};
+use super::{App, TIMER_DEADLINE, TIMER_DISPLAYS, TIMER_WATCH, outage};
 use crate::controller::Assessment;
 use crate::live::LiveEnvironment;
 
@@ -70,6 +70,7 @@ impl App {
                 mode = %stable.mode,
                 %correction,
                 reason = stable.decision.reason.label(),
+                cause = self.cause,
                 "applied",
             ),
             Err(e) => {
@@ -133,18 +134,19 @@ impl App {
     /// Re-reads the displays and, if they changed (or `force`, after a settings change), recomputes which
     /// ones are managed.
     pub(super) fn refresh_displays(&mut self, force: bool) {
-        let fresh = match active_displays() {
-            Ok(fresh) => fresh,
-            Err(e) => {
-                tracing::warn!("enumerating displays: {e}");
-                return;
-            }
-        };
+        match active_displays() {
+            Ok(fresh) => self.adopt_displays(fresh, force),
+            Err(e) => tracing::warn!("enumerating displays: {e}"),
+        }
+    }
+
+    /// Switches to the displays as just read if they changed (or `force`).
+    fn adopt_displays(&mut self, fresh: Vec<Display>, force: bool) {
         if !force && fresh == self.displays {
             return;
         }
         let managed = self.config.managed_ids(&fresh);
-        tracing::info!(?managed, "displays changed");
+        tracing::info!(?managed, cause = self.cause, "displays changed");
         // Displays leaving management (HDR switched off, excluded) go back to identity: a PQ-domain
         // ramp would wreck an SDR signal.
         for id in self.managed.iter().filter(|id| !managed.contains(id)) {
@@ -159,6 +161,57 @@ impl App {
         self.managed = managed;
         self.controller.reissue_all();
         self.evaluate();
+    }
+
+    /// Puts back every correction something else replaced. Returns whether there was one.
+    pub(super) fn restore_ramps(&mut self) -> bool {
+        let restored = self.corrector.verify_and_restore();
+        if restored > 0 {
+            tracing::info!(restored, cause = self.cause, "re-applied gamma ramps something else overwrote");
+        }
+        restored > 0
+    }
+
+    /// Something happened that Windows may follow with a ramp reset or a new SDR white level: check
+    /// the displays closely for a moment (see [`super::watch`]).
+    pub(super) fn watch_closely(&mut self) {
+        let wait = self.watch.start(Instant::now());
+        self.set_watch_timer(wait);
+    }
+
+    /// A close check: a new SDR white level is followed, and a correction something replaced is put
+    /// back.
+    pub(super) fn close_check(&mut self) {
+        self.kill_timer(TIMER_WATCH);
+        // While display events settle the displays are left alone, as on the heartbeat. The settled
+        // refresh starts the watch again.
+        if self.settle.pending() {
+            self.watch.stop();
+            return;
+        }
+        match active_displays() {
+            Ok(fresh) if white_levels_apart(&self.displays, &fresh) => self.adopt_displays(fresh, false),
+            // More than a brightness changed, and Windows has yet to say so (a notice can outrun
+            // its message): a display may be mid-switch, so this is the display event it will be.
+            Ok(_) => {
+                self.release_displays_leaving_hdr();
+                self.display_event(DisplayEvent::Changed);
+                self.watch.stop();
+                return;
+            }
+            Err(e) => tracing::debug!("enumerating displays: {e}"),
+        }
+        let restored = self.restore_ramps();
+        let wait = self.watch.checked(Instant::now(), restored);
+        self.set_watch_timer(wait);
+    }
+
+    fn set_watch_timer(&self, wait: Option<Duration>) {
+        if let Some(wait) = wait {
+            let wait = u32::try_from(wait.as_millis()).unwrap_or(u32::MAX);
+            // SAFETY: our window.
+            unsafe { SetTimer(Some(self.hwnd), TIMER_WATCH, wait, None) };
+        }
     }
 
     /// The service has been gone for [`outage::GRACE`]: hand the displays back to Windows (see
@@ -205,6 +258,16 @@ impl App {
     }
 }
 
+/// Whether `fresh` is `known` but for SDR white levels (or no different at all): the same displays
+/// in the same places and modes.
+fn white_levels_apart(known: &[Display], fresh: &[Display]) -> bool {
+    known.len() == fresh.len()
+        && known
+            .iter()
+            .zip(fresh)
+            .all(|(a, b)| Display { sdr_white_nits: b.sdr_white_nits, ..a.clone() } == *b)
+}
+
 /// The managed displays that `fresh` shows out of HDR.
 fn left_hdr<'a>(managed: &[DisplayId], fresh: &'a [Display]) -> impl Iterator<Item = &'a Display> {
     fresh.iter().filter(|display| !display.hdr && managed.contains(&display.id))
@@ -226,6 +289,18 @@ mod tests {
             hdr,
             sdr_white_nits: 203.0,
         }
+    }
+
+    #[test]
+    fn a_new_white_level_is_told_from_any_other_display_change() {
+        let known = [display("A", true), display("B", false)];
+        assert!(white_levels_apart(&known, &known));
+        let brighter = [Display { sdr_white_nits: 320.0, ..known[0].clone() }, known[1].clone()];
+        assert!(white_levels_apart(&known, &brighter));
+        let hdr_off = [Display { hdr: false, ..known[0].clone() }, known[1].clone()];
+        assert!(!white_levels_apart(&known, &hdr_off));
+        assert!(!white_levels_apart(&known, &known[..1]), "a display gone");
+        assert!(!white_levels_apart(&known, &[known[1].clone(), known[0].clone()]), "another order");
     }
 
     #[test]

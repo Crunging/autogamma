@@ -10,7 +10,8 @@
 //! its menu in the Windows app theme, `setup` runs the elevated helper, `updates` the self-updater, and
 //! `link` keeps the service connection. Window messages reach the app as `event`s through `dispatch`,
 //! which opens the menu and dialogs `modal` lines up only between handlers: a message that comes in
-//! while one is open is handled as usual.
+//! while one is open is handled as usual. `notices` brings changes Windows sends no message for, and
+//! `watch` checks the displays closely for a moment after anything a ramp reset may follow.
 
 mod dispatch;
 mod displays;
@@ -19,6 +20,7 @@ mod icon;
 mod link;
 mod menu;
 mod modal;
+mod notices;
 mod outage;
 mod settle;
 mod setup;
@@ -26,14 +28,16 @@ mod shell;
 mod state;
 mod theme;
 mod updates;
+mod watch;
 
 use std::ffi::OsStr;
 use std::os::windows::io::AsRawHandle as _;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use autogamma_core::policy::Correction;
@@ -71,6 +75,7 @@ use self::settle::{DisplayEvent, DisplayPower, Settle};
 use self::setup::{HelperOutcome, HelperTask};
 use self::state::StateFile;
 use self::updates::{UpdateDone, Updates};
+use self::watch::Watch;
 use crate::config::{self, Config, ConfigError, ConfigFile};
 use crate::controller::{Assessment, Controller};
 use crate::corrector::Corrector;
@@ -89,10 +94,22 @@ const WM_APP_FOCUS: u32 = WM_APP + 4;
 /// A worker thread finished: drain [`App::done`].
 const WM_APP_WORK_DONE: u32 = WM_APP + 5;
 const WM_APP_ANOTHER_INSTANCE: u32 = WM_APP + 6;
+/// A monitor's stored settings changed (see [`notices`]).
+const WM_APP_MONITORS: u32 = WM_APP + 7;
+/// Something in the settings folder changed (see [`notices`]).
+const WM_APP_SETTINGS: u32 = WM_APP + 8;
 
 const TIMER_HEARTBEAT: usize = 1;
 const TIMER_DEADLINE: usize = 2;
 const TIMER_DISPLAYS: usize = 3;
+/// The next close check of the displays (see [`watch`]).
+const TIMER_WATCH: usize = 4;
+/// The settings folder has been quiet for [`SETTINGS_QUIET`].
+const TIMER_SETTINGS: usize = 5;
+
+/// How long the settings folder must stay unchanged before the file is read: a program saving it may
+/// empty it first and write it a moment later, and what is there in between is not what was saved.
+const SETTINGS_QUIET: Duration = Duration::from_millis(250);
 
 const TRAY_ID: u32 = 1;
 
@@ -303,6 +320,13 @@ struct App {
     /// installed copy: from then on nothing is handled or opened, so no event still waiting can
     /// correct a display again.
     leaving: bool,
+    /// The close checks of the displays that follow anything a ramp reset may follow.
+    watch: Watch,
+    /// What the app is acting on, for the logs: see [`Event::cause`].
+    cause: &'static str,
+    /// When the settings file is read after a notice that its folder changed: [`SETTINGS_QUIET`]
+    /// after the last one.
+    settings_due: Option<Instant>,
 }
 
 impl App {
@@ -362,6 +386,9 @@ impl App {
             outage: Outage::default(),
             modals: Modals::default(),
             leaving: false,
+            watch: Watch::default(),
+            cause: "start",
+            settings_due: None,
         }
     }
 
@@ -375,6 +402,16 @@ impl App {
         match link::spawn(Arc::clone(&self.shared), notify) {
             Ok(thread) => self.link_thread = Some(thread),
             Err(e) => tracing::error!("starting the service link: {e}"),
+        }
+        let target = notices::Target {
+            hwnd: self.hwnd.0.expose_provenance(),
+            monitors_changed: WM_APP_MONITORS,
+            settings_touched: WM_APP_SETTINGS,
+        };
+        let settings_dir =
+            self.config_file.as_ref().and_then(|file| file.path().parent()).map(Path::to_owned);
+        if let Err(e) = notices::spawn(target, settings_dir) {
+            tracing::warn!("no change notices (the heartbeat still checks): {e}");
         }
         self.install_hooks();
         if self.config.paused {
@@ -438,14 +475,21 @@ impl App {
     fn heartbeat(&mut self) {
         self.beats += 1;
         self.unstick_link();
-        // While display events settle the displays are left alone: the settled refresh is moments
-        // away. Otherwise they are re-read every beat, since Windows sends no message to rely on when
-        // the SDR content brightness slider moves, and the correction depends on that level.
-        let settling = self.settle.pending();
-        if !settling {
+        // The displays are left alone while display events settle (the settled refresh is moments
+        // away) and while close checks run (they do the same many times a second). Otherwise this is
+        // the net under the notices: a notice and the close checks after it should have brought every
+        // change first (see `notices` and `watch`), and whatever is still found here is logged with
+        // the heartbeat as its cause. That is how to tell whether the net still catches anything.
+        let now = Instant::now();
+        let checked_elsewhere = self.settle.pending() || self.watch.active(now);
+        if !checked_elsewhere {
             self.refresh_displays(false);
         }
-        if self.beats.is_multiple_of(2) {
+        // Not while a save is being waited out; and at once if the timer for that never came.
+        if self.settings_due.is_some_and(|due| now >= due)
+            || (self.settings_due.is_none() && self.beats.is_multiple_of(2))
+        {
+            self.settings_due = None;
             self.reload_config_if_changed();
         }
         if self.beats.is_multiple_of(replica::PRUNE_INTERVAL.as_secs()) {
@@ -453,11 +497,8 @@ impl App {
         }
         // Also while paused or disconnected: nothing is guarded then, but a correction whose removal
         // failed is retried until it is gone.
-        if !settling {
-            let restored = self.corrector.verify_and_restore();
-            if restored > 0 {
-                tracing::info!(restored, "re-applied gamma ramps something else overwrote");
-            }
+        if !checked_elsewhere {
+            self.restore_ramps();
         }
         self.update_tick();
         self.evaluate();
@@ -487,7 +528,7 @@ impl App {
         }
         match file.load() {
             Ok(config) => {
-                tracing::info!("settings file changed; reloading");
+                tracing::info!(cause = self.cause, "settings file changed; reloading");
                 self.config_error = None;
                 self.set_config(config);
             }
@@ -753,16 +794,41 @@ impl Handler for App {
         if self.leaving {
             return;
         }
+        self.cause = event.cause();
         match event {
             Event::IconClicked => self.icon_clicked(),
+            // Not a reason to watch closely, though a game that rebuilds its swapchain without
+            // leaving the front gets its ramp reset too: on a busy desktop some app or other changes
+            // how it presents many times a minute, and the close checks would hardly ever stop. The
+            // heartbeat puts that ramp back, and its log line says how often it comes to that.
             Event::StateChanged => {
                 self.shared.state_seen();
                 self.evaluate();
             }
+            // A game coming to the front or leaving it is when Windows resets its display's ramp.
             Event::FocusChanged => {
                 FOCUS_POSTED.store(false, Ordering::Release);
                 self.evaluate();
+                self.watch_closely();
             }
+            // The new white level can be read only a moment from now, and Windows resets the ramp a
+            // moment after that: the close checks find both.
+            Event::MonitorsChanged => {
+                notices::monitors_seen();
+                self.watch_closely();
+            }
+            Event::SettingsTouched => {
+                self.settings_due = Some(Instant::now() + SETTINGS_QUIET);
+                let wait = u32::try_from(SETTINGS_QUIET.as_millis()).unwrap_or(u32::MAX);
+                // SAFETY: our window. Setting a running timer starts its wait over.
+                unsafe { SetTimer(Some(self.hwnd), TIMER_SETTINGS, wait, None) };
+            }
+            Event::SettingsSaved => {
+                self.kill_timer(TIMER_SETTINGS);
+                self.settings_due = None;
+                self.reload_config_if_changed();
+            }
+            Event::CloseCheck => self.close_check(),
             Event::LinkChanged => self.on_link_status(),
             Event::WorkDone => self.drain_work(),
             Event::AnotherInstance => {
@@ -777,6 +843,7 @@ impl Handler for App {
             Event::DisplaysSettled => {
                 self.kill_timer(TIMER_DISPLAYS);
                 self.settle_displays();
+                self.watch_closely();
             }
             // Topology, resolution, HDR toggles and SDR white level changes: let them settle first.
             Event::DisplaysChanged => {
