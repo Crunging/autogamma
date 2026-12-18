@@ -18,7 +18,6 @@ pub(super) enum Command {
     TogglePause,
     SetGamma(Gamma),
     ToggleAutoHdr,
-    ToggleBrowserHdr,
     /// `None` returns the app to automatic.
     AppOverride {
         exe: String,
@@ -78,7 +77,6 @@ pub(super) struct MenuState {
     pub(super) paused: bool,
     pub(super) gamma: Gamma,
     pub(super) auto_hdr: Correction,
-    pub(super) browser_hdr: Correction,
     pub(super) autostart: bool,
     pub(super) service_installed: bool,
     pub(super) service_healthy: bool,
@@ -125,11 +123,6 @@ pub(super) fn build(state: &MenuState) -> Vec<Entry> {
         "Correct Auto HDR games",
         Command::ToggleAutoHdr,
         state.auto_hdr == Correction::On,
-    ));
-    entries.push(Entry::check(
-        "Correct browser HDR",
-        Command::ToggleBrowserHdr,
-        state.browser_hdr == Correction::On,
     ));
     entries.push(Entry::Submenu {
         text: "Target gamma".into(),
@@ -256,7 +249,6 @@ mod tests {
             paused: false,
             gamma: Gamma::G22,
             auto_hdr: Correction::On,
-            browser_hdr: Correction::On,
             autostart: false,
             service_installed: true,
             service_healthy: true,

@@ -651,7 +651,6 @@ impl App {
             paused: self.config.paused,
             gamma: self.config.gamma,
             auto_hdr: self.config.policy.auto_hdr,
-            browser_hdr: self.config.policy.browser_hdr,
             autostart: autostart::is_enabled(),
             service_installed: !matches!(self.status, LinkStatus::NotInstalled),
             service_healthy: self.status.is_connected() || matches!(self.status, LinkStatus::Connecting),
@@ -664,9 +663,6 @@ impl App {
             Command::TogglePause => self.update_config(|c| c.paused = !c.paused),
             Command::SetGamma(gamma) => self.update_config(|c| c.gamma = gamma),
             Command::ToggleAutoHdr => self.update_config(|c| c.policy.auto_hdr = c.policy.auto_hdr.toggled()),
-            Command::ToggleBrowserHdr => {
-                self.update_config(|c| c.policy.browser_hdr = c.policy.browser_hdr.toggled());
-            }
             Command::AppOverride { exe, correction } => {
                 self.update_config(|c| c.policy.set_app_override(&exe, correction));
             }

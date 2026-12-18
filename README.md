@@ -16,7 +16,7 @@ helps: on for SDR, off for native HDR, switching as you move between apps.
 | Windows Auto HDR game (SDR content, upgraded by Windows) | on (tray toggle) |
 | Native HDR game or player (HDR10, scRGB, HLG) | off |
 | Browser video sent as HDR (HDR video, or SDR video expanded by NVIDIA RTX Video HDR) covering a quarter of the window or more | off |
-| Browser page drawn in HDR while the browser decodes HDR video (playing or paused) | off (tray toggle) |
+| Browser page drawn in HDR while the browser decodes HDR video (playing or paused) | off |
 | Browser page drawn in HDR for wide-gamut color (a phone or Mac photo, Brave's New Tab page) | on |
 | Can't tell | on |
 
@@ -30,7 +30,8 @@ page drawn in HDR uncorrected, as earlier versions did.
 A smaller video, such as a hover preview, a small embed or a store trailer in Steam, leaves the page
 around it in charge, so the screen does not change for it.
 
-Any app can be overridden from the tray menu ("Always correct" / "Never correct").
+Any app can be overridden from the tray menu ("Always correct" / "Never correct"). "Always correct" on
+a browser keeps it corrected even while it shows HDR video.
 
 ## How it works
 
