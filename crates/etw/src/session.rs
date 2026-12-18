@@ -1,5 +1,3 @@
-use std::time::Duration;
-
 use autogamma_core::decode::Provider;
 use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_SUCCESS, WIN32_ERROR};
 use windows::Win32::System::Diagnostics::Etw::{
@@ -16,29 +14,11 @@ use crate::EtwError;
 const EVENT_TRACE_USE_MS_FLUSH_TIMER: u32 = 0x0000_0010;
 /// `Wnode.ClientContext`: stamp events with raw QPC.
 const CLOCK_QPC: u32 = 1;
-
-#[derive(Clone, Debug)]
-pub struct SessionConfig {
-    pub name: String,
-    pub buffer_kb: u32,
-    pub min_buffers: u32,
-    pub max_buffers: u32,
-    /// How often partly filled buffers are flushed: the floor on delivery latency for quiet providers.
-    pub flush: Duration,
-}
-
-impl SessionConfig {
-    #[must_use]
-    pub fn realtime(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            buffer_kb: 64,
-            min_buffers: 4,
-            max_buffers: 64,
-            flush: Duration::from_millis(100),
-        }
-    }
-}
+const BUFFER_KB: u32 = 64;
+const MIN_BUFFERS: u32 = 4;
+const MAX_BUFFERS: u32 = 64;
+/// How often partly filled buffers are flushed: the floor on delivery latency for quiet providers.
+const FLUSH_MS: u32 = 100;
 
 /// Counters ETW keeps for a session.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -58,26 +38,27 @@ pub struct Session {
 }
 
 impl Session {
-    /// Starts the session, replacing a stale one with the same name (left behind by a crash).
-    pub fn start(cfg: &SessionConfig) -> Result<Self, EtwError> {
+    /// Starts a real-time session `name`, replacing a stale one with the same name (left behind by a
+    /// crash).
+    pub fn start(name: &str) -> Result<Self, EtwError> {
         let mut replaced = false;
         loop {
-            let mut props = Properties::new(&cfg.name);
-            props.configure(cfg);
+            let mut props = Properties::new(name);
             let mut handle = CONTROLTRACE_HANDLE::default();
-            let name = wide(&cfg.name);
-            // SAFETY: `handle` is a valid out pointer, `name` is NUL-terminated, and `props` is a
+            let wide_name = wide(name);
+            // SAFETY: `handle` is a valid out pointer, `wide_name` is NUL-terminated, and `props` is a
             // correctly sized EVENT_TRACE_PROPERTIES buffer with room for the session name.
-            let status = unsafe { StartTraceW(&raw mut handle, PCWSTR(name.as_ptr()), props.as_mut_ptr()) };
+            let status =
+                unsafe { StartTraceW(&raw mut handle, PCWSTR(wide_name.as_ptr()), props.as_mut_ptr()) };
             match status {
                 ERROR_SUCCESS => {
-                    tracing::debug!(name = cfg.name, "ETW session started");
-                    return Ok(Self { handle, name: cfg.name.clone(), running: true });
+                    tracing::debug!(name, "ETW session started");
+                    return Ok(Self { handle, name: name.to_owned(), running: true });
                 }
                 ERROR_ALREADY_EXISTS if !replaced => {
-                    tracing::info!(name = cfg.name, "stopping stale ETW session");
+                    tracing::info!(name, "stopping stale ETW session");
                     replaced = true;
-                    Self::stop_by_name(&cfg.name)?;
+                    Self::stop_by_name(name)?;
                 }
                 other => return Err(EtwError::from_status("StartTraceW", other)),
             }
@@ -201,8 +182,17 @@ struct Properties {
 impl Properties {
     const HEADER: usize = size_of::<EVENT_TRACE_PROPERTIES>();
 
+    /// The properties of real-time session `name`.
     fn new(name: &str) -> Self {
-        Self::with_capacity(name.encode_utf16().count() + 1, 0)
+        let mut props = Self::with_capacity(name.encode_utf16().count() + 1, 0);
+        let h = props.header_mut();
+        h.Wnode.ClientContext = CLOCK_QPC;
+        h.BufferSize = BUFFER_KB;
+        h.MinimumBuffers = MIN_BUFFERS;
+        h.MaximumBuffers = MAX_BUFFERS;
+        h.LogFileMode = EVENT_TRACE_REAL_TIME_MODE | EVENT_TRACE_USE_MS_FLUSH_TIMER;
+        h.FlushTimer = FLUSH_MS;
+        props
     }
 
     /// Room for `name_chars` and `file_chars` UTF-16 units (each including its NUL).
@@ -217,16 +207,6 @@ impl Properties {
             header.LogFileNameOffset = u32::try_from(Self::HEADER + 2 * name_chars).expect("small buffer");
         }
         props
-    }
-
-    fn configure(&mut self, cfg: &SessionConfig) {
-        let h = self.header_mut();
-        h.Wnode.ClientContext = CLOCK_QPC;
-        h.BufferSize = cfg.buffer_kb;
-        h.MinimumBuffers = cfg.min_buffers;
-        h.MaximumBuffers = cfg.max_buffers;
-        h.LogFileMode = EVENT_TRACE_REAL_TIME_MODE | EVENT_TRACE_USE_MS_FLUSH_TIMER;
-        h.FlushTimer = u32::try_from(cfg.flush.as_millis()).unwrap_or(u32::MAX).max(1);
     }
 
     fn header(&self) -> &EVENT_TRACE_PROPERTIES {
@@ -274,8 +254,7 @@ mod tests {
 
     #[test]
     fn realtime_config_uses_millisecond_flush() {
-        let mut p = Properties::new("x");
-        p.configure(&SessionConfig::realtime("x"));
+        let p = Properties::new("x");
         let h = p.header();
         assert_eq!(h.LogFileMode, EVENT_TRACE_REAL_TIME_MODE | EVENT_TRACE_USE_MS_FLUSH_TIMER);
         assert_eq!(h.FlushTimer, 100);

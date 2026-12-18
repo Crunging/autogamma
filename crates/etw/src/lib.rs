@@ -17,4 +17,4 @@ pub use clock::{now, qpc_frequency};
 pub use consumer::{Consumer, ConsumerFailure};
 pub use error::EtwError;
 pub use event::EventRecord;
-pub use session::{Session, SessionConfig, SessionStats};
+pub use session::{Session, SessionStats};

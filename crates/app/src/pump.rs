@@ -15,7 +15,7 @@ use autogamma_core::decode::{Decoded, Provider, RawEvent, VideoEvent, decode};
 use autogamma_core::protocol::{Health, ServerMessage};
 use autogamma_core::video::VideoDecoders;
 use autogamma_core::{MonoTime, Observation, PresentationState, Stamped};
-use autogamma_etw::{Consumer, ConsumerFailure, EtwError, EventRecord, Session, SessionConfig};
+use autogamma_etw::{Consumer, ConsumerFailure, EtwError, EventRecord, Session};
 
 /// Session name used by the service.
 pub const SERVICE_SESSION: &str = "autogamma";
@@ -190,7 +190,7 @@ impl Pump {
         name: &str,
         on_failure: impl Fn(ConsumerFailure) + Send + Sync + 'static,
     ) -> Result<Self, EtwError> {
-        let session = Arc::new(Session::start(&SessionConfig::realtime(name))?);
+        let session = Arc::new(Session::start(name)?);
         // Process lifetimes first, so a recycled PID's start is seen before its new swapchains.
         for provider in [Provider::KernelProcess, Provider::DwmCore, Provider::Dxgi, Provider::Direct3D11] {
             session.enable(provider)?;
