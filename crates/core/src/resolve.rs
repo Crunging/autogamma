@@ -550,6 +550,17 @@ mod tests {
     }
 
     #[test]
+    fn a_new_sdr_swapchain_at_a_recycled_address_does_not_inherit_hdr() {
+        // The HDR10 swapchain's destroy event is lost, and a new 8-bit one is created at its address.
+        let mut w = World::new();
+        w.create(10, 1, R10G10B10A2, false, 0x100, T0).color_space(10, 1, 12, T0).present(10, 1, T0);
+        assert_eq!(w.resolve(0x100, 10, T0).mode, Hdr10);
+        w.create(10, 1, B8G8R8A8, false, 0x200, at(5.0)).present(10, 1, at(5.0));
+        let v = w.resolve(0x200, 10, at(5.0));
+        assert_eq!((v.mode, v.source), (Sdr, Source::Dxgi), "{v}");
+    }
+
+    #[test]
     fn fp16_defaults_to_scrgb() {
         let mut w = World::new();
         w.create(100, 0xA, FP16, false, 0, T0);
