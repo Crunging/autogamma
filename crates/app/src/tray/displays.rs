@@ -30,8 +30,14 @@ impl App {
             self.controller.state_replaced();
         }
         let env = LiveEnvironment { desktop: &self.desktop, displays: &self.displays };
-        let assessments =
-            self.controller.tick(&env, replica.state(), &self.config.policy, &self.managed, now);
+        let assessments = self.controller.tick(
+            &env,
+            replica.state(),
+            replica.video(),
+            &self.config.policy,
+            &self.managed,
+            now,
+        );
         drop(replica);
 
         if !self.config.paused {

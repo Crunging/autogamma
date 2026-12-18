@@ -2,7 +2,7 @@
 //!
 //! Real-time ETW needs administrator rights, the tray must not, so the privileged half is this small
 //! `LocalSystem` service. It never touches displays, windows or other processes: it only consumes
-//! the DXGI, DWM and Kernel-Process event streams, exactly like `PresentMon`.
+//! the DXGI, Direct3D 11, DWM and Kernel-Process event streams, exactly like `PresentMon`.
 
 use std::ffi::OsString;
 use std::sync::mpsc;

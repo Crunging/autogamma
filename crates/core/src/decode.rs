@@ -5,6 +5,10 @@
 //! generic parsers mis-size, zeroing every later field. Layouts here follow the manifests on Windows
 //! 11 build 26300. ETW payloads are packed: `UInt8` is 1 byte, `win:Boolean` 4 bytes, and `Pointer`
 //! the size recorded in the event header (4 for 32-bit processes).
+//!
+//! Most events become [`Observation`]s for the presentation state. Direct3D 11's video decoding events
+//! become [`VideoEvent`]s instead: they only mean something once the service has paired them (see
+//! [`crate::video`]).
 
 use thiserror::Error;
 
@@ -19,10 +23,12 @@ pub enum Provider {
     DwmCore,
     /// `Microsoft-Windows-Kernel-Process`
     KernelProcess,
+    /// `Microsoft-Windows-Direct3D11`, for its video decoding events only.
+    Direct3D11,
 }
 
 impl Provider {
-    pub const ALL: [Self; 3] = [Self::Dxgi, Self::DwmCore, Self::KernelProcess];
+    pub const ALL: [Self; 4] = [Self::Dxgi, Self::DwmCore, Self::KernelProcess, Self::Direct3D11];
 
     #[must_use]
     pub const fn guid(self) -> u128 {
@@ -30,6 +36,7 @@ impl Provider {
             Self::Dxgi => 0xca11_c036_0102_4a2d_a6ad_f03c_fed5_d3c9,
             Self::DwmCore => 0x9e9b_ba3c_2e38_40cb_99f4_9e82_8142_5164,
             Self::KernelProcess => 0x22fb_2cd6_0e7b_422b_a0c7_2fad_1fd0_e716,
+            Self::Direct3D11 => 0xdb6f_6ddb_ac77_4e88_8253_819d_f9bb_f140,
         }
     }
 
@@ -44,6 +51,7 @@ impl Provider {
             Self::Dxgi => "Microsoft-Windows-DXGI",
             Self::DwmCore => "Microsoft-Windows-Dwm-Core",
             Self::KernelProcess => "Microsoft-Windows-Kernel-Process",
+            Self::Direct3D11 => "Microsoft-Windows-Direct3D11",
         }
     }
 
@@ -77,6 +85,20 @@ impl Provider {
                 level: LEVEL_INFORMATIONAL,
                 keywords: 0x10,
                 event_ids: &[process::START, process::STOP],
+                rundown_keywords: None,
+            },
+            // The video decoding events have no keyword of their own, only their channel's. Enabling just
+            // that bit leaves every keyworded Analytic event (resources, contexts, markers: what a D3D11
+            // game logs) switched off inside the provider; the allow list drops the channel's others. Every
+            // event of this provider is win:LogAlways, so the level filters nothing.
+            Self::Direct3D11 => Subscription {
+                level: LEVEL_VERBOSE,
+                keywords: d3d11::LOGGING_CHANNEL,
+                event_ids: &[
+                    d3d11::CREATE_VIDEO_DECODER_START,
+                    d3d11::CREATE_VIDEO_DECODER_STOP,
+                    d3d11::DECODER_BEGIN_FRAME_START,
+                ],
                 rundown_keywords: None,
             },
         }
@@ -115,6 +137,24 @@ pub mod process {
     pub const STOP: u16 = 2;
 }
 
+pub mod d3d11 {
+    /// `ID3D11VideoDevice::CreateVideoDecoder` start: the requested output format.
+    pub const CREATE_VIDEO_DECODER_START: u16 = 1722;
+    /// `ID3D11VideoDevice::CreateVideoDecoder` stop: the result and the new decoder.
+    pub const CREATE_VIDEO_DECODER_STOP: u16 = 1723;
+    /// `ID3D11VideoContext::DecoderBeginFrame` start: a decoder starts a frame.
+    pub const DECODER_BEGIN_FRAME_START: u16 = 1784;
+    pub const TASK_CREATE_VIDEO_DECODER: u16 = 911;
+    pub const TASK_DECODER_BEGIN_FRAME: u16 = 942;
+    /// The keyword the manifest gives every event of its `Microsoft-Windows-Direct3D11/Logging` channel.
+    pub const LOGGING_CHANNEL: u64 = 0x4000_0000_0000_0000;
+}
+
+/// `win:Start`.
+pub const OPCODE_START: u8 = 1;
+/// `win:Stop`.
+pub const OPCODE_STOP: u8 = 2;
+
 /// Pointer width of the process that logged an event (from `EVENT_HEADER_FLAG_32_BIT_HEADER`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PointerSize {
@@ -137,10 +177,34 @@ pub struct RawEvent<'a> {
     pub provider: Provider,
     pub id: u16,
     pub version: u8,
+    pub task: u16,
+    pub opcode: u8,
     /// Process ID from the event header (the process that logged the event).
     pub pid: Pid,
+    /// Thread ID from the event header.
+    pub tid: u32,
     pub pointer_size: PointerSize,
     pub data: &'a [u8],
+}
+
+/// What one event yields.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Decoded {
+    /// A fact for the presentation state.
+    Observation(Observation),
+    /// A step of video decoding, which the service pairs and classifies ([`crate::video::VideoDecoders`]).
+    Video(VideoEvent),
+}
+
+/// What `Microsoft-Windows-Direct3D11` says about video decoding.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum VideoEvent {
+    /// `CreateVideoDecoder` began on thread `tid`, for a decoder that outputs `output`.
+    DecoderRequested { pid: Pid, tid: u32, output: Format },
+    /// That call returned on thread `tid`: the new decoder, or `None` if it failed.
+    DecoderCreated { pid: Pid, tid: u32, decoder: Option<u64> },
+    /// `DecoderBeginFrame`: `decoder` starts decoding a frame.
+    FrameStarted { pid: Pid, decoder: u64 },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Error)]
@@ -167,12 +231,14 @@ pub enum Problem {
 }
 
 /// Decodes one event. `Ok(None)` means the event is valid but carries nothing we track.
-pub fn decode(ev: &RawEvent<'_>) -> Result<Option<Observation>, DecodeError> {
+pub fn decode(ev: &RawEvent<'_>) -> Result<Option<Decoded>, DecodeError> {
     let mut r = Reader { data: ev.data, pos: 0, ptr: ev.pointer_size.bytes() };
+    let observed = |o: Result<Option<Observation>, Problem>| o.map(|o| o.map(Decoded::Observation));
     let decoded = match ev.provider {
-        Provider::Dxgi => decode_dxgi(ev, &mut r),
-        Provider::DwmCore => decode_dwm(ev.id, ev.version, &mut r),
-        Provider::KernelProcess => decode_process(ev.id, ev.version, &mut r),
+        Provider::Dxgi => observed(decode_dxgi(ev, &mut r)),
+        Provider::DwmCore => observed(decode_dwm(ev.id, ev.version, &mut r)),
+        Provider::KernelProcess => observed(decode_process(ev.id, ev.version, &mut r)),
+        Provider::Direct3D11 => decode_d3d11(ev, &mut r).map(|v| v.map(Decoded::Video)),
     };
     decoded.map_err(|problem| DecodeError { provider: ev.provider, id: ev.id, version: ev.version, problem })
 }
@@ -276,6 +342,66 @@ fn decode_process(id: u16, version: u8, r: &mut Reader<'_>) -> Result<Option<Obs
     }))
 }
 
+type VideoDecoder = fn(&RawEvent<'_>, &mut Reader<'_>) -> Result<VideoEvent, Problem>;
+
+/// The `(event id, version, task, opcode)` descriptors whose manifest template matches what their decoder
+/// reads, up to the last field it uses. A decoder output format decides whether a browser page counts as
+/// HDR video, so one of these ids under any other descriptor (a build that renumbered them) is skipped
+/// rather than read at offsets that may mean something else.
+///
+/// The manifests of Windows 10 1507 to 22H2, Windows 11 21H2 to 24H2, Server 2016 to 2025 and build
+/// 26300 all have exactly these descriptors and templates, in the Logging channel.
+const D3D11_LAYOUTS: [(u16, u8, u16, u8, VideoDecoder); 3] = [
+    (
+        d3d11::CREATE_VIDEO_DECODER_START,
+        0,
+        d3d11::TASK_CREATE_VIDEO_DECODER,
+        OPCODE_START,
+        create_video_decoder_start_v0,
+    ),
+    (
+        d3d11::CREATE_VIDEO_DECODER_STOP,
+        0,
+        d3d11::TASK_CREATE_VIDEO_DECODER,
+        OPCODE_STOP,
+        create_video_decoder_stop_v0,
+    ),
+    (
+        d3d11::DECODER_BEGIN_FRAME_START,
+        0,
+        d3d11::TASK_DECODER_BEGIN_FRAME,
+        OPCODE_START,
+        decoder_begin_frame_start_v0,
+    ),
+];
+
+fn decode_d3d11(ev: &RawEvent<'_>, r: &mut Reader<'_>) -> Result<Option<VideoEvent>, Problem> {
+    let descriptor = (ev.id, ev.version, ev.task, ev.opcode);
+    match D3D11_LAYOUTS.iter().find(|&&(i, v, t, o, _)| (i, v, t, o) == descriptor) {
+        Some((.., decoder)) => decoder(ev, r).map(Some),
+        None if D3D11_LAYOUTS.iter().any(|&(i, ..)| i == ev.id) => Err(Problem::UnknownLayout),
+        None => Ok(None),
+    }
+}
+
+fn create_video_decoder_start_v0(ev: &RawEvent<'_>, r: &mut Reader<'_>) -> Result<VideoEvent, Problem> {
+    r.skip_ptrs(1)?; // pThis
+    r.skip(16 + 4 + 4)?; // decoder profile GUID, SampleWidth, SampleHeight
+    Ok(VideoEvent::DecoderRequested { pid: ev.pid, tid: ev.tid, output: r.format("OutputFormat")? })
+}
+
+fn create_video_decoder_stop_v0(ev: &RawEvent<'_>, r: &mut Reader<'_>) -> Result<VideoEvent, Problem> {
+    let hresult = r.u32()?; // m_Ret
+    let decoder = r.ptr()?; // ppDecoder: the decoder it made
+    let created = hresult & 0x8000_0000 == 0 && decoder != 0;
+    Ok(VideoEvent::DecoderCreated { pid: ev.pid, tid: ev.tid, decoder: created.then_some(decoder) })
+}
+
+fn decoder_begin_frame_start_v0(ev: &RawEvent<'_>, r: &mut Reader<'_>) -> Result<VideoEvent, Problem> {
+    r.skip_ptrs(1)?; // pThis: the video context
+    Ok(VideoEvent::FrameStarted { pid: ev.pid, decoder: r.ptr()? })
+}
+
 struct Reader<'a> {
     data: &'a [u8],
     pos: usize,
@@ -342,9 +468,27 @@ mod tests {
         (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
     }
 
+    /// An event from a 64-bit process, with no task or opcode (as DXGI, DWM and Kernel-Process log).
+    fn event(provider: Provider, id: u16, version: u8, data: &[u8]) -> RawEvent<'_> {
+        RawEvent {
+            provider,
+            id,
+            version,
+            task: 0,
+            opcode: 0,
+            pid: Pid(1),
+            tid: 1,
+            pointer_size: PointerSize::Eight,
+            data,
+        }
+    }
+
     fn run(provider: Provider, id: u16, version: u8, pid: u32, data: &[u8]) -> Option<Observation> {
-        let ev = RawEvent { provider, id, version, pid: Pid(pid), pointer_size: PointerSize::Eight, data };
-        decode(&ev).expect("decodes")
+        match decode(&RawEvent { pid: Pid(pid), ..event(provider, id, version, data) }).expect("decodes") {
+            Some(Decoded::Observation(o)) => Some(o),
+            Some(other) => panic!("not an observation: {other:?}"),
+            None => None,
+        }
     }
 
     // Real payloads captured on the target machine (Windows 11 26300) by the C# prototype.
@@ -462,14 +606,14 @@ mod tests {
             d.extend_from_slice(&v.to_le_bytes());
         }
         let ev = RawEvent {
-            provider: Provider::Dxgi,
-            id: dxgi::SWAPCHAIN_START,
-            version: 0,
             pid: Pid(7),
             pointer_size: PointerSize::Four,
-            data: &d,
+            ..event(Provider::Dxgi, dxgi::SWAPCHAIN_START, 0, &d)
         };
-        let Ok(Some(Observation::SwapChainCreated { key, desc, .. })) = decode(&ev) else { panic!() };
+        let Ok(Some(Decoded::Observation(Observation::SwapChainCreated { key, desc, .. }))) = decode(&ev)
+        else {
+            panic!()
+        };
         assert_eq!(key.ptr, 0x00AB_CDEF);
         assert_eq!(desc.hwnd, Some(Hwnd(0x0006_0606)));
         assert_eq!((desc.width, desc.format, desc.swap_effect, desc.flags), (1920, Format(24), 4, 0x800));
@@ -491,8 +635,7 @@ mod tests {
     }
 
     fn problem(provider: Provider, id: u16, version: u8, data: &[u8]) -> Problem {
-        let ev = RawEvent { provider, id, version, pid: Pid(1), pointer_size: PointerSize::Eight, data };
-        decode(&ev).expect_err("fails").problem
+        decode(&event(provider, id, version, data)).expect_err("fails").problem
     }
 
     #[test]
@@ -575,14 +718,7 @@ mod tests {
 
     #[test]
     fn truncated_payload_reports_needed_length() {
-        let ev = RawEvent {
-            provider: Provider::Dxgi,
-            id: dxgi::SET_COLOR_SPACE1,
-            version: 0,
-            pid: Pid(1),
-            pointer_size: PointerSize::Eight,
-            data: &[0; 10],
-        };
+        let ev = event(Provider::Dxgi, dxgi::SET_COLOR_SPACE1, 0, &[0; 10]);
         assert_eq!(decode(&ev).unwrap_err().problem, Problem::Short { len: 10, needed: 12 });
     }
 
@@ -590,6 +726,177 @@ mod tests {
     fn unrelated_ids_are_ignored() {
         assert_eq!(run(Provider::Dxgi, 43, 0, 1, &[]), None);
         assert_eq!(run(Provider::DwmCore, 468, 0, 1, &[]), None);
+    }
+
+    fn push_ptr(d: &mut Vec<u8>, size: PointerSize, value: u64) {
+        match size {
+            PointerSize::Four => d.extend_from_slice(&u32::try_from(value).unwrap().to_le_bytes()),
+            PointerSize::Eight => d.extend_from_slice(&value.to_le_bytes()),
+        }
+    }
+
+    /// `CreateVideoDecoder` start for the HDR video in the trace: AV1 profile 0
+    /// {b8be4ccb-cf53-46ba-8d59-d6b8a6da5d2a}, 3840x2160 to `format`, then the decoder configuration and
+    /// the out pointer, as the manifest template lays them out.
+    fn create_decoder_start(size: PointerSize, format: u32) -> Vec<u8> {
+        let mut d = Vec::new();
+        push_ptr(&mut d, size, 0x0ACE_5000); // pThis
+        d.extend_from_slice(&hex("CB4CBEB853CFBA468D59D6B8A6DA5D2A"));
+        for v in [3840u32, 2160, format] {
+            d.extend_from_slice(&v.to_le_bytes());
+        }
+        d.extend_from_slice(&[0; 3 * 16 + 12 * 4 + 2 + 2]); // encryption GUIDs, config fields
+        push_ptr(&mut d, size, 0x0ACE_6000); // ppDecoder, not yet written
+        d
+    }
+
+    fn create_decoder_stop(size: PointerSize, hresult: u32, decoder: u64) -> Vec<u8> {
+        let mut d = hresult.to_le_bytes().to_vec();
+        push_ptr(&mut d, size, decoder);
+        d
+    }
+
+    fn begin_frame(size: PointerSize, decoder: u64) -> Vec<u8> {
+        let mut d = Vec::new();
+        for value in [0x0C0_7E47, decoder, 0x0F1E_3000] {
+            push_ptr(&mut d, size, value); // pThis, pDecoder, View
+        }
+        d.extend_from_slice(&0u32.to_le_bytes()); // ContentKeySize
+        push_ptr(&mut d, size, 0); // pContentKey
+        d
+    }
+
+    /// The Direct3D 11 descriptor each event has in the manifests.
+    fn descriptor(id: u16) -> (u16, u8) {
+        match id {
+            d3d11::CREATE_VIDEO_DECODER_START => (d3d11::TASK_CREATE_VIDEO_DECODER, OPCODE_START),
+            d3d11::CREATE_VIDEO_DECODER_STOP => (d3d11::TASK_CREATE_VIDEO_DECODER, OPCODE_STOP),
+            d3d11::DECODER_BEGIN_FRAME_START => (d3d11::TASK_DECODER_BEGIN_FRAME, OPCODE_START),
+            _ => (0, 0),
+        }
+    }
+
+    /// A Direct3D 11 event from thread 77 of process 8176, with the descriptor the manifests give `id`.
+    fn d3d11_event(id: u16, size: PointerSize, data: &[u8]) -> RawEvent<'_> {
+        let (task, opcode) = descriptor(id);
+        RawEvent {
+            task,
+            opcode,
+            pid: Pid(8176),
+            tid: 77,
+            pointer_size: size,
+            ..event(Provider::Direct3D11, id, 0, data)
+        }
+    }
+
+    fn video(ev: &RawEvent<'_>) -> VideoEvent {
+        match decode(ev) {
+            Ok(Some(Decoded::Video(v))) => v,
+            other => panic!("not a video event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn d3d11_create_video_decoder_start_gives_the_output_format() {
+        for size in [PointerSize::Eight, PointerSize::Four] {
+            let data = create_decoder_start(size, 104);
+            assert_eq!(
+                video(&d3d11_event(d3d11::CREATE_VIDEO_DECODER_START, size, &data)),
+                VideoEvent::DecoderRequested { pid: Pid(8176), tid: 77, output: Format::P010 },
+                "{size:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn d3d11_create_video_decoder_stop_gives_the_decoder_only_on_success() {
+        for size in [PointerSize::Eight, PointerSize::Four] {
+            let created = |hresult, decoder| {
+                let data = create_decoder_stop(size, hresult, decoder);
+                match video(&d3d11_event(d3d11::CREATE_VIDEO_DECODER_STOP, size, &data)) {
+                    VideoEvent::DecoderCreated { pid: Pid(8176), tid: 77, decoder } => decoder,
+                    other => panic!("{other:?}"),
+                }
+            };
+            assert_eq!(created(0, 0x0DEC_0DE0), Some(0x0DEC_0DE0), "{size:?}");
+            assert_eq!(created(0x8007_0057, 0x0DEC_0DE0), None, "E_INVALIDARG, {size:?}");
+            assert_eq!(created(1, 0), None, "S_FALSE: parameters checked, nothing made, {size:?}");
+        }
+    }
+
+    #[test]
+    fn d3d11_decoder_begin_frame_gives_the_decoder() {
+        for size in [PointerSize::Eight, PointerSize::Four] {
+            let data = begin_frame(size, 0x0DEC_0DE0);
+            assert_eq!(
+                video(&d3d11_event(d3d11::DECODER_BEGIN_FRAME_START, size, &data)),
+                VideoEvent::FrameStarted { pid: Pid(8176), decoder: 0x0DEC_0DE0 },
+                "{size:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn d3d11_short_payloads_report_needed_length() {
+        let start = create_decoder_start(PointerSize::Eight, 104);
+        let stop = create_decoder_stop(PointerSize::Eight, 0, 1);
+        let frame = begin_frame(PointerSize::Eight, 1);
+        for (id, data, needed) in [
+            (d3d11::CREATE_VIDEO_DECODER_START, &start[..35], 36),
+            (d3d11::CREATE_VIDEO_DECODER_STOP, &stop[..11], 12),
+            (d3d11::DECODER_BEGIN_FRAME_START, &frame[..15], 16),
+        ] {
+            let error = decode(&d3d11_event(id, PointerSize::Eight, data)).expect_err("short");
+            assert_eq!(error.problem, Problem::Short { len: needed - 1, needed }, "event {id}");
+        }
+    }
+
+    #[test]
+    fn d3d11_events_under_another_descriptor_are_skipped() {
+        let start = create_decoder_start(PointerSize::Eight, 104);
+        let stop = create_decoder_stop(PointerSize::Eight, 0, 1);
+        let frame = begin_frame(PointerSize::Eight, 1);
+        for (id, data) in [
+            (d3d11::CREATE_VIDEO_DECODER_START, &start),
+            (d3d11::CREATE_VIDEO_DECODER_STOP, &stop),
+            (d3d11::DECODER_BEGIN_FRAME_START, &frame),
+        ] {
+            let good = d3d11_event(id, PointerSize::Eight, data);
+            for (what, ev) in [
+                ("version 1", RawEvent { version: 1, ..good }),
+                ("another task", RawEvent { task: good.task + 1, ..good }),
+                ("another opcode", RawEvent { opcode: OPCODE_STOP + OPCODE_START - good.opcode, ..good }),
+            ] {
+                let error = decode(&ev).expect_err(what);
+                assert_eq!(error.problem, Problem::UnknownLayout, "event {id}, {what}");
+            }
+        }
+    }
+
+    #[test]
+    fn d3d11_output_formats_dxgi_does_not_define_are_rejected() {
+        let data = create_decoder_start(PointerSize::Eight, 116);
+        let error = decode(&d3d11_event(d3d11::CREATE_VIDEO_DECODER_START, PointerSize::Eight, &data));
+        assert_eq!(error.unwrap_err().problem, Problem::OutOfRange { field: "OutputFormat", value: 116 });
+    }
+
+    #[test]
+    fn other_d3d11_events_are_ignored() {
+        // DecoderBeginFrame stop, should the allow list ever let it through.
+        let ev = RawEvent {
+            task: d3d11::TASK_DECODER_BEGIN_FRAME,
+            opcode: OPCODE_STOP,
+            ..event(Provider::Direct3D11, 1785, 0, &[0; 4])
+        };
+        assert_eq!(decode(&ev), Ok(None));
+    }
+
+    #[test]
+    fn d3d11_subscription_leaves_keyworded_events_off() {
+        let sub = Provider::Direct3D11.subscription();
+        assert_eq!(sub.keywords, 0x4000_0000_0000_0000, "the Logging channel's bit and no provider keyword");
+        assert_eq!(sub.event_ids, [1722, 1723, 1784]);
+        assert_eq!(sub.rundown_keywords, None);
     }
 
     #[test]

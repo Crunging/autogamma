@@ -170,8 +170,14 @@ impl Probe {
 
     fn tick(&mut self, now: autogamma_core::MonoTime) {
         let env = LiveEnvironment { desktop: &self.desktop, displays: &self.displays };
-        let assessments =
-            self.controller.tick(&env, self.replica.state(), &self.config.policy, &self.managed, now);
+        let assessments = self.controller.tick(
+            &env,
+            self.replica.state(),
+            self.replica.video(),
+            &self.config.policy,
+            &self.managed,
+            now,
+        );
         for a in &assessments {
             let Some(display) = self.displays.iter().find(|d| d.id == a.display) else { continue };
             let mut applied = None;

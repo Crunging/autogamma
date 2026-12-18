@@ -2,17 +2,24 @@
 //!
 //! A client connects, receives [`ServerMessage::Hello`], then a [`ServerMessage::Snapshot`] of the
 //! service's state, then a stream of [`ServerMessage::Event`]s that apply on top of it (already
-//! compacted by the service). Frames are a little-endian `u32` length followed by a postcard body.
+//! compacted by the service), with [`ServerMessage::Video`] reports among them. Frames are a
+//! little-endian `u32` length followed by a postcard body.
+//!
+//! Postcard is positional: a field added to any type in a message would shift everything after it. New
+//! information goes in a new variant at the end of [`ServerMessage`], so recordings of older streams
+//! still decode, and [`PROTOCOL_VERSION`] goes up, so an older client meeting a newer service stops at
+//! the greeting instead of failing on the first message it has no variant for.
 
 use std::io::{self, Read, Write};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::video::VideoDecoded;
 use crate::{PresentationState, Stamped};
 
-/// Bumped on any incompatible change to [`ServerMessage`] or the types inside it.
-pub const PROTOCOL_VERSION: u16 = 1;
+/// Bumped on any incompatible change to [`ServerMessage`] or the types inside it. 2: [`ServerMessage::Video`].
+pub const PROTOCOL_VERSION: u16 = 2;
 
 /// Snapshots are the largest messages; a few thousand objects is a few hundred KiB.
 pub const MAX_FRAME_LEN: usize = 16 << 20;
@@ -28,6 +35,8 @@ pub enum ServerMessage {
     Snapshot(Box<PresentationState>),
     Event(Stamped),
     Health(Health),
+    /// A process decoded video lately. Not part of the state: the client keeps what it needs.
+    Video(VideoDecoded),
 }
 
 /// Service-side counters, sent periodically.
@@ -85,6 +94,7 @@ pub fn read_message(r: &mut impl Read) -> Result<ServerMessage, ProtocolError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::video::VideoDepth;
     use crate::{MonoTime, Observation, Pid};
 
     #[test]
@@ -97,6 +107,11 @@ mod tests {
                 Observation::ProcessExited { pid: Pid(3) },
             )),
             ServerMessage::Health(Health { events: 10, ..Health::default() }),
+            ServerMessage::Video(VideoDecoded {
+                time: MonoTime::from_ticks(7),
+                pid: Pid(8176),
+                depth: VideoDepth::PossiblyHdr,
+            }),
         ];
         let mut wire = Vec::new();
         for m in &msgs {
@@ -107,6 +122,21 @@ mod tests {
             assert_eq!(&read_message(&mut r).unwrap(), m);
         }
         assert!(matches!(read_message(&mut r), Err(ProtocolError::Closed)));
+    }
+
+    #[test]
+    fn variants_keep_their_places_so_older_recordings_still_decode() {
+        let tag = |m: &ServerMessage| postcard::to_stdvec(m).unwrap()[0];
+        assert_eq!(tag(&ServerMessage::Hello { protocol: 1, service_version: String::new() }), 0);
+        assert_eq!(tag(&ServerMessage::Snapshot(Box::default())), 1);
+        let exit = Stamped::new(MonoTime::from_ticks(5), Observation::ProcessExited { pid: Pid(3) });
+        assert_eq!(tag(&ServerMessage::Event(exit)), 2);
+        assert_eq!(tag(&ServerMessage::Health(Health::default())), 3);
+        let video = VideoDecoded { time: MonoTime::default(), pid: Pid(1), depth: VideoDepth::EightBit };
+        assert_eq!(tag(&ServerMessage::Video(video)), 4);
+        // A protocol 1 frame, as `inspect --record` saved them: a process exit at tick 5.
+        let recorded = [2u8, 5, 8, 3];
+        assert_eq!(postcard::from_bytes::<ServerMessage>(&recorded).unwrap(), ServerMessage::Event(exit));
     }
 
     #[test]

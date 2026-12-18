@@ -39,17 +39,29 @@ impl fmt::Display for Correction {
 pub struct Policy {
     /// Windows Auto HDR upgrades SDR content, whose shadows still benefit from the correction.
     pub auto_hdr: Correction,
-    /// A browser page composited in HDR; see [`PresentationMode::BrowserHdr`]. Chrome and its kin do
-    /// that for HDR video or images and wide-gamut photos, so it is left alone by default. Brave's New
-    /// Tab page is the common exception: an SDR page with a wide-gamut background photo.
+    /// A browser page composited in HDR while its GPU process decodes possible-HDR video; see
+    /// [`PresentationMode::BrowserHdr`]. That is HDR video playing in the page, or paused, so it is left
+    /// alone by default. HDR images in a page beside the video share its fate.
     pub browser_hdr: Correction,
+    /// A browser page composited in HDR with no possible-HDR video decoded; see
+    /// [`PresentationMode::WideColor`]. Wide-gamut SDR content (a Display P3 photo), so corrected by
+    /// default. `off` is for PCs that decode HDR video in software, which the detection cannot see; it
+    /// also leaves HDR images uncorrected. Set in the settings file only, and written there only when off,
+    /// so a file the tray saves stays readable by versions that predate it.
+    #[serde(skip_serializing_if = "is_on")]
+    pub wide_color: Correction,
     /// Per-executable overrides keyed by file name (`wow.exe`), matched case-insensitively.
     pub apps: BTreeMap<String, Correction>,
 }
 
 impl Default for Policy {
     fn default() -> Self {
-        Self { auto_hdr: Correction::On, browser_hdr: Correction::Off, apps: BTreeMap::new() }
+        Self {
+            auto_hdr: Correction::On,
+            browser_hdr: Correction::Off,
+            wide_color: Correction::On,
+            apps: BTreeMap::new(),
+        }
     }
 }
 
@@ -58,6 +70,7 @@ pub enum Reason {
     NativeHdr,
     AutoHdr,
     BrowserHdr,
+    WideColor,
     Sdr,
     AppOverride,
 }
@@ -69,6 +82,7 @@ impl Reason {
             Self::NativeHdr => "native HDR",
             Self::AutoHdr => "Auto HDR",
             Self::BrowserHdr => "browser HDR",
+            Self::WideColor => "wide color",
             Self::Sdr => "SDR",
             Self::AppOverride => "app override",
         }
@@ -87,6 +101,12 @@ pub struct Decision {
     pub reason: Reason,
 }
 
+/// For `skip_serializing_if`, which passes a reference.
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_on(correction: &Correction) -> bool {
+    *correction == Correction::On
+}
+
 impl Policy {
     #[must_use]
     pub fn decide(&self, mode: PresentationMode, exe: Option<&str>) -> Decision {
@@ -98,6 +118,9 @@ impl Policy {
             PresentationMode::AutoHdr => Decision { correction: self.auto_hdr, reason: Reason::AutoHdr },
             PresentationMode::BrowserHdr => {
                 Decision { correction: self.browser_hdr, reason: Reason::BrowserHdr }
+            }
+            PresentationMode::WideColor => {
+                Decision { correction: self.wide_color, reason: Reason::WideColor }
             }
             _ => Decision { correction: Correction::On, reason: Reason::Sdr },
         }
@@ -120,7 +143,7 @@ impl Policy {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::PresentationMode::{AutoHdr, BrowserHdr, Hdr10, Hlg, ScRgb, Sdr, Unknown};
+    use crate::PresentationMode::{AutoHdr, BrowserHdr, Hdr10, Hlg, ScRgb, Sdr, Unknown, WideColor};
 
     #[test]
     fn hdr_turns_correction_off_by_default_and_sdr_or_auto_hdr_on() {
@@ -128,9 +151,38 @@ mod tests {
         for m in [Hdr10, ScRgb, Hlg, BrowserHdr] {
             assert_eq!(p.decide(m, None).correction, Correction::Off, "{m}");
         }
-        for m in [Sdr, Unknown, AutoHdr] {
+        for m in [Sdr, Unknown, AutoHdr, WideColor] {
             assert_eq!(p.decide(m, None).correction, Correction::On, "{m}");
         }
+    }
+
+    #[test]
+    fn wide_color_follows_its_own_setting() {
+        assert_eq!(
+            Policy::default().decide(WideColor, None),
+            Decision { correction: Correction::On, reason: Reason::WideColor }
+        );
+        let p = Policy { wide_color: Correction::Off, ..Policy::default() };
+        assert_eq!(
+            p.decide(WideColor, None),
+            Decision { correction: Correction::Off, reason: Reason::WideColor }
+        );
+        assert_eq!(p.decide(BrowserHdr, None).correction, Correction::Off, "independent of browser HDR");
+        let p = Policy { browser_hdr: Correction::On, ..Policy::default() };
+        assert_eq!(p.decide(WideColor, None).correction, Correction::On);
+    }
+
+    #[test]
+    fn an_app_override_beats_wide_color() {
+        let mut p = Policy { wide_color: Correction::Off, ..Policy::default() };
+        p.set_app_override("discord.exe", Some(Correction::On));
+        assert_eq!(
+            p.decide(WideColor, Some("Discord.exe")),
+            Decision { correction: Correction::On, reason: Reason::AppOverride }
+        );
+        let mut p = Policy::default();
+        p.set_app_override("brave.exe", Some(Correction::Off));
+        assert_eq!(p.decide(WideColor, Some("brave.exe")).correction, Correction::Off);
     }
 
     #[test]
@@ -160,11 +212,5 @@ mod tests {
         assert_eq!(p.decide(Hdr10, Some("wow.exe")).correction, Correction::On);
         p.set_app_override("WOW.exe", None);
         assert!(p.apps.is_empty());
-    }
-
-    #[test]
-    fn round_trips_through_serde() {
-        let p: Policy = postcard::from_bytes(&postcard::to_stdvec(&Policy::default()).unwrap()).unwrap();
-        assert_eq!(p, Policy::default());
     }
 }

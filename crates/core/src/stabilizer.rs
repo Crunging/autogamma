@@ -4,7 +4,9 @@
 //! - The same owner starting native HDR (a video starting to play, a game turning HDR on) applies
 //!   almost as fast: until it does, the correction darkens the HDR picture.
 //! - So does a browser page turning HDR from SDR: browser HDR is left uncorrected by default, and until
-//!   the change applies the correction sits on top of the HDR page.
+//!   the change applies the correction sits on top of the HDR page. A page turning wide color does too,
+//!   which changes nothing by default (both are corrected) and keeps the `wide_color = "off"` escape
+//!   hatch as quick as browser HDR always was.
 //! - Any other change by the same owner must hold for longer: rides out swapchain re-creation, loading
 //!   screens that briefly drop to SDR, and Chromium rebuilding a video's swapchain on play, seek or a
 //!   player resize (0.3 to 0.8 s of SDR in recordings).
@@ -20,8 +22,8 @@ pub struct StabilizerConfig {
     pub settle_new_owner: Duration,
     /// The same owner moving into native HDR applies after this.
     pub enter_native_hdr: Duration,
-    /// The same owner moving from a non-HDR mode into browser HDR applies after this. From another kind
-    /// of HDR it is a change of kind, which waits the full same-owner hold.
+    /// The same owner moving from a non-HDR mode into browser HDR, or into wide color from SDR, applies
+    /// after this. From any kind of HDR it is a change of kind, which waits the full same-owner hold.
     pub enter_browser_hdr: Duration,
     /// Any other change by the same owner applies after this.
     pub hold_same_owner: Duration,
@@ -102,7 +104,9 @@ impl<K: Copy + Eq> Stabilizer<K> {
             Some((k, stable)) if k == owner => {
                 if mode.is_native_hdr() && !stable.is_native_hdr() {
                     self.cfg.enter_native_hdr
-                } else if mode == PresentationMode::BrowserHdr && !stable.is_hdr() {
+                } else if matches!(mode, PresentationMode::BrowserHdr | PresentationMode::WideColor)
+                    && !stable.is_hdr()
+                {
                     self.cfg.enter_browser_hdr
                 } else {
                     self.cfg.hold_same_owner
@@ -116,7 +120,7 @@ impl<K: Copy + Eq> Stabilizer<K> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::PresentationMode::{AutoHdr, BrowserHdr, Hdr10, ScRgb, Sdr, Unknown};
+    use crate::PresentationMode::{AutoHdr, BrowserHdr, Hdr10, ScRgb, Sdr, Unknown, WideColor};
 
     const T0: MonoTime = MonoTime::from_ticks(1_000_000_000);
 
@@ -233,8 +237,47 @@ mod tests {
     }
 
     #[test]
+    fn hdr_video_starting_on_a_wide_color_page_applies_as_soon_as_on_an_sdr_one() {
+        for from in [Sdr, WideColor] {
+            let mut s = new();
+            s.update(2, from, T0);
+            s.update(2, from, at(1.0));
+            assert_eq!(s.update(2, BrowserHdr, at(2.0)), None);
+            assert_eq!(s.deadline(), Some(at(2.5)), "from {from}");
+            assert_eq!(s.update(2, BrowserHdr, at(2.5)), Some((2, BrowserHdr)));
+        }
+    }
+
+    #[test]
+    fn a_page_turning_wide_color_applies_like_browser_hdr_and_leaving_it_holds() {
+        let mut s = new();
+        s.update(2, Sdr, T0);
+        s.update(2, Sdr, at(1.0));
+        assert_eq!(s.update(2, WideColor, at(2.0)), None);
+        assert_eq!(s.deadline(), Some(at(2.5)));
+        assert_eq!(s.update(2, WideColor, at(2.5)), Some((2, WideColor)));
+        // A chat app's screenshot scrolled out of view for a second, then back: no change.
+        assert_eq!(s.update(2, Sdr, at(3.0)), None);
+        assert_eq!(s.deadline(), Some(at(5.0)));
+        assert_eq!(s.update(2, WideColor, at(4.0)), None);
+        assert_eq!(s.stable(), Some((2, WideColor)));
+    }
+
+    #[test]
+    fn hdr_video_ending_for_a_wide_color_page_waits_the_full_hold() {
+        let mut s = new();
+        s.update(2, BrowserHdr, T0);
+        s.update(2, BrowserHdr, at(1.0));
+        assert_eq!(s.update(2, WideColor, at(2.0)), None);
+        assert_eq!(s.deadline(), Some(at(4.0)));
+        // A blip of wide color (the root recreated a little late) never reaches the display.
+        assert_eq!(s.update(2, BrowserHdr, at(3.0)), None);
+        assert_eq!(s.stable(), Some((2, BrowserHdr)));
+    }
+
+    #[test]
     fn moving_between_kinds_of_hdr_waits_the_full_hold() {
-        for (from, to) in [(ScRgb, Hdr10), (Hdr10, BrowserHdr), (AutoHdr, BrowserHdr)] {
+        for (from, to) in [(ScRgb, Hdr10), (Hdr10, BrowserHdr), (AutoHdr, BrowserHdr), (Hdr10, WideColor)] {
             let mut s = new();
             s.update(2, from, T0);
             s.update(2, from, at(1.0));

@@ -12,10 +12,17 @@
 //! 4. **The process's other windows**: their swapchains, when nothing above knows this window.
 //!
 //! HDR presented by a child process of the window's owner is a browser compositor's output encoding,
-//! not proof of HDR content, and resolves to [`PresentationMode::BrowserHdr`]. Its video swapchains
-//! are the exception: their HDR signal comes from the GPU's video processor, which passes HDR video
-//! through or, on NVIDIA, expands SDR video itself (RTX Video HDR, which Chromium and Firefox request for
-//! every SDR video on an HDR display). Windows' SDR curve never touches that video, so it stays native.
+//! not proof of HDR content. Chromium draws a page in FP16 scRGB for HDR video and images and for
+//! wide-gamut SDR content (a Display P3 photo) alike, and HDR video in Brave is drawn into that page
+//! rather than a swapchain of its own. What the compositor process decodes tells them apart (see
+//! [`crate::video`]): while it shows possible-HDR video the page is [`PresentationMode::BrowserHdr`],
+//! otherwise [`PresentationMode::WideColor`], which is not HDR. One process composites every tab and
+//! window of a browser, so HDR video in one makes a wide-gamut page in another browser HDR too.
+//!
+//! The compositor's video swapchains are the exception: their HDR signal comes from the GPU's video
+//! processor, which passes HDR video through or, on NVIDIA, expands SDR video itself (RTX Video HDR,
+//! which Chromium and Firefox request for every SDR video on an HDR display). Windows' SDR curve never
+//! touches that video, so it stays native.
 //!
 //! A video swapchain counts while it exists, presenting or not: Chromium keeps it while the video is
 //! paused and destroys it once the video leaves the page. It must cover a fair share of the window,
@@ -25,6 +32,7 @@ use std::fmt;
 use std::time::Duration;
 
 use crate::state::{DwmSurface, DwmWindowLink, SwapChain};
+use crate::video::VideoActivity;
 use crate::{Format, Hwnd, MonoTime, Pid, PresentationMode, PresentationState};
 
 /// The window-manager queries resolution needs. Implemented over Win32 by the app, and by fakes in tests.
@@ -121,6 +129,7 @@ impl Verdict {
 /// Resolves what `target` presents at `now`.
 pub fn resolve(
     state: &PresentationState,
+    video: &VideoActivity,
     target: Target,
     now: MonoTime,
     desktop: &impl Desktop,
@@ -162,7 +171,7 @@ pub fn resolve(
         }
     }
     let window_area = client.map(|(w, h)| u64::from(w) * u64::from(h));
-    let dxgi = pick_dxgi(candidates, matched_by, window_area, &compositor, now, cfg);
+    let dxgi = pick_dxgi(candidates, matched_by, window_area, &compositor, video, now, cfg);
 
     // 4) DWM: the surface last consumed for a window in the tree. Not age-limited (DWM is quiet while a
     //    game is independently flipped). DWM sees the upgraded FP16 buffer under Auto HDR, so the app's
@@ -194,7 +203,7 @@ pub fn resolve(
         // process's other windows. Step 1 found nothing in the tree, so every bound swapchain is elsewhere.
         let elsewhere =
             state.swapchains().filter(|s| s.key.pid == target.pid && s.desc.hwnd.is_some()).collect();
-        let fallback = pick_dxgi(elsewhere, MatchedBy::OtherWindow, None, &compositor, now, cfg);
+        let fallback = pick_dxgi(elsewhere, MatchedBy::OtherWindow, None, &compositor, video, now, cfg);
         ranked = [fallback.definitive, fallback.tentative].into_iter().flatten().collect();
     }
     if ranked.is_empty() {
@@ -225,6 +234,7 @@ fn pick_dxgi(
     matched_by: MatchedBy,
     window_area: Option<u64>,
     compositor: &impl Fn(&SwapChain) -> bool,
+    video: &VideoActivity,
     now: MonoTime,
     cfg: &ResolveConfig,
 ) -> DxgiPick {
@@ -246,18 +256,23 @@ fn pick_dxgi(
         candidates
     };
 
-    // HDR from a compositor is its output encoding, except on video: there it is the video's own.
+    // HDR from a compositor is its output encoding, except on video: there it is the video's own. A page
+    // is HDR video while its process shows some, else wide-gamut SDR.
     let effective = |s: &SwapChain, mode: PresentationMode| {
-        if mode.is_native_hdr() && !s.desc.is_video() && compositor(s) {
+        if !mode.is_native_hdr() || s.desc.is_video() || !compositor(s) {
+            mode
+        } else if video.shows_hdr_video(s.key.pid, now) {
             PresentationMode::BrowserHdr
         } else {
-            mode
+            PresentationMode::WideColor
         }
     };
     // Native HDR on screen makes the app HDR (an HDR video inside an SDR or wide-gamut page), then any
-    // other HDR, then the most recently presenting, then the newest. The key makes ties deterministic.
+    // other HDR output (a page in HDR ranks the same whatever it shows), then the most recently
+    // presenting, then the newest. The key makes ties deterministic.
     let rank = |(s, mode): &(&SwapChain, PresentationMode)| {
-        (mode.is_native_hdr(), mode.is_hdr(), s.last_present, s.first_seen, s.key)
+        let hdr_output = mode.is_hdr() || *mode == PresentationMode::WideColor;
+        (mode.is_native_hdr(), hdr_output, s.last_present, s.first_seen, s.key)
     };
     let verdict = |(swapchain, mode): (&SwapChain, PresentationMode), source| Verdict {
         mode,
@@ -360,7 +375,8 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
-    use crate::PresentationMode::{AutoHdr, BrowserHdr, Hdr10, ScRgb, Sdr, Unknown};
+    use crate::PresentationMode::{AutoHdr, BrowserHdr, Hdr10, ScRgb, Sdr, Unknown, WideColor};
+    use crate::video::{VideoDecoded, VideoDepth};
     use crate::{ColorSpace, Observation, Stamped, SurfaceLuid, SwapChainDesc, SwapChainKey};
 
     const T0: MonoTime = MonoTime::from_ticks(1_000_000_000);
@@ -401,16 +417,39 @@ mod tests {
 
     struct World {
         state: PresentationState,
+        video: VideoActivity,
         desktop: FakeDesktop,
     }
 
     impl World {
         fn new() -> Self {
-            Self { state: PresentationState::new(), desktop: FakeDesktop::default() }
+            Self {
+                state: PresentationState::new(),
+                video: VideoActivity::new(),
+                desktop: FakeDesktop::default(),
+            }
         }
 
         fn at(&mut self, t: MonoTime, o: Observation) -> &mut Self {
-            self.state.apply(&Stamped::new(t, o));
+            let stamped = Stamped::new(t, o);
+            self.state.apply(&stamped);
+            self.video.observe(&self.state, &stamped);
+            self
+        }
+
+        /// The service reports `pid` decoding video of `depth` at `t`.
+        fn decoded(&mut self, pid: u32, depth: VideoDepth, t: MonoTime) -> &mut Self {
+            self.video.decoded(&self.state, VideoDecoded { time: t, pid: Pid(pid), depth });
+            self
+        }
+
+        /// Reports every half second from `from` to `to`, as the service sends them while video plays.
+        fn decoding(&mut self, pid: u32, depth: VideoDepth, from: f64, to: f64) -> &mut Self {
+            let mut t = from;
+            while t <= to {
+                self.decoded(pid, depth, at(t));
+                t += 0.5;
+            }
             self
         }
 
@@ -491,7 +530,7 @@ mod tests {
 
         fn resolve(&self, window: u64, pid: u32, now: MonoTime) -> Verdict {
             let target = Target { window: Hwnd(window), pid: Pid(pid) };
-            resolve(&self.state, target, now, &self.desktop, &ResolveConfig::default())
+            resolve(&self.state, &self.video, target, now, &self.desktop, &ResolveConfig::default())
         }
     }
 
@@ -550,8 +589,10 @@ mod tests {
         w.desktop.children.insert(Pid(10), vec![Pid(20)]);
         w.create(20, 0xC, FP16, false, 0, T0);
         let v = w.resolve(0x100, 10, T0);
-        assert_eq!(v.mode, BrowserHdr, "Chromium's FP16 output may be wide-gamut SDR");
+        assert_eq!(v.mode, WideColor, "Chromium's FP16 output, with no HDR video: wide-gamut SDR");
         assert!(matches!(v.evidence, Evidence::Dxgi { matched_by: MatchedBy::ChildProcess, .. }));
+        w.decoded(20, VideoDepth::PossiblyHdr, T0);
+        assert_eq!(w.resolve(0x100, 10, T0).mode, BrowserHdr);
     }
 
     #[test]
@@ -572,12 +613,14 @@ mod tests {
     }
 
     #[test]
-    fn browser_page_output_in_hdr10_is_browser_hdr() {
+    fn browser_page_output_in_hdr10_is_read_like_fp16() {
         // Chromium can also composite the page itself into an HDR10 swapchain; only video is exempt.
         let mut w = World::new();
         w.desktop.children.insert(Pid(10), vec![Pid(20)]);
         w.create_sized(20, 0xA, R10G10B10A2, false, 0, (1672, 1031), T0).color_space(20, 0xA, 12, T0);
         w.present(20, 0xA, T0);
+        assert_eq!(w.resolve(0x100, 10, T0).mode, WideColor);
+        w.decoded(20, VideoDepth::PossiblyHdr, T0);
         assert_eq!(w.resolve(0x100, 10, T0).mode, BrowserHdr);
     }
 
@@ -588,7 +631,7 @@ mod tests {
         w.desktop.roots.insert(Hwnd(0x200), Hwnd(0x100));
         w.desktop.children.insert(Pid(1), vec![Pid(2)]);
         w.create(2, 0xB, FP16, false, 0x200, T0);
-        assert_eq!(w.resolve(0x100, 1, T0).mode, BrowserHdr);
+        assert_eq!(w.resolve(0x100, 1, T0).mode, WideColor);
         // The app's own HDR swapchain is native.
         w.create(1, 0xC, R10G10B10A2, false, 0x100, at(1.0)).color_space(1, 0xC, 12, at(1.0));
         w.present(1, 0xC, at(1.0));
@@ -696,6 +739,20 @@ mod tests {
         w.desktop.children.insert(Pid(10), vec![Pid(20)]);
         w.create_sized(20, 0xA, FP16, false, 0, (3440, 1440), T0); // main surface, idle (video in overlay)
         w.create_sized(20, 0xB, B8G8R8A8, false, 0, (422, 50), T0).present(20, 0xB, at(5.0)); // URL bubble
+        assert_eq!(w.resolve(0x100, 10, at(5.0)).mode, WideColor);
+    }
+
+    #[test]
+    fn a_wide_color_page_outranks_an_sdr_surface_as_browser_hdr_does() {
+        // Which surface speaks for the window does not depend on what the page shows, so `wide_color =
+        // "off"` leaves exactly the pages uncorrected that were before.
+        let mut w = World::new();
+        w.desktop.children.insert(Pid(10), vec![Pid(20)]);
+        w.create_sized(20, 0xA, FP16, false, 0, (3440, 1440), T0).present(20, 0xA, at(4.9));
+        w.create_sized(20, 0xB, B8G8R8A8, false, 0, (1720, 1440), T0).present(20, 0xB, at(5.0));
+        let v = w.resolve(0x100, 10, at(5.0));
+        assert_eq!(v.mode, WideColor, "{v}");
+        w.decoded(20, VideoDepth::PossiblyHdr, at(5.0));
         assert_eq!(w.resolve(0x100, 10, at(5.0)).mode, BrowserHdr);
     }
 
@@ -750,9 +807,9 @@ mod tests {
         w.create_video(20, 2, R10G10B10A2, (1328, 748), at(1.0)).color_space(20, 2, 12, at(1.0));
         w.present(20, 2, at(4.9)).present(20, 1, at(5.0));
         assert_eq!(w.resolve(0x100, 10, at(5.0)).mode, Hdr10);
-        // Once the video is gone, the page is what is left.
+        // Once the video is gone, the page is what is left: wide gamut, with nothing decoding.
         w.at(at(6.0), Observation::SwapChainDestroyed { key: SwapChainKey::new(20, 2) });
-        assert_eq!(w.resolve(0x100, 10, at(6.0)).mode, BrowserHdr);
+        assert_eq!(w.resolve(0x100, 10, at(6.0)).mode, WideColor);
     }
 
     /// Brave maximized on the 3440x1440 display, as recorded: pid 10 owns window 0x100 and pid 20 is its
@@ -852,7 +909,7 @@ mod tests {
         // Mid-resize the page swapchain lags the window, matching no window at all.
         let mut w = three_brave_windows();
         w.create_sized(20, 1, FP16, false, 0, (3000, 1300), T0).present(20, 1, at(5.0));
-        assert_eq!(w.resolve(0x100, 10, at(5.0)).mode, BrowserHdr);
+        assert_eq!(w.resolve(0x100, 10, at(5.0)).mode, WideColor);
     }
 
     #[test]
@@ -860,7 +917,7 @@ mod tests {
         let mut w = three_brave_windows();
         w.desktop.client_sizes.insert(Hwnd(0x200), (3440, 1438));
         w.create_sized(20, 4, FP16, false, 0, (3440, 1438), T0).present(20, 4, at(1.0));
-        assert_eq!(w.resolve(0x100, 10, at(1.0)).mode, BrowserHdr);
+        assert_eq!(w.resolve(0x100, 10, at(1.0)).mode, WideColor);
     }
 
     #[test]
@@ -928,6 +985,104 @@ mod tests {
         assert_eq!(w.resolve(0x100, 10, at(60.0)).mode, Hdr10);
         let v = w.resolve(0x200, 10, at(60.0));
         assert_eq!(v.mode, Sdr, "{v}");
+    }
+
+    /// A chat app (Electron) maximized: pid 30 owns window 0x300 and pid 40 is its GPU process.
+    fn chat_window() -> World {
+        let mut w = World::new();
+        w.desktop.children.insert(Pid(30), vec![Pid(40)]);
+        w.desktop.client_sizes.insert(Hwnd(0x300), (3440, 1438));
+        w
+    }
+
+    #[test]
+    fn a_wide_gamut_image_with_no_video_decoded_is_wide_color() {
+        // A screenshot taken on a Mac (Display P3) in a chat: Chromium flips the page to scRGB and back.
+        let mut w = chat_window();
+        w.create_sized(40, 1, B8G8R8A8, false, 0, (3440, 1438), T0).present(40, 1, T0);
+        assert_eq!(w.resolve(0x300, 30, T0).mode, Sdr);
+        w.at(at(1.0), Observation::SwapChainDestroyed { key: SwapChainKey::new(40, 1) });
+        w.create_sized(40, 2, FP16, false, 0, (3440, 1438), at(1.0)).present(40, 2, at(1.0));
+        let v = w.resolve(0x300, 30, at(1.0));
+        assert_eq!(v.mode, WideColor, "{v}");
+        assert!(!v.mode.is_hdr());
+    }
+
+    /// [`brave_window`] with an HDR video starting: decoding (P010) at 10 s, the page recreated in scRGB
+    /// 0.9 s later, playing until 20 s.
+    fn brave_playing_hdr_video() -> World {
+        let mut w = brave_window();
+        w.create_sized(20, 1, B8G8R8A8, false, 0, (3440, 1438), T0).present(20, 1, T0);
+        w.decoding(20, VideoDepth::PossiblyHdr, 10.0, 10.5);
+        w.at(at(10.9), Observation::SwapChainDestroyed { key: SwapChainKey::new(20, 1) });
+        w.create_sized(20, 2, FP16, false, 0, (3440, 1438), at(10.9)).present(20, 2, at(10.9));
+        w.decoding(20, VideoDepth::PossiblyHdr, 11.0, 20.0).present(20, 2, at(20.0));
+        w
+    }
+
+    #[test]
+    fn hdr_video_drawn_into_the_page_is_browser_hdr() {
+        let w = brave_playing_hdr_video();
+        assert_eq!(w.resolve(0x100, 10, at(10.9)).mode, BrowserHdr);
+        let v = w.resolve(0x100, 10, at(20.0));
+        assert_eq!((v.mode, v.source), (BrowserHdr, Source::Dxgi), "{v}");
+    }
+
+    #[test]
+    fn paused_hdr_video_stays_browser_hdr() {
+        // Paused at 20 s: the decoder stays, no frames, the page stays and stops presenting.
+        let w = brave_playing_hdr_video();
+        for t in [25.0, 600.0] {
+            assert_eq!(w.resolve(0x100, 10, at(t)).mode, BrowserHdr, "{t} s");
+        }
+    }
+
+    #[test]
+    fn paused_hdr_video_survives_fullscreen_recreating_the_page() {
+        let mut w = brave_playing_hdr_video();
+        // Fullscreen while paused: a new page swapchain at the display's size, 0.4 s later.
+        w.at(at(60.0), Observation::SwapChainDestroyed { key: SwapChainKey::new(20, 2) });
+        w.create_sized(20, 3, FP16, false, 0, (3440, 1440), at(60.4)).present(20, 3, at(60.4));
+        w.desktop.client_sizes.insert(Hwnd(0x100), (3440, 1440));
+        assert_eq!(w.resolve(0x100, 10, at(60.4)).mode, BrowserHdr);
+        assert_eq!(w.resolve(0x100, 10, at(300.0)).mode, BrowserHdr);
+    }
+
+    #[test]
+    fn sdr_video_on_a_wide_gamut_page_is_wide_color() {
+        // An 8-bit (NV12) video playing on a page that is in scRGB for a P3 photo, its video swapchain
+        // too small to speak for the window.
+        let mut w = brave_window();
+        w.create_sized(20, 1, FP16, false, 0, (3440, 1438), T0).present(20, 1, at(10.0));
+        w.create_video(20, 2, Format::NV12, (400, 225), T0).color_space(20, 2, 8, T0).present(
+            20,
+            2,
+            at(10.0),
+        );
+        w.decoding(20, VideoDepth::EightBit, 0.0, 10.0);
+        assert_eq!(w.resolve(0x100, 10, at(10.0)).mode, WideColor);
+    }
+
+    #[test]
+    fn hdr_video_in_one_browser_does_not_make_another_apps_page_browser_hdr() {
+        let mut w = brave_playing_hdr_video();
+        w.desktop.children.insert(Pid(30), vec![Pid(40)]);
+        w.create_sized(40, 1, FP16, false, 0, (1920, 1080), at(15.0)).present(40, 1, at(15.0));
+        assert_eq!(w.resolve(0x100, 10, at(15.0)).mode, BrowserHdr);
+        assert_eq!(w.resolve(0x300, 30, at(15.0)).mode, WideColor);
+    }
+
+    #[test]
+    fn a_page_back_in_sdr_ends_the_hdr_video() {
+        let mut w = brave_playing_hdr_video();
+        // Left the video for another page: the page goes back to 8-bit and decoding stops.
+        w.at(at(20.5), Observation::SwapChainDestroyed { key: SwapChainKey::new(20, 2) });
+        w.create_sized(20, 3, B8G8R8A8, false, 0, (3440, 1438), at(20.5)).present(20, 3, at(20.5));
+        assert_eq!(w.resolve(0x100, 10, at(20.5)).mode, Sdr);
+        // A wide-gamut photo a minute later is just that.
+        w.at(at(80.0), Observation::SwapChainDestroyed { key: SwapChainKey::new(20, 3) });
+        w.create_sized(20, 4, FP16, false, 0, (3440, 1438), at(80.0)).present(20, 4, at(80.0));
+        assert_eq!(w.resolve(0x100, 10, at(80.0)).mode, WideColor);
     }
 
     #[test]

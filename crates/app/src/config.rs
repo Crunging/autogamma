@@ -243,6 +243,30 @@ mod tests {
         assert_eq!(toml::from_str::<Config>(&text).unwrap(), config);
     }
 
+    /// The settings file as versions before `wide_color` wrote it by default.
+    const BEFORE_WIDE_COLOR: &str = "gamma = \"2.2\"\npaused = false\ncheck_for_updates = true\n\
+        exclude_displays = []\n\n[policy]\nauto_hdr = \"on\"\nbrowser_hdr = \"off\"\n\n[policy.apps]\n";
+
+    #[test]
+    fn files_from_before_wide_color_load_with_it_on() {
+        let config: Config = toml::from_str(BEFORE_WIDE_COLOR).unwrap();
+        assert_eq!(config, Config::default());
+        assert_eq!(config.policy.wide_color, Correction::On);
+    }
+
+    #[test]
+    fn wide_color_is_written_only_when_off() {
+        // Left out when on, so a file the tray saves still loads in versions that predate the field.
+        let text = toml::to_string_pretty(&Config::default()).unwrap();
+        assert!(!text.contains("wide_color"), "{text}");
+        assert_eq!(text, BEFORE_WIDE_COLOR);
+        let config: Config = toml::from_str("[policy]\nwide_color = \"off\"\n").unwrap();
+        assert_eq!(config.policy.wide_color, Correction::Off);
+        let text = toml::to_string_pretty(&config).unwrap();
+        assert!(text.contains("wide_color = \"off\""), "{text}");
+        assert_eq!(toml::from_str::<Config>(&text).unwrap(), config);
+    }
+
     #[test]
     fn partial_files_fill_in_defaults_and_typos_are_rejected() {
         let config: Config = toml::from_str("[policy.apps]\n\"game.exe\" = \"off\"\n").unwrap();

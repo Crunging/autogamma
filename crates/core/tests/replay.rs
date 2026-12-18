@@ -1,8 +1,9 @@
 //! Recorded browser sessions, replayed through the resolver and stabilizer the way the tray runs them.
 //!
 //! Each fixture in `tests/replay/` comes from an `autogamma-cli inspect --record` capture reduced by
-//! `cargo xtask replay-fixture`: only the browser GPU process's swapchains and the window's DWM evidence,
-//! with synthetic ids and times in ms from the capture's first event. Format, one item per line:
+//! `cargo xtask replay-fixture`: only the browser GPU process's swapchains and video decoding and the
+//! window's DWM evidence, with synthetic ids and times in ms from the capture's first event. Format, one
+//! item per line:
 //!
 //! ```text
 //! # comment
@@ -15,18 +16,21 @@
 //! T destroy ID
 //! T surface ID FMT CS         a DWM surface the window flipped from
 //! T flip ID                   DWM consumed that surface for the window
+//! T decode possible-hdr|8-bit the GPU process decoded video of that depth (the service's report)
 //! events                      ends the snapshot the capture started with: the recorded stream follows
 //! ```
 //!
 //! The expected timelines are the stable modes the tray would have acted on and when they took effect, in
 //! seconds into the capture. Replaying each full capture gave the same modes, within one 100 ms tick (a
-//! fixture keeps fewer presents to step on).
+//! fixture keeps fewer presents to step on). Both captures predate decode reporting, so the decode lines
+//! in them were added by hand, as each fixture's comment says; with none, an FP16 page is wide color.
 
 use std::time::Duration;
 
-use autogamma_core::PresentationMode::{self, BrowserHdr, Hdr10, Sdr};
+use autogamma_core::PresentationMode::{self, BrowserHdr, Hdr10, Sdr, WideColor};
 use autogamma_core::resolve::{Desktop, ResolveConfig, Target, resolve};
 use autogamma_core::stabilizer::{Stabilizer, StabilizerConfig};
+use autogamma_core::video::{VideoActivity, VideoDecoded, VideoDepth};
 use autogamma_core::{
     ColorSpace, Format, Hwnd, MonoTime, Observation, Pid, PresentationState, Stamped, SurfaceLuid,
     SwapChainDesc, SwapChainKey,
@@ -46,7 +50,22 @@ struct Fixture {
     size: (u32, u32),
     peers: Vec<(u32, u32)>,
     starting: Vec<Stamped>,
-    events: Vec<Stamped>,
+    events: Vec<Item>,
+}
+
+/// One line of the recorded stream.
+enum Item {
+    Event(Stamped),
+    Decoded(VideoDecoded),
+}
+
+impl Item {
+    const fn time(&self) -> MonoTime {
+        match self {
+            Self::Event(stamped) => stamped.time,
+            Self::Decoded(report) => report.time,
+        }
+    }
 }
 
 struct FakeDesktop<'a>(&'a Fixture);
@@ -103,6 +122,16 @@ fn parse(text: &str) -> Fixture {
                 let ticks = ORIGIN.ticks().checked_add_signed(num::<i64>(t) * ticks_per_ms);
                 let time = MonoTime::from_ticks(ticks.expect("time within a day of the capture"));
                 let key = || SwapChainKey::new(GPU.0, num(args[0]));
+                if *op == "decode" {
+                    let depth = match args {
+                        ["possible-hdr"] => VideoDepth::PossiblyHdr,
+                        ["8-bit"] => VideoDepth::EightBit,
+                        _ => panic!("unknown fixture line: {line}"),
+                    };
+                    assert!(in_events, "decoding is only reported live: {line}");
+                    fixture.events.push(Item::Decoded(VideoDecoded { time, pid: GPU, depth }));
+                    continue;
+                }
                 let observation = match (*op, args.len()) {
                     ("create", 5) => {
                         let (width, height) = size(args[2]);
@@ -143,7 +172,11 @@ fn parse(text: &str) -> Fixture {
                     _ => panic!("unknown fixture line: {line}"),
                 };
                 let stamped = Stamped::new(time, observation);
-                if in_events { fixture.events.push(stamped) } else { fixture.starting.push(stamped) }
+                if in_events {
+                    fixture.events.push(Item::Event(stamped));
+                } else {
+                    fixture.starting.push(stamped);
+                }
             }
             _ => panic!("unknown fixture line: {line}"),
         }
@@ -151,8 +184,9 @@ fn parse(text: &str) -> Fixture {
     fixture
 }
 
-fn apply(state: &mut PresentationState, stamped: &Stamped) {
+fn apply(state: &mut PresentationState, video: &mut VideoActivity, stamped: &Stamped) {
     state.apply(stamped);
+    video.observe(state, stamped);
     // As the tray's replica does: the window's owner is looked up when DWM first links it.
     if let Observation::DwmWindowFlip { hwnd, .. } = stamped.observation
         && state.window_link(hwnd).is_some_and(|l| l.owner.is_none())
@@ -168,28 +202,34 @@ fn replay(text: &str) -> Vec<(f64, PresentationMode)> {
     let cfg = ResolveConfig::default();
     let mut stabilizer: Stabilizer<()> = Stabilizer::new(StabilizerConfig::default());
     let mut state = PresentationState::new();
+    let mut video = VideoActivity::new();
     for stamped in &fixture.starting {
-        apply(&mut state, stamped);
+        apply(&mut state, &mut video, stamped);
     }
     let mut timeline = Vec::new();
-    let mut step = |state: &PresentationState, now: MonoTime| {
-        let verdict = resolve(state, Target { window: WINDOW, pid: BROWSER }, now, &desktop, &cfg);
+    let mut step = |state: &PresentationState, video: &VideoActivity, now: MonoTime| {
+        let verdict = resolve(state, video, Target { window: WINDOW, pid: BROWSER }, now, &desktop, &cfg);
         if let Some(((), mode)) = stabilizer.update((), verdict.mode, now) {
             timeline.push((now.saturating_since(ORIGIN).as_secs_f64(), mode));
         }
     };
     let mut tick = ORIGIN;
-    for stamped in &fixture.events {
-        while tick < stamped.time {
-            step(&state, tick);
+    for item in &fixture.events {
+        while tick < item.time() {
+            step(&state, &video, tick);
             tick = tick + TICK;
         }
-        apply(&mut state, stamped);
-        step(&state, stamped.time);
+        match item {
+            Item::Event(stamped) => apply(&mut state, &mut video, stamped),
+            Item::Decoded(report) => {
+                video.decoded(&state, *report);
+            }
+        }
+        step(&state, &video, item.time());
     }
-    let end = fixture.events.last().expect("events").time + TRAILING;
+    let end = fixture.events.last().expect("events").time() + TRAILING;
     while tick < end {
-        step(&state, tick);
+        step(&state, &video, tick);
         tick = tick + TICK;
     }
     timeline
@@ -216,11 +256,11 @@ fn brave_youtube_session_beside_a_second_window() {
         &replay(include_str!("replay/brave-video.txt")),
         &[
             (0.3, Sdr, "an SDR page"),
-            (33.1, BrowserHdr, "a page drawn in FP16 for 3 s"),
+            (33.1, WideColor, "a page drawn in FP16 for 3 s, nothing HDR decoded"),
             (37.9, Sdr, "an SDR page again"),
             (59.7, Hdr10, "an SDR video, made HDR10 by RTX Video HDR"),
             (217.4, Sdr, "the video left for another page"),
-            (270.9, BrowserHdr, "an HDR video drawn into an FP16 page"),
+            (270.9, BrowserHdr, "an HDR video drawn into an FP16 page, decoded as possible HDR"),
             (418.9, Sdr, "the FP16 page gone, after the 2 s hold"),
         ],
     );
@@ -236,7 +276,7 @@ fn brave_video_session_beside_two_more_windows() {
         &[
             (0.3, Sdr, "YouTube's home page"),
             (136.7, Hdr10, "an SDR video opens, made HDR10 by RTX Video HDR"),
-            (278.3, BrowserHdr, "a New Tab page while it plays: Brave's is FP16"),
+            (278.3, WideColor, "a New Tab page while it plays: Brave's is FP16, the video 8-bit"),
             (286.6, Sdr, "Wikipedia loads in that tab"),
             (300.2, Hdr10, "back to the playing video"),
             (318.2, Sdr, "paused, then to the Wikipedia tab"),

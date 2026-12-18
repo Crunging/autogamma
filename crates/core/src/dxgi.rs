@@ -23,12 +23,16 @@ pub enum PresentationMode {
     /// surface for the window.
     AutoHdr,
     /// An HDR swapchain presented for the app by a browser-style compositor in a child process
-    /// (Chromium's GPU process). Its encoding is the compositor's output space, not the content's range:
-    /// Chromium goes FP16 scRGB when the page holds HDR video or images, and also for wide-gamut content
-    /// such as a Display P3 photo (Brave's New Tab background), so the content may or may not be HDR.
-    /// The compositor's video swapchains are not this: their HDR is the video's own (see
-    /// [`crate::resolve`]).
+    /// (Chromium's GPU process) while that process shows possible-HDR video (see [`crate::video`]).
+    /// Its encoding is the compositor's output space, not the content's range: Chromium goes FP16 scRGB
+    /// for HDR video and images, and also for wide-gamut content such as a Display P3 photo. With HDR video
+    /// being decoded, the page is taken to show it. The compositor's video swapchains are not this: their
+    /// HDR is the video's own (see [`crate::resolve`]).
     BrowserHdr,
+    /// Such a compositor swapchain while its process shows no possible-HDR video: a page in FP16 for
+    /// wide-gamut SDR content (a Display P3 photo, Brave's New Tab background, a screenshot from a Mac in
+    /// a chat app). Not HDR: corrected like SDR.
+    WideColor,
 }
 
 impl PresentationMode {
@@ -54,6 +58,7 @@ impl PresentationMode {
             Self::Hlg => "HLG",
             Self::AutoHdr => "Auto HDR",
             Self::BrowserHdr => "browser HDR",
+            Self::WideColor => "wide color",
         }
     }
 
@@ -229,7 +234,7 @@ impl fmt::Display for Format {
 
 #[cfg(test)]
 mod tests {
-    use super::PresentationMode::{AutoHdr, Hdr10, Hlg, ScRgb, Sdr, Unknown};
+    use super::PresentationMode::{AutoHdr, BrowserHdr, Hdr10, Hlg, ScRgb, Sdr, Unknown, WideColor};
     use super::*;
 
     #[test]
@@ -264,6 +269,13 @@ mod tests {
         assert!(AutoHdr.is_hdr() && !AutoHdr.is_native_hdr());
         assert!(Hdr10.is_native_hdr() && ScRgb.is_native_hdr() && Hlg.is_native_hdr());
         assert!(!Sdr.is_hdr() && !Unknown.is_hdr());
+    }
+
+    #[test]
+    fn a_wide_color_page_is_not_hdr() {
+        assert!(!WideColor.is_hdr() && !WideColor.is_native_hdr());
+        assert!(BrowserHdr.is_hdr() && !BrowserHdr.is_native_hdr());
+        assert_eq!(WideColor.to_string(), "wide color");
     }
 
     #[test]
