@@ -114,11 +114,6 @@ impl Hub {
         self.lock().health
     }
 
-    #[must_use]
-    pub fn subscriber_count(&self) -> usize {
-        self.lock().subscribers.len()
-    }
-
     fn maintain(&self, now: MonoTime, prune: bool, health: Option<Health>) {
         let mut inner = self.lock();
         inner.compactor.prune(now, Duration::from_secs(60));
@@ -452,6 +447,6 @@ mod tests {
         let _kept = hub.subscribe();
         hub.lock().ingest(Stamped::new(at(0), Observation::ProcessStarted { pid: Pid(1), parent: Pid(0) }));
         hub.maintain(at(1), false, Some(Health::default()));
-        assert_eq!(hub.subscriber_count(), 1);
+        assert_eq!(hub.lock().subscribers.len(), 1);
     }
 }
