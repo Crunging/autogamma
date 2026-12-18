@@ -658,6 +658,7 @@ mod tests {
             rect: Rect::default(),
             hdr: true,
             sdr_white_nits: 203.0,
+            gpu: crate::GpuVendor::Nvidia,
         }
     }
 
