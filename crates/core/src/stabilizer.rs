@@ -12,7 +12,7 @@
 //! - Any other change by the same owner must hold for longer: rides out swapchain re-creation, loading
 //!   screens that briefly drop to SDR, and Chromium rebuilding a video's swapchain on play, seek or a
 //!   player resize (0.3 to 0.8 s of SDR in recordings).
-//! - `Unknown` maps to a configured mode (no DXGI presenter means GDI or composed desktop content).
+//! - `Unknown` counts as SDR (no DXGI presenter means GDI or composed desktop content).
 
 use std::time::Duration;
 
@@ -29,7 +29,6 @@ pub struct StabilizerConfig {
     pub enter_browser_hdr: Duration,
     /// Any other change by the same owner applies after this.
     pub hold_same_owner: Duration,
-    pub unknown_as: PresentationMode,
 }
 
 impl Default for StabilizerConfig {
@@ -39,7 +38,6 @@ impl Default for StabilizerConfig {
             enter_native_hdr: Duration::from_millis(500),
             enter_browser_hdr: Duration::from_millis(500),
             hold_same_owner: Duration::from_secs(2),
-            unknown_as: PresentationMode::Sdr,
         }
     }
 }
@@ -70,7 +68,7 @@ impl<K: Copy + Eq> Stabilizer<K> {
         raw: PresentationMode,
         now: MonoTime,
     ) -> Option<(K, PresentationMode)> {
-        let mode = if raw == PresentationMode::Unknown { self.cfg.unknown_as } else { raw };
+        let mode = if raw == PresentationMode::Unknown { PresentationMode::Sdr } else { raw };
         let since = match self.pending {
             Some((k, m, since)) if k == owner && m == mode => since,
             // Still on the way into native HDR, in another encoding: both leave the correction off, so
@@ -325,7 +323,7 @@ mod tests {
     }
 
     #[test]
-    fn unknown_counts_as_configured_mode() {
+    fn unknown_counts_as_sdr() {
         let mut s = new();
         s.update(3, Unknown, T0);
         assert_eq!(s.update(3, Unknown, at(1.0)), Some((3, Sdr)));
