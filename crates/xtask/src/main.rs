@@ -5,9 +5,9 @@
 //!   `AUTOGAMMA_RELEASE_KEY` Actions secret and an offline backup, and nothing else.
 //! - `sign-release --dir <dist> [--tag vX.Y.Z]`: writes and signs the manifest for the binaries in
 //!   `<dist>`, then verifies the result exactly as an installed autogamma would.
-//! - `replay-fixture <capture> --window <hwnd> --gpu-pid <pid> --size WxH [--peer WxH]...`: reduces an
-//!   `autogamma-cli inspect --record` capture of one browser window to a sanitized replay test fixture
-//!   (see `replay_fixture`).
+//! - `replay-fixture <capture> --window <hwnd> --gpu-pid <pid> --size WxH [--peer WxH]... [--until <secs>]`:
+//!   reduces an `autogamma-cli inspect --record` capture of one browser window to a sanitized replay test
+//!   fixture (see `replay_fixture`).
 
 mod replay_fixture;
 
@@ -68,6 +68,9 @@ enum Command {
         /// The client area of another on-screen window of the browser, `WxH`. Repeat for each.
         #[arg(long, value_parser = parse_size)]
         peer: Vec<(u32, u32)>,
+        /// End the fixture this many seconds after the capture's first event, where the window left the front.
+        #[arg(long)]
+        until: Option<u64>,
         /// What the capture shows, for the fixture's first line.
         #[arg(long)]
         note: String,
@@ -92,13 +95,14 @@ fn main() -> anyhow::Result<()> {
         Command::SignRelease { dir, tag, secret_key } => {
             sign_release(&dir, tag.as_deref(), secret_key.as_deref())
         }
-        Command::ReplayFixture { capture, window, gpu_pid, size, peer, note, out } => {
+        Command::ReplayFixture { capture, window, gpu_pid, size, peer, until, note, out } => {
             let fixture = replay_fixture::run(&replay_fixture::Options {
                 capture: &capture,
                 window: autogamma_core::Hwnd(window),
                 gpu: autogamma_core::Pid(gpu_pid),
                 size,
                 peers: &peer,
+                until: until.map(std::time::Duration::from_secs),
                 note: &note,
             })?;
             match out {

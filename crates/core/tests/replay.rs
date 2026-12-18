@@ -22,8 +22,9 @@
 //!
 //! The expected timelines are the stable modes the tray would have acted on and when they took effect, in
 //! seconds into the capture. Replaying each full capture gave the same modes, within one 100 ms tick (a
-//! fixture keeps fewer presents to step on). Both captures predate decode reporting, so the decode lines
-//! in them were added by hand, as each fixture's comment says; with none, an FP16 page is wide color.
+//! fixture keeps fewer presents to step on). The two Brave captures predate decode reporting, so the
+//! decode lines in them were added by hand, as each fixture's comment says; with none, an FP16 page is
+//! wide color. The Steam capture's decode lines are the service's own.
 
 use std::time::Duration;
 
@@ -290,6 +291,57 @@ fn brave_video_session_beside_two_more_windows() {
             (485.1, Sdr, "the miniplayer, over the home page"),
             (503.7, Hdr10, "back to the watch page"),
             (551.2, Sdr, "left the video for the home page"),
+        ],
+    );
+}
+
+/// The user's own session in Steam's client, whose store pages are Chromium, in a 1930x1187 window. Pages
+/// switch between SDR and FP16 for wide color, both corrected, while 8-bit video decodes. RTX Video HDR
+/// makes two videos HDR10: a 306x172 one at 227 s and a 780x438 store trailer at 374 s, 15% of the
+/// window. While an eighth of the window was enough, the trailer took the correction off for 2.2 s.
+/// Neither covers a quarter, so the window is never HDR.
+#[test]
+fn steam_store_trailer_leaves_the_page_in_charge() {
+    const WIDE: &str = "a page drawn in FP16, only 8-bit video decoded";
+    const SDR: &str = "an SDR page again";
+    let timeline = replay(include_str!("replay/steam-store-trailer.txt"));
+    assert!(timeline.iter().all(|(_, mode)| !mode.is_hdr()), "{timeline:?}");
+    assert_timeline(
+        &timeline,
+        &[
+            (0.2, Sdr, "a store page"),
+            (49.8, WideColor, WIDE),
+            (77.2, Sdr, SDR),
+            (98.0, WideColor, WIDE),
+            (100.9, Sdr, SDR),
+            (106.1, WideColor, WIDE),
+            (125.8, Sdr, SDR),
+            (194.8, WideColor, WIDE),
+            (218.8, Sdr, "an SDR page again; the 306x172 video at 227 s changes nothing"),
+            (230.9, WideColor, WIDE),
+            (234.5, Sdr, SDR),
+            (236.6, WideColor, WIDE),
+            (242.3, Sdr, SDR),
+            (273.0, WideColor, WIDE),
+            (277.0, Sdr, SDR),
+            (354.6, WideColor, WIDE),
+            (356.6, Sdr, SDR),
+            (374.2, WideColor, "a page drawn in FP16, then the trailer from 374.4 s to 375.2 s"),
+            (377.2, Sdr, "an SDR page again, the trailer gone"),
+            (378.7, WideColor, WIDE),
+            (381.2, Sdr, SDR),
+            (426.4, WideColor, WIDE),
+            (428.7, Sdr, SDR),
+            (430.8, WideColor, WIDE),
+            (434.7, Sdr, SDR),
+            (446.4, WideColor, WIDE),
+            (448.5, Sdr, SDR),
+            (516.2, WideColor, WIDE),
+            (519.6, Sdr, SDR),
+            (604.6, WideColor, WIDE),
+            (606.9, Sdr, SDR),
+            (614.7, WideColor, WIDE),
+            (696.8, Sdr, SDR),
         ],
     );
 }
