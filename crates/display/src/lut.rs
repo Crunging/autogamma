@@ -1,16 +1,15 @@
-//! The HDR gamma correction, for both places a driver may apply a gamma ramp.
+//! The HDR gamma correction.
 //!
 //! Microsoft leaves `SetDeviceGammaRamp` undefined while a display outputs HDR, so where the
-//! ramp sits in the display pipeline is the driver's choice (see [`RampDomain`]):
+//! ramp sits in the display pipeline is the driver's choice. NVIDIA and AMD drivers both apply it
+//! to the final PQ (HDR10) signal, which is what Gloam assumes (measured with a flicker-matching
+//! test on an RTX 50-series card and a Radeon, December 2026).
 //!
-//! - [`hdr_correction_lut`] is for a ramp applied to the final PQ signal. It is pure `f64`
-//!   arithmetic, ported operation for operation from Gloam's `LutGenerator.cs` (the HDR branch of
-//!   `GenerateLutInternal` with default calibration), `TransferFunctions.cs` and
-//!   `NativeGammaRamp.cs`. Each expression keeps Gloam's operand order, so every intermediate
-//!   rounds the same way. The `gloam_parity` integration test checks the results bit for bit
-//!   against values dumped from Gloam itself.
-//! - [`sdr_signal_correction_lut`] is for a ramp applied to SDR values before the driver encodes
-//!   PQ. Gloam has no equivalent; it is derived here from the same model.
+//! [`hdr_correction_lut`] is for that ramp. It is pure `f64` arithmetic, ported operation for
+//! operation from Gloam's `LutGenerator.cs` (the HDR branch of `GenerateLutInternal` with default
+//! calibration), `TransferFunctions.cs` and `NativeGammaRamp.cs`. Each expression keeps Gloam's
+//! operand order, so every intermediate rounds the same way. The `gloam_parity` integration test
+//! checks the results bit for bit against values dumped from Gloam itself.
 
 #![forbid(unsafe_code)]
 
@@ -59,40 +58,6 @@ impl fmt::Display for GammaTarget {
         f.write_str(match self {
             Self::Gamma22 => "gamma 2.2",
             Self::Gamma24 => "gamma 2.4",
-        })
-    }
-}
-
-/// Where a driver applies the hardware gamma ramp while Windows outputs HDR.
-///
-/// Windows composes an HDR desktop in linear light and the GPU's display engine encodes it as
-/// PQ for the cable. The gamma ramp is a lookup table in that same display engine, and Microsoft
-/// does not define whether it comes before or after the PQ encoding, so the same ramp does
-/// different things on different drivers. A ramp built for the wrong domain crushes or lifts
-/// shadows instead of correcting them.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum RampDomain {
-    /// The ramp reshapes the final PQ (HDR10) signal: [`hdr_correction_lut`]. This is what Gloam
-    /// assumes, and how both NVIDIA and AMD drivers behave (measured with a flicker-matching test on
-    /// an RTX 50-series card and a Radeon, December 2026).
-    #[default]
-    PqSignal,
-    /// The ramp reshapes SDR values (sRGB-encoded, relative to SDR white) before the driver
-    /// encodes PQ: [`sdr_signal_correction_lut`]. Once reported for AMD drivers, but AMD measures
-    /// as [`Self::PqSignal`]; no driver is known to do this. Kept so tests can model it.
-    SdrSignal,
-}
-
-impl RampDomain {
-    /// Every domain, in declaration order.
-    pub const ALL: [Self; 2] = [Self::PqSignal, Self::SdrSignal];
-}
-
-impl fmt::Display for RampDomain {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::PqSignal => "HDR signal",
-            Self::SdrSignal => "SDR signal",
         })
     }
 }
@@ -155,27 +120,6 @@ pub fn hdr_correction_lut(target: GammaTarget, sdr_white_nits: f64) -> [f64; LUT
             let blend = t * t * (3.0 - 2.0 * t);
             headroom_signal + (corrected - headroom_white_signal) * (1.0 - blend)
         };
-    }
-    lut
-}
-
-/// Computes the correction for a driver that applies the ramp to SDR values
-/// ([`RampDomain::SdrSignal`]), one entry per hardware ramp entry.
-///
-/// There, the ramp's input is the sRGB-encoded value Windows produced (relative to SDR white),
-/// and the driver decodes the ramp's output with the piecewise sRGB curve on its way to PQ. To
-/// display input `x` as `target`'s power law would, the output must decode to `x^γ`, so entry
-/// `i` is `srgb_oetf((i / 255)^γ)`. The SDR white level cancels out, so unlike
-/// [`hdr_correction_lut`] this does not depend on it.
-///
-/// Values above SDR white (HDR headroom) cannot be expressed in this domain. The last entry is
-/// 1, so a driver that extends the ramp past it leaves the headroom as it was.
-#[must_use]
-pub fn sdr_signal_correction_lut(target: GammaTarget) -> [f64; RAMP_SIZE] {
-    let gamma = target.exponent();
-    let mut lut = [0.0; RAMP_SIZE];
-    for (entry, index) in lut.iter_mut().zip(0_u8..=u8::MAX) {
-        *entry = transfer::srgb_oetf((f64::from(index) / 255.0).powf(gamma));
     }
     lut
 }
@@ -245,29 +189,6 @@ mod tests {
         let g24 = hdr_correction_lut(GammaTarget::Gamma24, 203.0);
         assert!(g22.iter().zip(&g24).all(|(a, b)| b <= a));
         assert!(g22.iter().zip(&g24).any(|(a, b)| b < a));
-    }
-
-    #[test]
-    fn sdr_signal_lut_decodes_to_the_power_law() {
-        for target in TARGETS {
-            let lut = sdr_signal_correction_lut(target);
-            assert_eq!(lut[0].to_bits(), 0.0_f64.to_bits(), "{target}: black moved");
-            assert!((lut[RAMP_SIZE - 1] - 1.0).abs() < 1e-12, "{target}: white moved");
-            assert!(lut.windows(2).all(|w| w[0] < w[1]), "{target}: not strictly increasing");
-            for (&out, index) in lut.iter().zip(0..=u8::MAX) {
-                let input = f64::from(index) / 255.0;
-                let shown = transfer::srgb_eotf(out);
-                let wanted = input.powf(target.exponent());
-                assert!(
-                    (shown - wanted).abs() <= 1e-12,
-                    "{target}: entry {index} shows {shown}, want {wanted}"
-                );
-                // Piecewise sRGB lifts shadows relative to any pure power law.
-                if input > 0.0 && input < 0.2 {
-                    assert!(out < input, "{target}: shadow entry {index} not darker");
-                }
-            }
-        }
     }
 
     #[test]

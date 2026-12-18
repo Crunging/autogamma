@@ -4,10 +4,7 @@ use std::fmt;
 use std::ops::RangeInclusive;
 
 use super::transfer::{clamp_finite, pq_eotf, pq_inverse_eotf};
-use super::{
-    GammaTarget, MAX_SDR_WHITE_NITS, MIN_SDR_WHITE_NITS, RampDomain, hdr_correction_lut,
-    sdr_signal_correction_lut,
-};
+use super::{GammaTarget, MAX_SDR_WHITE_NITS, MIN_SDR_WHITE_NITS, hdr_correction_lut};
 
 /// Entries per channel in a GDI hardware gamma ramp.
 pub const RAMP_SIZE: usize = 256;
@@ -108,17 +105,6 @@ impl GammaRamp {
                     .any(|envelope| Self::from_lut(&lut, envelope).matches(self, tolerance))
             })
         })
-    }
-
-    /// The correction to `target` for a driver that applies ramps in `domain`, on a display
-    /// whose SDR content brightness is `sdr_white_nits` (only [`RampDomain::PqSignal`] uses it).
-    /// `envelope` is as for [`GammaRamp::from_lut`].
-    #[must_use]
-    pub fn correction(target: GammaTarget, domain: RampDomain, sdr_white_nits: f64, envelope: bool) -> Self {
-        match domain {
-            RampDomain::PqSignal => Self::hdr_correction(target, sdr_white_nits, envelope),
-            RampDomain::SdrSignal => Self::from_lut(&sdr_signal_correction_lut(target), envelope),
-        }
     }
 
     /// The green channel's output for a normalized input in `[0, 1]`, interpolated linearly
@@ -314,24 +300,6 @@ mod tests {
         assert_eq!(identity.sample(-1.0).to_bits(), 0.0_f64.to_bits());
         assert_eq!(identity.sample(f64::NAN).to_bits(), 0.0_f64.to_bits());
         assert!((identity.sample(2.0) - 1.0).abs() < 1e-12);
-    }
-
-    #[test]
-    fn correction_dispatches_on_the_domain() {
-        for target in [GammaTarget::Gamma22, GammaTarget::Gamma24] {
-            let pq = GammaRamp::correction(target, RampDomain::PqSignal, 203.0, true);
-            assert_eq!(pq, GammaRamp::hdr_correction(target, 203.0, true));
-            let sdr = GammaRamp::correction(target, RampDomain::SdrSignal, 203.0, true);
-            assert_eq!(
-                sdr,
-                GammaRamp::correction(target, RampDomain::SdrSignal, 480.0, true),
-                "white-independent"
-            );
-            assert!(sdr.fits_gdi_envelope());
-            assert_ne!(pq, sdr);
-            // Both darken shadows.
-            assert!(sdr.green[20] < GammaRamp::IDENTITY.green[20]);
-        }
     }
 
     #[test]
