@@ -27,7 +27,7 @@ pub const SIGNATURE_NAME: &str = "autogamma-release.toml.minisig";
 /// Largest manifest or signature accepted.
 pub const MAX_MANIFEST_SIZE: u64 = 64 << 10;
 /// Largest file a manifest may list.
-pub const MAX_FILE_SIZE: u64 = 64 << 20;
+const MAX_FILE_SIZE: u64 = 64 << 20;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

@@ -36,7 +36,7 @@ use windows::core::{HSTRING, PCWSTR};
 use crate::pump::Hub;
 use crate::win::SecurityDescriptor;
 
-pub const PIPE_NAME: &str = r"\\.\pipe\autogamma";
+const PIPE_NAME: &str = r"\\.\pipe\autogamma";
 
 /// Protected DACL: SYSTEM and Administrators full control, interactive users read-only.
 const PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GR;;;IU)";

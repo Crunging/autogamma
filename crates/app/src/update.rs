@@ -25,8 +25,7 @@ use crate::win::known_folder;
 pub const RELEASES_URL: &str = "https://github.com/Crunging/autogamma/releases";
 
 /// This build's version.
-#[must_use]
-pub fn current_version() -> Version {
+fn current_version() -> Version {
     crate::VERSION.parse().expect("the crate version is MAJOR.MINOR.PATCH")
 }
 
