@@ -45,16 +45,6 @@ impl Provider {
         Self::ALL.into_iter().find(|p| p.guid() == guid)
     }
 
-    #[must_use]
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Dxgi => "Microsoft-Windows-DXGI",
-            Self::DwmCore => "Microsoft-Windows-Dwm-Core",
-            Self::KernelProcess => "Microsoft-Windows-Kernel-Process",
-            Self::Direct3D11 => "Microsoft-Windows-Direct3D11",
-        }
-    }
-
     /// What to enable for this provider.
     #[must_use]
     pub const fn subscription(self) -> Subscription {

@@ -106,12 +106,6 @@ impl<K: Copy + Eq> Stabilizer<K> {
         (self.stable != Some((owner, mode))).then(|| since + self.required_hold(owner, mode))
     }
 
-    /// Forgets everything, e.g. when the display stops being managed.
-    pub fn reset(&mut self) {
-        self.stable = None;
-        self.pending = None;
-    }
-
     fn required_hold(&self, owner: K, mode: PresentationMode) -> Duration {
         match self.stable {
             Some((k, stable)) if k == owner => {

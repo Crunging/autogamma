@@ -123,10 +123,6 @@ impl Verdict {
             others: Vec::new(),
         }
     }
-
-    pub fn conflicts(&self) -> impl Iterator<Item = &(Source, PresentationMode)> {
-        self.others.iter().filter(|(_, m)| *m != self.mode)
-    }
 }
 
 /// Resolves what `target` presents at `now`.
@@ -706,7 +702,7 @@ mod tests {
         w.create(100, 0xA, B8G8R8A8, true, 0x500, T0).dwm(0x500, 0x88, FP16, 1, T0);
         let v = w.resolve(0x500, 100, T0);
         assert_eq!((v.mode, v.source), (AutoHdr, Source::Dwm));
-        assert_eq!(v.conflicts().count(), 0);
+        assert!(v.others.is_empty(), "{v}");
     }
 
     #[test]
@@ -778,7 +774,7 @@ mod tests {
         w.dwm(0x500, 0x1, B8G8R8A8, 0, T0);
         let v = w.resolve(0x500, 100, T0);
         assert_eq!(v.mode, Hdr10);
-        assert_eq!(v.conflicts().copied().collect::<Vec<_>>(), vec![(Source::Dwm, Sdr)]);
+        assert_eq!(v.others, vec![(Source::Dwm, Sdr)]);
         assert!(v.to_string().contains("CONFLICT DWM=SDR"), "{v}");
     }
 
