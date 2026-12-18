@@ -14,15 +14,10 @@
 //! On an HDR desktop Windows decodes SDR content with the piecewise sRGB curve, while SDR
 //! content is mastered for a pure power-law display (gamma 2.2), so shadows come out lifted
 //! and washed out. Where the hardware ramp sits while the display outputs HDR is up to the
-//! driver ([`RampDomain`]). Where it reshapes the PQ-encoded output signal (NVIDIA and AMD, both
-//! measured), [`hdr_correction_lut`] maps each PQ code value at or below SDR white to the code value that
-//! displays it as gamma 2.2 (or 2.4) would, and passes the HDR headroom above SDR white through
-//! unchanged. Where it reshapes SDR values before PQ encoding, [`sdr_signal_correction_lut`]
-//! does the same job in that domain.
-//!
-//! autogamma itself always builds the PQ-signal ramp. [`RampDomain`], [`sdr_signal_correction_lut`],
-//! [`GammaRamp::correction`], [`GammaRamp::sample`] and [`GpuVendor`] have no caller in this
-//! workspace: the tool that measures which domain a driver uses builds against this crate.
+//! driver. NVIDIA and AMD drivers both apply it to the PQ-encoded output signal (see [`lut`]),
+//! where [`hdr_correction_lut`] maps each PQ code value at or below SDR white to the code value
+//! that displays it as gamma 2.2 (or 2.4) would, and passes the HDR headroom above SDR white
+//! through unchanged.
 //!
 //! [Gloam]: https://github.com/halideworks/gloam
 
@@ -33,10 +28,6 @@ pub mod ramp;
 mod win;
 
 pub use controller::{GammaController, RampDevice};
-pub use displays::{
-    Display, DisplayId, EnumerateError, GpuVendor, Rect, active_displays, display_for_monitor,
-};
-pub use lut::{
-    GammaRamp, GammaTarget, RampDomain, hdr_correction_lut, sanitize_sdr_white, sdr_signal_correction_lut,
-};
+pub use displays::{Display, DisplayId, EnumerateError, Rect, active_displays, display_for_monitor};
+pub use lut::{GammaRamp, GammaTarget, hdr_correction_lut, sanitize_sdr_white};
 pub use ramp::{GdiRamps, RampError, gamma_range_unlocked, read_ramp, write_ramp};

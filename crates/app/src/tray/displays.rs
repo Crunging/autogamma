@@ -212,7 +212,7 @@ fn left_hdr<'a>(managed: &[DisplayId], fresh: &'a [Display]) -> impl Iterator<It
 
 #[cfg(test)]
 mod tests {
-    use autogamma_display::{GpuVendor, Rect};
+    use autogamma_display::Rect;
 
     use super::*;
 
@@ -225,7 +225,6 @@ mod tests {
             rect: Rect::default(),
             hdr,
             sdr_white_nits: 203.0,
-            gpu: GpuVendor::Nvidia,
         }
     }
 
