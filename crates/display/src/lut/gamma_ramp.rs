@@ -49,12 +49,6 @@ impl GammaRamp {
     /// The pass-through ramp: entry `i` is `i * 257`, spanning `0..=65535` in even steps.
     pub const IDENTITY: Self = Self::uniform(identity_channel());
 
-    /// The pass-through ramp ([`GammaRamp::IDENTITY`]).
-    #[must_use]
-    pub const fn identity() -> Self {
-        Self::IDENTITY
-    }
-
     /// A ramp that applies the same curve to all three channels.
     #[must_use]
     pub const fn uniform(channel: [u16; RAMP_SIZE]) -> Self {
@@ -105,24 +99,6 @@ impl GammaRamp {
                     .any(|envelope| Self::from_lut(&lut, envelope).matches(self, tolerance))
             })
         })
-    }
-
-    /// The green channel's output for a normalized input in `[0, 1]`, interpolated linearly
-    /// between entries as display hardware does, normalized to `[0, 1]`. Out-of-range and
-    /// non-finite inputs are clamped as [`GammaRamp::from_lut`] clamps values.
-    #[must_use]
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "`position` is clamped to [0, 255] first, so its floor fits usize"
-    )]
-    pub fn sample(&self, input: f64) -> f64 {
-        let position = clamp_finite(input, 0.0, 1.0, 0.0) * 255.0;
-        let lo = position as usize;
-        let hi = (lo + 1).min(RAMP_SIZE - 1);
-        let frac = position - position.floor();
-        let (lo, hi) = (f64::from(self.green[lo]), f64::from(self.green[hi]));
-        (lo + (hi - lo) * frac) / 65535.0
     }
 
     /// The red, green and blue channels, in that order.
@@ -281,7 +257,7 @@ mod tests {
 
     #[test]
     fn identity_spans_full_scale_in_even_steps() {
-        let identity = GammaRamp::identity();
+        let identity = GammaRamp::IDENTITY;
         for (index, &word) in (0_u16..).zip(&identity.red) {
             assert_eq!(word, index * 257);
         }
@@ -289,17 +265,6 @@ mod tests {
         assert!(identity.is_identity());
         assert_eq!(GammaRamp::default(), identity);
         assert!(identity.fits_gdi_envelope());
-    }
-
-    #[test]
-    fn sample_interpolates_between_entries() {
-        let identity = GammaRamp::identity();
-        for input in [0.0, 0.1, 0.5, 0.731, 1.0] {
-            assert!((identity.sample(input) - input).abs() < 1e-12, "{input}");
-        }
-        assert_eq!(identity.sample(-1.0).to_bits(), 0.0_f64.to_bits());
-        assert_eq!(identity.sample(f64::NAN).to_bits(), 0.0_f64.to_bits());
-        assert!((identity.sample(2.0) - 1.0).abs() < 1e-12);
     }
 
     #[test]
