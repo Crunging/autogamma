@@ -2,7 +2,9 @@
 //!
 //! - A new owner (alt-tab) applies after a short settle, so switching feels instant.
 //! - The same owner starting native HDR (a video starting to play, a game turning HDR on) applies
-//!   almost as fast: until it does, the correction darkens the HDR picture.
+//!   almost as fast: until it does, the correction darkens the HDR picture. The wait is for native HDR
+//!   in any encoding, so an owner that changes encoding on the way in (HDR10 to scRGB) does not start it
+//!   over.
 //! - So does a browser page turning HDR from SDR: browser HDR is left uncorrected by default, and until
 //!   the change applies the correction sits on top of the HDR page. A page turning wide color does too,
 //!   which changes nothing by default (both are corrected) and keeps the `wide_color = "off"` escape
@@ -20,7 +22,7 @@ use crate::{MonoTime, PresentationMode};
 pub struct StabilizerConfig {
     /// A different owner's mode applies after this.
     pub settle_new_owner: Duration,
-    /// The same owner moving into native HDR applies after this.
+    /// The same owner moving into native HDR applies after this, counted across its HDR encodings.
     pub enter_native_hdr: Duration,
     /// The same owner moving from a non-HDR mode into browser HDR, or into wide color from SDR, applies
     /// after this. From any kind of HDR it is a change of kind, which waits the full same-owner hold.
@@ -71,6 +73,17 @@ impl<K: Copy + Eq> Stabilizer<K> {
         let mode = if raw == PresentationMode::Unknown { self.cfg.unknown_as } else { raw };
         let since = match self.pending {
             Some((k, m, since)) if k == owner && m == mode => since,
+            // Still on the way into native HDR, in another encoding: both leave the correction off, so
+            // the wait runs on. Once native HDR is stable, a change of encoding is any other change.
+            Some((k, m, since))
+                if k == owner
+                    && m.is_native_hdr()
+                    && mode.is_native_hdr()
+                    && self.stable.is_none_or(|(who, was)| who != owner || !was.is_native_hdr()) =>
+            {
+                self.pending = Some((owner, mode, since));
+                since
+            }
             _ => {
                 self.pending = Some((owner, mode, now));
                 now
@@ -283,6 +296,37 @@ mod tests {
             s.update(2, from, at(1.0));
             assert_eq!(s.update(2, to, at(2.0)), None);
             assert_eq!(s.deadline(), Some(at(4.0)), "{from} to {to}");
+        }
+    }
+
+    #[test]
+    fn native_entry_across_encodings_counts_only_continuous_native_time() {
+        let mut s = new();
+        s.update(1, Sdr, T0);
+        s.update(1, Sdr, at(1.));
+        assert_eq!(s.update(1, Hdr10, at(2.)), None);
+        assert_eq!(s.update(1, ScRgb, at(2.4)), None);
+        assert_eq!(s.deadline(), Some(at(2.5)));
+        assert_eq!(s.update(1, ScRgb, at(2.5)), Some((1, ScRgb)));
+        s.update(1, Hdr10, at(3.));
+        assert_eq!(s.deadline(), Some(at(5.)));
+        assert_eq!(s.update(1, ScRgb, at(3.4)), None);
+        assert_eq!(s.deadline(), None);
+    }
+
+    #[test]
+    fn another_owner_or_non_native_evidence_breaks_the_native_run() {
+        for gap in [AutoHdr, BrowserHdr, Sdr, Unknown] {
+            let mut s = new();
+            s.update(1, Sdr, T0);
+            s.update(1, Sdr, at(1.));
+            s.update(1, Hdr10, at(2.));
+            s.update(1, gap, at(2.3));
+            s.update(1, ScRgb, at(2.4));
+            assert_eq!(s.deadline(), Some(at(2.9)));
+            assert_eq!(s.update(1, ScRgb, at(2.5)), None);
+            assert_eq!(s.update(2, Hdr10, at(2.6)), None);
+            assert_eq!(s.deadline(), Some(at(2.85)));
         }
     }
 
