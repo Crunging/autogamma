@@ -85,11 +85,18 @@ impl Config {
     }
 }
 
-/// A config file and the modification time it was last read or written at.
+/// A config file, the modification time it was last read or written at, and whether the last load
+/// failed.
 #[derive(Debug)]
 pub struct ConfigFile {
     path: PathBuf,
     seen: Option<SystemTime>,
+    /// The last load failed, so the settings in effect are a fallback, not the file's. Nothing is
+    /// saved over the file until a load succeeds: it would replace settings nobody has loaded.
+    failed: bool,
+    /// The last load could not read the file at all (another program held it open, say). It is
+    /// read again at the next check, whatever its modification time.
+    unread: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -101,6 +108,10 @@ pub enum ConfigError {
     Parse { path: PathBuf, line: Option<usize>, source: Box<toml::de::Error> },
     #[error("writing {path}: {source}")]
     Write { path: PathBuf, source: io::Error },
+    /// The file loads now, but the last load of it failed, so saving would put a fallback in place
+    /// of settings nobody has loaded. The next load picks them up.
+    #[error("{path} has not been loaded since it failed to load")]
+    NotLoaded { path: PathBuf },
 }
 
 impl ConfigError {
@@ -112,6 +123,7 @@ impl ConfigError {
             Self::Parse { line: Some(line), .. } => format!("Settings file has an error on line {line}"),
             Self::Parse { line: None, .. } => "Settings file has an error".to_owned(),
             Self::Write { .. } => "Settings file cannot be saved".to_owned(),
+            Self::NotLoaded { .. } => "Settings file not loaded yet".to_owned(),
         }
     }
 
@@ -122,6 +134,7 @@ impl ConfigError {
         match self {
             Self::Read { source, .. } | Self::Write { source, .. } => source.to_string(),
             Self::Parse { source, .. } => source.message().to_owned(),
+            Self::NotLoaded { .. } => "it has not been loaded since it failed to load".to_owned(),
         }
     }
 
@@ -129,6 +142,13 @@ impl ConfigError {
     #[must_use]
     pub fn same_as(&self, other: &Self) -> bool {
         self.to_string() == other.to_string()
+    }
+
+    /// Whether the file could not be read at all, which may last only a moment: another program
+    /// (antivirus, a backup, an editor) held it open. A file that was read but is not UTF-8 holds a
+    /// mistake, as one that does not parse does.
+    fn unread(&self) -> bool {
+        matches!(self, Self::Read { source, .. } if source.kind() != io::ErrorKind::InvalidData)
     }
 }
 
@@ -140,7 +160,7 @@ impl ConfigFile {
 
     #[must_use]
     pub const fn at(path: PathBuf) -> Self {
-        Self { path, seen: None }
+        Self { path, seen: None, failed: false, unread: false }
     }
 
     #[must_use]
@@ -151,16 +171,24 @@ impl ConfigFile {
     /// Reads the file; a missing file is the default config.
     pub fn load(&mut self) -> Result<Config, ConfigError> {
         self.seen = modified(&self.path);
-        Ok(self.read()?.unwrap_or_default())
+        let read = self.read();
+        self.failed = read.is_err();
+        self.unread = read.as_ref().is_err_and(ConfigError::unread);
+        Ok(read?.unwrap_or_default())
     }
 
     /// Writes atomically (see [`write_atomically`]), so a crash never leaves a truncated config.
     ///
     /// Writes nothing while the file there does not load, and fails with the error loading it gives:
     /// it holds the user's settings, typo and all, and every one of them comes back once they fix it.
-    /// Checked on every save, since the file can break after it was last loaded.
+    /// Checked on every save, since the file can break after it was last loaded. Nor while the last
+    /// [`load`](Self::load) failed, even if the file loads now ([`ConfigError::NotLoaded`]): `config`
+    /// then started from a fallback, and would replace settings nobody has loaded.
     pub fn save(&mut self, config: &Config) -> Result<(), ConfigError> {
         self.read()?;
+        if self.failed {
+            return Err(ConfigError::NotLoaded { path: self.path.clone() });
+        }
         let write_err = |source| ConfigError::Write { path: self.path.clone(), source };
         let text = toml::to_string_pretty(config).map_err(|e| write_err(io::Error::other(e)))?;
         let text = format!("# autogamma settings. Edited by the tray menu; comments are not kept.\n{text}");
@@ -169,10 +197,12 @@ impl ConfigFile {
         Ok(())
     }
 
-    /// Whether the file changed on disk since it was last loaded or saved.
+    /// Whether the file may hold settings not loaded yet: it changed on disk since it was last
+    /// loaded or saved, or the last load could not read it at all. A file that did not load
+    /// because of a mistake in it is not read again until it changes.
     #[must_use]
     pub fn changed_on_disk(&self) -> bool {
-        modified(&self.path) != self.seen
+        self.unread || modified(&self.path) != self.seen
     }
 
     /// The settings in the file; `None` if there is no file.
@@ -301,6 +331,88 @@ mod tests {
         assert!(error.message().contains("unknown field `browser_hrd`"), "{error}");
     }
 
+    /// Opens `path` the way a program that shares it with nobody does (antivirus, a backup), so
+    /// reading it fails until the returned handle is dropped. Its timestamp still reads.
+    fn hold(path: &Path) -> fs::File {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        fs::OpenOptions::new().read(true).share_mode(0).open(path).unwrap()
+    }
+
+    /// The user's settings: nothing like the defaults.
+    fn customized() -> Config {
+        let mut config = Config {
+            paused: true,
+            check_for_updates: false,
+            exclude_displays: vec!["Projector".into()],
+            ..Config::default()
+        };
+        config.policy.set_app_override("game.exe", Some(Correction::Off));
+        config
+    }
+
+    #[test]
+    fn a_file_that_could_not_be_read_is_read_again_at_the_next_check() {
+        let dir = Scratch::new("config-held");
+        let path = dir.0.join("config.toml");
+        ConfigFile::at(path.clone()).save(&customized()).unwrap();
+        let held = hold(&path);
+        let mut file = ConfigFile::at(path);
+        let error = file.load().unwrap_err();
+        assert!(matches!(error, ConfigError::Read { .. }), "{error}");
+        assert!(file.changed_on_disk(), "read again although its time is the same");
+
+        // Still held at the next check: the same error, so the tray does not tell anyone again.
+        assert!(file.load().unwrap_err().same_as(&error));
+        drop(held);
+        assert!(file.changed_on_disk());
+        assert_eq!(file.load().unwrap(), customized());
+        assert!(!file.changed_on_disk());
+    }
+
+    #[test]
+    fn a_setting_changed_after_a_failed_read_keeps_the_others() {
+        // As the tray does it: start while another program holds the file, run on the defaults,
+        // then change one setting from the menu after the file is free again.
+        let dir = Scratch::new("config-held-edit");
+        let path = dir.0.join("config.toml");
+        ConfigFile::at(path.clone()).save(&customized()).unwrap();
+        let held = hold(&path);
+        let mut file = ConfigFile::at(path.clone());
+        let mut active = file.load().unwrap_or_default();
+        drop(held);
+        if file.changed_on_disk() {
+            active = file.load().unwrap();
+        }
+        active.gamma = Gamma::G24;
+        file.save(&active).unwrap();
+        assert_eq!(ConfigFile::at(path).load().unwrap(), Config { gamma: Gamma::G24, ..customized() });
+    }
+
+    #[test]
+    fn a_fallback_is_never_saved_over_a_file_that_did_not_load() {
+        // Held when loaded, free when saved, with no load in between.
+        let dir = Scratch::new("config-held-save");
+        let path = dir.0.join("config.toml");
+        ConfigFile::at(path.clone()).save(&customized()).unwrap();
+        let held = hold(&path);
+        let mut file = ConfigFile::at(path.clone());
+        assert!(file.load().is_err());
+        assert!(matches!(file.save(&paused_defaults()), Err(ConfigError::Read { .. })), "still held");
+        drop(held);
+        let refused = file.save(&paused_defaults()).unwrap_err();
+        assert!(matches!(refused, ConfigError::NotLoaded { .. }), "{refused}");
+        assert_eq!(ConfigFile::at(path.clone()).load().unwrap(), customized());
+
+        // Likewise a file fixed between a load that failed on its typo and the save.
+        fs::write(&path, TYPO).unwrap();
+        assert!(file.load().is_err());
+        fs::write(&path, TYPO.replace("\"of\"", "\"off\"")).unwrap();
+        assert!(matches!(file.save(&paused_defaults()), Err(ConfigError::NotLoaded { .. })));
+        assert_eq!(fs::read_to_string(&path).unwrap(), TYPO.replace("\"of\"", "\"off\""));
+        assert!(file.load().is_ok());
+        file.save(&paused_defaults()).unwrap();
+    }
+
     #[test]
     fn save_then_load_and_change_detection() {
         let dir = std::env::temp_dir().join(format!("autogamma-test-{}", std::process::id()));
@@ -381,6 +493,7 @@ mod tests {
         let mut file = ConfigFile::at(path.clone());
         let error = file.load().unwrap_err();
         assert_eq!(error.summary(), "Settings file cannot be read", "{error}");
+        assert!(!file.changed_on_disk(), "a mistake in it, not read again until it changes");
         assert!(matches!(file.save(&paused_defaults()), Err(ConfigError::Read { .. })));
         assert_eq!(fs::read(&path).unwrap(), utf16);
     }
