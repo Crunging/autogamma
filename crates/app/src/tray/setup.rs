@@ -113,7 +113,7 @@ impl App {
             tracing::warn!("enabling Start with Windows: {e}");
         }
         let current = std::env::current_exe().ok();
-        let running_installed = current.as_deref().is_some_and(|c| same_file(c, &installed));
+        let running_installed = current.as_deref().is_some_and(|c| install::same_path(c, &installed));
         if running_installed {
             self.balloon("autogamma is set up", "Gamma now follows what each display shows.", false);
         } else {
@@ -148,13 +148,6 @@ impl App {
             &format!("Starting {} failed: {error}. Quit autogamma and start it again.", exe.display()),
             true,
         );
-    }
-}
-
-fn same_file(a: &Path, b: &Path) -> bool {
-    match (a.canonicalize(), b.canonicalize()) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
     }
 }
 
