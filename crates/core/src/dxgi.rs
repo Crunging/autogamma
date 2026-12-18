@@ -138,12 +138,6 @@ impl ColorSpace {
             Self(n) => COLOR_SPACE_NAMES.get(usize::try_from(n).ok()?).copied(),
         }
     }
-
-    /// Whether `DXGI_COLOR_SPACE_TYPE` defines this value.
-    #[must_use]
-    pub fn is_defined(self) -> bool {
-        self.name().is_some()
-    }
 }
 
 impl fmt::Display for ColorSpace {
@@ -188,12 +182,6 @@ impl Format {
             10 => FormatKind::Fp16,
             _ => FormatKind::Other,
         }
-    }
-
-    /// Whether `DXGI_FORMAT` defines this value (Windows 11 SDK).
-    #[must_use]
-    pub const fn is_defined(self) -> bool {
-        matches!(self.0, 0..=115 | 130..=132 | 189..=191)
     }
 
     #[must_use]
@@ -279,23 +267,10 @@ mod tests {
     }
 
     #[test]
-    fn defined_values_follow_the_dxgi_enums() {
-        for (n, defined) in [(0, true), (24, true), (25, false), (u32::MAX, true)] {
-            assert_eq!(ColorSpace(n).is_defined(), defined, "color space {n}");
-        }
-        for (n, defined) in [(0, true), (115, true), (116, false), (130, true), (132, true), (133, false)] {
-            assert_eq!(Format(n).is_defined(), defined, "format {n}");
-        }
-        for (n, defined) in [(188, false), (189, true), (191, true), (192, false), (u32::MAX, false)] {
-            assert_eq!(Format(n).is_defined(), defined, "format {n}");
-        }
-    }
-
-    #[test]
     fn y210_is_ten_bit_under_its_own_number() {
         assert_eq!(Format(108).kind(), FormatKind::Bpc10);
         assert_eq!(Format(108).name(), Some("Y210"));
-        // 115 is a 4-bit format, once mistaken for Y210 here.
+        // 115 is a 4-bit format.
         assert_eq!(Format(115).kind(), FormatKind::Other);
     }
 

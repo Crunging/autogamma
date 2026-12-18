@@ -16,7 +16,7 @@ use autogamma_core::protocol::write_message;
 use autogamma_core::resolve::{Desktop as _, Evidence, ResolveConfig, Target, resolve};
 use autogamma_core::state::{History, SwapChain};
 use autogamma_core::video::{ProcessVideo, VideoActivity, VideoDepth};
-use autogamma_core::{MonoTime, Pid, PresentationState, SwapChainKey};
+use autogamma_core::{MonoTime, Pid, PresentationState};
 
 use crate::desktop::{
     Win32Desktop, foreground_window, top_level_windows, visible_monitor, window_class, window_owner,
@@ -205,7 +205,7 @@ impl Report {
         let mark = if chosen { '*' } else { ' ' };
         self.line(
             &format!("{mark} {exe} {sc}\n      -> {mode}; {history}; {activity}"),
-            &format!("{chosen}|{sc}|{mode}|{history}|{presenting}|{}", key_of(sc.key)),
+            &format!("{chosen}|{sc}|{mode}|{history}|{presenting}"),
         );
     }
 
@@ -230,10 +230,6 @@ impl Report {
             &format!("{pid}|{}|{}|{hdr_video}", decoded.possibly_hdr.is_some(), decoded.eight_bit.is_some()),
         );
     }
-}
-
-fn key_of(key: SwapChainKey) -> String {
-    format!("{}:{:x}", key.pid, key.ptr)
 }
 
 /// `roots` and all their descendants.

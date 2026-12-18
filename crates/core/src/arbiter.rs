@@ -59,15 +59,6 @@ impl<D: Eq + Hash + Clone> Arbiter<D> {
     pub fn owner(&self, display: &D) -> Option<Owner> {
         self.owners.get(display).copied()
     }
-
-    pub fn owners(&self) -> impl Iterator<Item = (&D, &Owner)> {
-        self.owners.iter()
-    }
-
-    /// Forgets displays not in `displays` (unplugged).
-    pub fn retain_displays(&mut self, mut displays: impl FnMut(&D) -> bool) {
-        self.owners.retain(|d, _| displays(d));
-    }
 }
 
 #[cfg(test)]

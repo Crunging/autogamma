@@ -6,7 +6,7 @@
 
 use std::time::Duration;
 
-use autogamma_core::protocol::{Health, ServerMessage};
+use autogamma_core::protocol::ServerMessage;
 use autogamma_core::state::{DwmWindowLink, Effect};
 use autogamma_core::video::VideoActivity;
 use autogamma_core::{Hwnd, MonoTime, Observation, Pid, PresentationState};
@@ -18,9 +18,7 @@ pub struct Replica {
     state: PresentationState,
     /// Starts empty with each snapshot: a paused HDR video counts again once it plays.
     video: VideoActivity,
-    health: Health,
     synced: bool,
-    service_version: Option<String>,
     /// See [`Self::snapshots`].
     snapshots: u64,
 }
@@ -34,10 +32,7 @@ impl Replica {
     /// Applies one message. Returns whether decisions may have changed (worth a tick).
     pub fn apply(&mut self, message: ServerMessage, owner_of: impl Fn(Hwnd) -> Option<Pid>) -> bool {
         match message {
-            ServerMessage::Hello { service_version, .. } => {
-                self.service_version = Some(service_version);
-                false
-            }
+            ServerMessage::Hello { .. } | ServerMessage::Health(_) => false,
             ServerMessage::Snapshot(state) => {
                 self.state = *state;
                 self.video = VideoActivity::new();
@@ -62,10 +57,6 @@ impl Replica {
                     self.state.annotate_window_owner(hwnd, pid);
                 }
                 effect == Effect::Changed
-            }
-            ServerMessage::Health(health) => {
-                self.health = health;
-                false
             }
             ServerMessage::Video(report) => self.video.decoded(&self.state, report),
         }
@@ -100,20 +91,10 @@ impl Replica {
         &self.video
     }
 
-    #[must_use]
-    pub const fn health(&self) -> Health {
-        self.health
-    }
-
     /// Whether a snapshot arrived since the last reset.
     #[must_use]
     pub const fn synced(&self) -> bool {
         self.synced
-    }
-
-    #[must_use]
-    pub fn service_version(&self) -> Option<&str> {
-        self.service_version.as_deref()
     }
 }
 
@@ -131,7 +112,7 @@ pub const PRUNE_INTERVAL: Duration = Duration::from_secs(5);
 
 #[cfg(test)]
 mod tests {
-    use autogamma_core::compact::{Compactor, CompactorConfig};
+    use autogamma_core::compact::Compactor;
     use autogamma_core::video::{VideoDecoded, VideoDepth};
     use autogamma_core::{Format, Stamped, SurfaceLuid, SwapChainDesc, SwapChainKey};
 
@@ -175,8 +156,7 @@ mod tests {
     /// returns when the replica asked for a tick.
     fn ticks_for_presents(times: impl IntoIterator<Item = MonoTime>) -> Vec<MonoTime> {
         let key = SwapChainKey::new(10, 0xA);
-        let (mut service, mut compactor) =
-            (PresentationState::new(), Compactor::new(CompactorConfig::default()));
+        let (mut service, mut compactor) = (PresentationState::new(), Compactor::new());
         let mut replica = Replica::new();
         replica.apply(ServerMessage::Snapshot(Box::default()), |_| None);
         times
