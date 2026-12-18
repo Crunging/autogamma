@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use autogamma_core::decode::Provider;
-use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_INVALID_PARAMETER, ERROR_SUCCESS, WIN32_ERROR};
+use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_SUCCESS, WIN32_ERROR};
 use windows::Win32::System::Diagnostics::Etw::{
     CONTROLTRACE_HANDLE, ControlTraceW, ENABLE_TRACE_PARAMETERS, ENABLE_TRACE_PARAMETERS_VERSION_2,
     EVENT_CONTROL_CODE_CAPTURE_STATE, EVENT_CONTROL_CODE_ENABLE_PROVIDER, EVENT_FILTER_DESCRIPTOR,
@@ -60,11 +60,10 @@ pub struct Session {
 impl Session {
     /// Starts the session, replacing a stale one with the same name (left behind by a crash).
     pub fn start(cfg: &SessionConfig) -> Result<Self, EtwError> {
-        let mut ms_flush = true;
         let mut replaced = false;
         loop {
             let mut props = Properties::new(&cfg.name);
-            props.configure(cfg, ms_flush);
+            props.configure(cfg);
             let mut handle = CONTROLTRACE_HANDLE::default();
             let name = wide(&cfg.name);
             // SAFETY: `handle` is a valid out pointer, `name` is NUL-terminated, and `props` is a
@@ -72,7 +71,7 @@ impl Session {
             let status = unsafe { StartTraceW(&raw mut handle, PCWSTR(name.as_ptr()), props.as_mut_ptr()) };
             match status {
                 ERROR_SUCCESS => {
-                    tracing::debug!(name = cfg.name, ms_flush, "ETW session started");
+                    tracing::debug!(name = cfg.name, "ETW session started");
                     return Ok(Self { handle, name: cfg.name.clone(), running: true });
                 }
                 ERROR_ALREADY_EXISTS if !replaced => {
@@ -80,7 +79,6 @@ impl Session {
                     replaced = true;
                     Self::stop_by_name(&cfg.name)?;
                 }
-                ERROR_INVALID_PARAMETER if ms_flush => ms_flush = false,
                 other => return Err(EtwError::from_status("StartTraceW", other)),
             }
         }
@@ -221,19 +219,14 @@ impl Properties {
         props
     }
 
-    fn configure(&mut self, cfg: &SessionConfig, ms_flush: bool) {
+    fn configure(&mut self, cfg: &SessionConfig) {
         let h = self.header_mut();
         h.Wnode.ClientContext = CLOCK_QPC;
         h.BufferSize = cfg.buffer_kb;
         h.MinimumBuffers = cfg.min_buffers;
         h.MaximumBuffers = cfg.max_buffers;
-        h.LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
-        if ms_flush {
-            h.LogFileMode |= EVENT_TRACE_USE_MS_FLUSH_TIMER;
-            h.FlushTimer = u32::try_from(cfg.flush.as_millis()).unwrap_or(u32::MAX).max(1);
-        } else {
-            h.FlushTimer = u32::try_from(cfg.flush.as_secs()).unwrap_or(u32::MAX).max(1);
-        }
+        h.LogFileMode = EVENT_TRACE_REAL_TIME_MODE | EVENT_TRACE_USE_MS_FLUSH_TIMER;
+        h.FlushTimer = u32::try_from(cfg.flush.as_millis()).unwrap_or(u32::MAX).max(1);
     }
 
     fn header(&self) -> &EVENT_TRACE_PROPERTIES {
@@ -282,7 +275,7 @@ mod tests {
     #[test]
     fn realtime_config_uses_millisecond_flush() {
         let mut p = Properties::new("x");
-        p.configure(&SessionConfig::realtime("x"), true);
+        p.configure(&SessionConfig::realtime("x"));
         let h = p.header();
         assert_eq!(h.LogFileMode, EVENT_TRACE_REAL_TIME_MODE | EVENT_TRACE_USE_MS_FLUSH_TIMER);
         assert_eq!(h.FlushTimer, 100);
