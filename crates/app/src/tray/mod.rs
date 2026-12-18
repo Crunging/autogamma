@@ -8,12 +8,17 @@
 //!
 //! By concern: `displays` decides and applies, `shell` draws the notification-area icon, `theme` keeps
 //! its menu in the Windows app theme, `setup` runs the elevated helper, `updates` the self-updater, and
-//! `link` keeps the service connection.
+//! `link` keeps the service connection. Window messages reach the app as `event`s through `dispatch`,
+//! which opens the menu and dialogs `modal` lines up only between handlers: a message that comes in
+//! while one is open is handled as usual.
 
+mod dispatch;
 mod displays;
+mod event;
 mod icon;
 mod link;
 mod menu;
+mod modal;
 mod outage;
 mod settle;
 mod setup;
@@ -22,11 +27,10 @@ mod state;
 mod theme;
 mod updates;
 
-use std::cell::RefCell;
 use std::ffi::OsStr;
 use std::os::windows::io::AsRawHandle as _;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
 use std::time::Instant;
@@ -39,28 +43,29 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::System::IO::CancelSynchronousIo;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Power::{HPOWERNOTIFY, POWERBROADCAST_SETTING, RegisterPowerSettingNotification};
+use windows::Win32::System::Power::{HPOWERNOTIFY, RegisterPowerSettingNotification};
 use windows::Win32::System::RemoteDesktop::{NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification};
 use windows::Win32::System::SystemServices::GUID_SESSION_DISPLAY_STATUS;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
-use windows::Win32::UI::Shell::{NIN_BALLOONUSERCLICK, NIN_SELECT, ShellExecuteW};
+use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DEVICE_NOTIFY_WINDOW_HANDLE, DefWindowProcW, DestroyWindow, DispatchMessageW,
     EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
-    EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, FindWindowW, GetMessageW, HICON, IDOK, KillTimer,
-    MB_ICONWARNING, MB_OKCANCEL, MSG, MessageBoxW, PBT_APMRESUMEAUTOMATIC, PBT_POWERSETTINGCHANGE,
-    PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SW_SHOWNORMAL, SetTimer,
-    TranslateMessage, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CLOSE, WM_CONTEXTMENU,
-    WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_POWERBROADCAST, WM_SETTINGCHANGE, WM_TIMER,
-    WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_OVERLAPPED, WTS_CONSOLE_CONNECT,
-    WTS_REMOTE_CONNECT, WTS_SESSION_UNLOCK,
+    EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, FindWindowW, GW_ENABLEDPOPUP, GetMessageW,
+    GetWindow, HICON, KillTimer, MESSAGEBOX_RESULT, MESSAGEBOX_STYLE, MSG, MessageBoxW, PostMessageW,
+    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SW_SHOWNORMAL, SetForegroundWindow, SetTimer,
+    TranslateMessage, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_DESTROY, WM_POWERBROADCAST,
+    WM_SETTINGCHANGE, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
 };
 use windows::core::{HSTRING, Owned, PCWSTR, w};
 
+use self::dispatch::{Dispatch, Handler};
+use self::event::Event;
 use self::icon::IconSpec;
 use self::link::{LinkStatus, Notify, Shared};
-use self::menu::{Command, MenuState};
+use self::menu::{Command, Entry, MenuState};
+use self::modal::{Dialog, FollowUp, Modal, Modals};
 use self::outage::Outage;
 use self::settle::{DisplayEvent, DisplayPower, Settle};
 use self::setup::{HelperOutcome, HelperTask};
@@ -90,16 +95,15 @@ const TIMER_DEADLINE: usize = 2;
 const TIMER_DISPLAYS: usize = 3;
 
 const TRAY_ID: u32 = 1;
-/// `NIN_SELECT | NINF_KEY`: the icon was activated from the keyboard.
-const NIN_KEYSELECT: u32 = NIN_SELECT | 0x1;
 
 thread_local! {
-    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+    static APP: Dispatch<App> = const { Dispatch::new() };
 }
-/// Our window, for the `WinEvent` callback (which carries no context).
+/// Our window, for the `WinEvent` callback (which carries no context) and the menus and dialogs
+/// (which open with the app released).
 static WINDOW: AtomicUsize = AtomicUsize::new(0);
 static FOCUS_POSTED: AtomicBool = AtomicBool::new(false);
-static TASKBAR_CREATED: AtomicUsize = AtomicUsize::new(0);
+static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
 /// Runs the tray until the user exits. Returns the process exit code. `after_update`: started by the
 /// previous version once it installed this one. Only logged: like Windows' own updates, a successful
@@ -119,10 +123,10 @@ pub fn run(after_update: bool) -> anyhow::Result<i32> {
     WINDOW.store(hwnd.0.expose_provenance(), Ordering::Relaxed);
     // SAFETY: a valid message name.
     let taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
-    TASKBAR_CREATED.store(taskbar_created as usize, Ordering::Relaxed);
+    TASKBAR_CREATED.store(taskbar_created, Ordering::Relaxed);
 
     let app = App::new(hwnd, mutex);
-    APP.with(|cell| *cell.borrow_mut() = Some(app));
+    APP.with(|dispatch| dispatch.install(app));
     with_app(|app| app.start(after_update));
 
     let mut msg = MSG::default();
@@ -143,7 +147,7 @@ pub fn run(after_update: bool) -> anyhow::Result<i32> {
             }
         }
     };
-    APP.with(|cell| cell.borrow_mut().take());
+    drop(APP.with(Dispatch::take));
     Ok(code)
 }
 
@@ -183,10 +187,16 @@ fn create_window() -> anyhow::Result<HWND> {
     Ok(hwnd)
 }
 
-/// Runs `f` on the app unless it is already borrowed further up this thread's stack (a modal loop
-/// such as a menu or message box dispatching messages); the heartbeat catches up on anything skipped.
+/// Runs `f` on the app, then handles the events that reached the window meanwhile and opens the menus
+/// and dialogs it asked for, with the app released (see [`dispatch`]). `None`, without running `f`,
+/// when a caller further up this thread's stack holds the app, or there is none.
 fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
-    APP.with(|cell| cell.try_borrow_mut().ok().and_then(|mut app| app.as_mut().map(f)))
+    APP.with(|dispatch| dispatch.with(f))
+}
+
+/// The tray's window.
+fn window() -> HWND {
+    HWND(std::ptr::with_exposed_provenance_mut(WINDOW.load(Ordering::Relaxed)))
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -198,10 +208,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     if msg == WM_SETTINGCHANGE {
         theme::on_setting_change(lparam);
     }
-    match with_app(|app| app.handle(msg, wparam, lparam)) {
-        Some(Some(result)) => result,
+    let taskbar_created = TASKBAR_CREATED.load(Ordering::Relaxed);
+    let Some(event) = Event::from_message(msg, wparam, lparam, taskbar_created) else {
         // SAFETY: forwarding the message we received.
-        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    };
+    // Handled now or, while a handler further up the stack runs, as soon as it returns; the answer is
+    // the same either way. Should the session end while a handler waits on another process (Explorer,
+    // say), the correction comes off only once that wait is over, and Windows may end the process
+    // first.
+    APP.with(|dispatch| dispatch.deliver(event));
+    if msg == WM_POWERBROADCAST {
+        // SAFETY: as above; it answers TRUE.
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    } else {
+        LRESULT(0)
     }
 }
 
@@ -219,28 +240,13 @@ unsafe extern "system" fn on_win_event(
         return;
     }
     if !FOCUS_POSTED.swap(true, Ordering::AcqRel) {
-        let window = HWND(std::ptr::with_exposed_provenance_mut(WINDOW.load(Ordering::Relaxed)));
         // SAFETY: posting to our own window.
-        let _ = unsafe { PostMessageW(Some(window), WM_APP_FOCUS, WPARAM(0), LPARAM(0)) };
+        let posted = unsafe { PostMessageW(Some(window()), WM_APP_FOCUS, WPARAM(0), LPARAM(0)) };
+        // Handling the message clears the flag; a message never posted could not.
+        if posted.is_err() {
+            FOCUS_POSTED.store(false, Ordering::Release);
+        }
     }
-}
-
-/// The new state of the session's display, if `lparam` of a `PBT_POWERSETTINGCHANGE` reports
-/// `GUID_SESSION_DISPLAY_STATUS`.
-fn session_display_state(lparam: LPARAM) -> Option<u32> {
-    let setting = std::ptr::with_exposed_provenance::<POWERBROADCAST_SETTING>(lparam.0.cast_unsigned());
-    if setting.is_null() {
-        return None;
-    }
-    // SAFETY: for PBT_POWERSETTINGCHANGE, lParam points to a POWERBROADCAST_SETTING that stays
-    // valid while the message is handled.
-    let header = unsafe { setting.read_unaligned() };
-    if header.PowerSetting != GUID_SESSION_DISPLAY_STATUS || header.DataLength != size_u32::<u32>() {
-        return None;
-    }
-    let data = setting.wrapping_byte_add(std::mem::offset_of!(POWERBROADCAST_SETTING, Data)).cast::<u32>();
-    // SAFETY: `Data` holds `DataLength` (4) bytes: the DWORD state.
-    Some(unsafe { data.read_unaligned() })
 }
 
 /// A worker thread's result.
@@ -269,7 +275,8 @@ struct App {
     managed: Vec<DisplayId>,
     controller: Controller<DisplayId>,
     /// The replica's snapshot count the controller last ticked on. Compared rather than watching the
-    /// link go down, since a modal loop can hide a whole reconnect from the UI thread.
+    /// link go down: the UI thread reads the link's status when it gets to it, and a whole reconnect
+    /// can happen in between.
     snapshots: u64,
     corrector: Corrector,
     config_file: Option<ConfigFile>,
@@ -282,8 +289,7 @@ struct App {
     icon_added: bool,
     tooltip: String,
     hooks: Vec<Owned<HWINEVENTHOOK>>,
-    /// Worker threads report here, then post `WM_APP_WORK_DONE`. Drained on that message and on the
-    /// heartbeat, so a result posted while a modal loop held the app is never lost.
+    /// Worker threads report here, then post `WM_APP_WORK_DONE`, which drains it.
     done: (Sender<Done>, Receiver<Done>),
     /// The elevated helper's task, while it runs.
     helper: Option<HelperTask>,
@@ -291,6 +297,12 @@ struct App {
     setup_hint_shown: bool,
     beats: u64,
     outage: Outage,
+    /// The menu and dialogs, opened by [`dispatch`] while no handler runs.
+    modals: Modals,
+    /// Set once the gamma ramps are put back for good (exit, the session ending) or left to the
+    /// installed copy: from then on nothing is handled or opened, so no event still waiting can
+    /// correct a display again.
+    leaving: bool,
 }
 
 impl App {
@@ -348,6 +360,8 @@ impl App {
             setup_hint_shown: false,
             beats: 0,
             outage: Outage::default(),
+            modals: Modals::default(),
+            leaving: false,
         }
     }
 
@@ -421,98 +435,9 @@ impl App {
         }
     }
 
-    /// `Some(result)` when handled; `None` to fall through to `DefWindowProcW`.
-    fn handle(&mut self, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
-        match msg {
-            WM_APP_TRAY => {
-                // NOTIFYICON_VERSION_4: the event is in the low word of lParam.
-                let event = u32::try_from(lparam.0 & 0xFFFF).unwrap_or(0);
-                if [WM_CONTEXTMENU, NIN_SELECT, NIN_KEYSELECT, NIN_BALLOONUSERCLICK].contains(&event) {
-                    self.show_menu();
-                }
-            }
-            WM_APP_STATE => {
-                self.shared.state_seen();
-                self.evaluate();
-            }
-            WM_APP_FOCUS => {
-                FOCUS_POSTED.store(false, Ordering::Release);
-                self.evaluate();
-            }
-            WM_APP_LINK => self.on_link_status(),
-            WM_APP_WORK_DONE => self.drain_work(),
-            WM_APP_ANOTHER_INSTANCE => {
-                self.balloon("autogamma is already running", "It lives in the notification area.", false);
-            }
-            WM_TIMER => match wparam.0 {
-                TIMER_HEARTBEAT => self.heartbeat(),
-                // Win32 timers repeat; `evaluate` re-arms this one when another deadline is due.
-                TIMER_DEADLINE => {
-                    self.kill_timer(TIMER_DEADLINE);
-                    self.evaluate();
-                }
-                TIMER_DISPLAYS => {
-                    self.kill_timer(TIMER_DISPLAYS);
-                    self.settle_displays();
-                }
-                _ => return None,
-            },
-            // Topology, resolution, HDR toggles and SDR white level changes: let them settle first.
-            WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
-                self.release_displays_leaving_hdr();
-                self.display_event(DisplayEvent::Changed);
-            }
-            WM_POWERBROADCAST => {
-                match u32::try_from(wparam.0).unwrap_or(0) {
-                    PBT_APMRESUMEAUTOMATIC => {
-                        tracing::info!("resumed from sleep");
-                        self.display_event(DisplayEvent::Resumed);
-                    }
-                    PBT_POWERSETTINGCHANGE => {
-                        if let Some(state) = session_display_state(lparam)
-                            && self.display_power.update(state)
-                        {
-                            tracing::info!("display powered on");
-                            self.display_event(DisplayEvent::DisplayOn);
-                        }
-                    }
-                    _ => {}
-                }
-                return None;
-            }
-            WM_WTSSESSION_CHANGE => {
-                let event = u32::try_from(wparam.0).unwrap_or(0);
-                if [WTS_SESSION_UNLOCK, WTS_CONSOLE_CONNECT, WTS_REMOTE_CONNECT].contains(&event) {
-                    self.display_event(DisplayEvent::Unlocked);
-                }
-            }
-            // `taskkill` without /F, or anything else asking us to close: leave cleanly.
-            WM_CLOSE => self.exit(),
-            WM_ENDSESSION => {
-                if wparam.0 != 0 {
-                    self.shutdown();
-                }
-                return Some(LRESULT(0));
-            }
-            m if m as usize == TASKBAR_CREATED.load(Ordering::Relaxed) && m != 0 => {
-                // Explorer restarted (or the DPI changed): the icon is gone and may need a new size.
-                self.icon_added = false;
-                self.icon = None;
-                self.refresh_shell_icon();
-            }
-            _ => return None,
-        }
-        Some(LRESULT(0))
-    }
-
     fn heartbeat(&mut self) {
         self.beats += 1;
-        // Catch up on link-status messages a modal loop may have swallowed.
-        self.on_link_status();
-        // A state message dropped during a modal loop must not wedge the coalescing flag.
-        self.shared.state_seen();
         self.unstick_link();
-        FOCUS_POSTED.store(false, Ordering::Release);
         // While display events settle the displays are left alone: the settled refresh is moments
         // away. Otherwise they are re-read every beat, since Windows sends no message to rely on when
         // the SDR content brightness slider moves, and the correction depends on that level.
@@ -534,7 +459,6 @@ impl App {
                 tracing::info!(restored, "re-applied gamma ramps something else overwrote");
             }
         }
-        self.drain_work();
         self.update_tick();
         self.evaluate();
     }
@@ -626,12 +550,21 @@ impl App {
         self.set_config(config);
     }
 
-    // ---- menu -------------------------------------------------------------------------------
+    // ---- menu and dialogs ---------------------------------------------------------------------
 
-    fn show_menu(&mut self) {
-        let entries = menu::build(&self.menu_state());
-        if let Some(command) = menu::show(self.hwnd, &entries) {
-            self.run_command(command);
+    fn icon_clicked(&mut self) {
+        // The menu would cover a question still waiting for an answer, which may be behind other
+        // windows: bring the question forward instead.
+        if !self.modals.dialog_open() {
+            self.modals.menu();
+            return;
+        }
+        // SAFETY: our window. While a dialog is open, it is the enabled pop-up our window owns.
+        if let Ok(dialog) = unsafe { GetWindow(self.hwnd, GW_ENABLEDPOPUP) }
+            && dialog != self.hwnd
+        {
+            // SAFETY: a window handle; the click on our icon lets this process take the foreground.
+            let _ = unsafe { SetForegroundWindow(dialog) };
         }
     }
 
@@ -658,19 +591,24 @@ impl App {
         }
     }
 
+    /// Runs `command`, chosen from a menu that has just closed, against the app as it is now: the
+    /// menu showed it as it was when it opened, and things may have moved on while it was open.
     fn run_command(&mut self, command: Command) {
         match command {
-            Command::TogglePause => self.update_config(|c| c.paused = !c.paused),
+            Command::SetPaused(paused) => self.update_config(|c| c.paused = paused),
             Command::SetGamma(gamma) => self.update_config(|c| c.gamma = gamma),
-            Command::ToggleAutoHdr => self.update_config(|c| c.policy.auto_hdr = c.policy.auto_hdr.toggled()),
+            Command::SetAutoHdr(correction) => self.update_config(|c| c.policy.auto_hdr = correction),
             Command::AppOverride { exe, correction } => {
                 self.update_config(|c| c.policy.set_app_override(&exe, correction));
             }
-            Command::ToggleAutostart => {
-                let result = if autostart::is_enabled() {
-                    autostart::disable()
-                } else {
+            Command::SetAutostart(enable) => {
+                if enable == autostart::is_enabled() {
+                    return;
+                }
+                let result = if enable {
                     std::env::current_exe().map_err(Into::into).and_then(|exe| autostart::enable(&exe))
+                } else {
+                    autostart::disable()
                 };
                 if let Err(e) = result {
                     self.balloon("Could not change Start with Windows", &e.to_string(), true);
@@ -689,17 +627,25 @@ impl App {
             Command::RemoveService => {
                 let text = "Remove the autogamma background service?\n\nWithout it autogamma cannot tell HDR from \
                             SDR apps, so the tray app will exit and gamma returns to normal.";
-                if message_box(self.hwnd, text, MB_OKCANCEL | MB_ICONWARNING) == IDOK.0 {
-                    self.start_helper(HelperTask::Uninstall);
-                }
+                self.modals.dialog(Dialog::Confirm { text: text.into(), then: FollowUp::RemoveService });
             }
             Command::InstallUpdate => self.install_update(),
             Command::CheckForUpdates => self.check_for_update(true),
-            Command::ToggleUpdateChecks => self.update_config(|c| c.check_for_updates = !c.check_for_updates),
+            Command::SetUpdateChecks(automatic) => self.update_config(|c| c.check_for_updates = automatic),
             Command::ShowReleaseNotes => {
                 shell_open(self.release_notes_url());
             }
             Command::Exit => self.exit(),
+        }
+    }
+
+    /// Acts on a dialog's answer, against the app as it is now that the dialog has closed.
+    fn follow_up(&mut self, follow_up: FollowUp) {
+        match follow_up {
+            FollowUp::RemoveService => {
+                self.start_helper(HelperTask::Uninstall);
+            }
+            FollowUp::InstallUpdate => self.install_update(),
         }
     }
 
@@ -775,8 +721,9 @@ impl App {
 
     // ---- leaving ----------------------------------------------------------------------------
 
-    /// Restores identity everywhere and removes the icon. Idempotent.
+    /// Restores identity everywhere and removes the icon, for good. Idempotent.
     fn shutdown(&mut self) {
+        self.leaving = true;
         for (id, e) in self.corrector.release_all() {
             tracing::warn!(display = %id, "restoring identity: {e}");
         }
@@ -787,8 +734,112 @@ impl App {
     fn exit(&mut self) {
         tracing::info!("exiting");
         self.shutdown();
-        // SAFETY: our window.
+        // SAFETY: our window. A dialog it owns goes with it.
         let _ = unsafe { DestroyWindow(self.hwnd) };
+    }
+}
+
+/// A menu or dialog, ready to open.
+enum Show {
+    Menu(Vec<Entry>),
+    Dialog(Dialog),
+}
+
+impl Handler for App {
+    type Event = Event;
+    type Modal = Show;
+
+    fn handle(&mut self, event: Event) {
+        if self.leaving {
+            return;
+        }
+        match event {
+            Event::IconClicked => self.icon_clicked(),
+            Event::StateChanged => {
+                self.shared.state_seen();
+                self.evaluate();
+            }
+            Event::FocusChanged => {
+                FOCUS_POSTED.store(false, Ordering::Release);
+                self.evaluate();
+            }
+            Event::LinkChanged => self.on_link_status(),
+            Event::WorkDone => self.drain_work(),
+            Event::AnotherInstance => {
+                self.balloon("autogamma is already running", "It lives in the notification area.", false);
+            }
+            Event::Heartbeat => self.heartbeat(),
+            // Win32 timers repeat; `evaluate` re-arms this one when another deadline is due.
+            Event::Deadline => {
+                self.kill_timer(TIMER_DEADLINE);
+                self.evaluate();
+            }
+            Event::DisplaysSettled => {
+                self.kill_timer(TIMER_DISPLAYS);
+                self.settle_displays();
+            }
+            // Topology, resolution, HDR toggles and SDR white level changes: let them settle first.
+            Event::DisplaysChanged => {
+                self.release_displays_leaving_hdr();
+                self.display_event(DisplayEvent::Changed);
+            }
+            Event::Resumed => {
+                tracing::info!("resumed from sleep");
+                self.display_event(DisplayEvent::Resumed);
+            }
+            Event::DisplayPower(state) => {
+                if self.display_power.update(state) {
+                    tracing::info!("display powered on");
+                    self.display_event(DisplayEvent::DisplayOn);
+                }
+            }
+            Event::Unlocked => self.display_event(DisplayEvent::Unlocked),
+            // `taskkill` without /F, or anything else asking us to close: leave cleanly.
+            Event::Close => self.exit(),
+            Event::EndSession => {
+                tracing::info!("the session is ending");
+                self.shutdown();
+            }
+            Event::TaskbarCreated => {
+                // Explorer restarted (or the DPI changed): the icon is gone and may need a new size.
+                self.icon_added = false;
+                self.icon = None;
+                self.refresh_shell_icon();
+            }
+            Event::MenuClosed(command) => {
+                self.modals.closed();
+                if let Some(command) = command {
+                    self.run_command(command);
+                }
+            }
+            Event::DialogClosed(follow_up) => {
+                self.modals.closed();
+                if let Some(follow_up) = follow_up {
+                    self.follow_up(follow_up);
+                }
+            }
+        }
+    }
+
+    fn next_modal(&mut self) -> Option<Show> {
+        if self.leaving {
+            return None;
+        }
+        Some(match self.modals.next()? {
+            // Showing the app as it is now, when the menu opens.
+            Modal::Menu => Show::Menu(menu::build(&self.menu_state())),
+            Modal::Dialog(dialog) => Show::Dialog(dialog),
+        })
+    }
+
+    fn open(show: Show) -> Event {
+        match show {
+            Show::Menu(entries) => Event::MenuClosed(menu::show(window(), &entries)),
+            Show::Dialog(dialog) => {
+                let answer = message_box(window(), dialog.text(), dialog.style());
+                Event::DialogClosed(dialog.follow_up(answer))
+            }
+        }
     }
 }
 
@@ -812,11 +863,9 @@ fn shell_open(target: impl AsRef<OsStr>) -> bool {
     result.0.addr() > 32
 }
 
-fn message_box(
-    hwnd: HWND,
-    text: &str,
-    style: windows::Win32::UI::WindowsAndMessaging::MESSAGEBOX_STYLE,
-) -> i32 {
+/// Shows a message box and waits, in its own message loop, for the answer. Only with the app released
+/// (see [`dispatch`]).
+fn message_box(hwnd: HWND, text: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
     // SAFETY: valid strings and our window as the owner.
-    unsafe { MessageBoxW(Some(hwnd), &HSTRING::from(text), w!("autogamma"), style) }.0
+    unsafe { MessageBoxW(Some(hwnd), &HSTRING::from(text), w!("autogamma"), style) }
 }

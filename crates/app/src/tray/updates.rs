@@ -8,12 +8,12 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use autogamma_release::Version;
-use windows::Win32::UI::WindowsAndMessaging::{IDYES, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MB_YESNO};
 
 use super::link::LinkStatus;
 use super::menu::UpdateView;
+use super::modal::{Dialog, FollowUp};
 use super::state::{StateFile, TrayState};
-use super::{App, Done, HelperOutcome, HelperTask, message_box};
+use super::{App, Done, HelperOutcome, HelperTask};
 use crate::install;
 use crate::update::{self, Offer, RELEASES_URL};
 
@@ -181,9 +181,7 @@ impl App {
                          administrator approval.",
                         crate::VERSION
                     );
-                    if message_box(self.hwnd, &text, MB_YESNO | MB_ICONINFORMATION) == IDYES.0 {
-                        self.install_update();
-                    }
+                    self.modals.dialog(Dialog::Ask { text, then: FollowUp::InstallUpdate });
                 } else if new {
                     self.balloon(
                         &format!("autogamma {version} is available"),
@@ -243,7 +241,7 @@ impl App {
                 tracing::error!(%version, "downloading the update: {e:#}");
                 self.updates.phase = Phase::Available(offer);
                 let text = format!("autogamma {version} could not be downloaded.\n\n{e:#}");
-                message_box(self.hwnd, &text, MB_OK | MB_ICONERROR);
+                self.modals.dialog(Dialog::Error(text));
             }
         }
     }
@@ -264,7 +262,7 @@ impl App {
         self.updates.phase = Phase::Available(offer);
         if let Some(detail) = outcome.failure() {
             let text = format!("autogamma {version} could not be installed.\n\n{detail}");
-            message_box(self.hwnd, &text, MB_OK | MB_ICONERROR);
+            self.modals.dialog(Dialog::Error(text));
         }
     }
 

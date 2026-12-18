@@ -98,10 +98,11 @@ pub(super) struct Notify {
 }
 
 impl Notify {
-    fn post(self, message: u32) {
+    /// Whether the message was posted.
+    fn post(self, message: u32) -> bool {
         let hwnd = HWND(std::ptr::with_exposed_provenance_mut(self.hwnd));
         // SAFETY: PostMessageW is thread-safe; a stale window just makes it fail.
-        let _ = unsafe { PostMessageW(Some(hwnd), message, WPARAM(0), LPARAM(0)) };
+        unsafe { PostMessageW(Some(hwnd), message, WPARAM(0), LPARAM(0)) }.is_ok()
     }
 }
 
@@ -165,8 +166,10 @@ fn pump(shared: &Shared, notify: Notify, link: &mut Link) -> ProtocolError {
         };
         shared.set_heard(Some(Instant::now()));
         let changed = shared.replica().apply(message, window_owner);
-        if changed && !shared.state_posted.swap(true, Ordering::AcqRel) {
-            notify.post(notify.state_changed);
+        // Handling the message re-arms the next post; a message never posted could not.
+        if changed && !shared.state_posted.swap(true, Ordering::AcqRel) && !notify.post(notify.state_changed)
+        {
+            shared.state_seen();
         }
     }
 }
