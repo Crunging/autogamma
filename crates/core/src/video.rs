@@ -13,8 +13,8 @@
 //!   pauses and the page being recreated for fullscreen or a resize.
 //!
 //! Unknown counts as possible HDR: a decoder created before the service watched, an output format that
-//! is not known to be 8-bit. Mistaking a wide-gamut page for HDR video only leaves it uncorrected, as
-//! every browser HDR page was before; the reverse would darken real HDR video.
+//! is not known to be 8-bit. Mistaking a wide-gamut page for HDR video only leaves it uncorrected; the
+//! reverse would darken real HDR video.
 
 use std::collections::HashMap;
 use std::time::Duration;

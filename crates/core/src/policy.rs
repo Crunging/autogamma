@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::PresentationMode;
 
@@ -39,10 +39,6 @@ impl fmt::Display for Correction {
 pub struct Policy {
     /// Windows Auto HDR upgrades SDR content, whose shadows still benefit from the correction.
     pub auto_hdr: Correction,
-    /// A browser page composited in HDR while its GPU process decodes possible-HDR video; see
-    /// [`PresentationMode::BrowserHdr`]. That is HDR video playing in the page, or paused, so it is left
-    /// alone by default. HDR images in a page beside the video share its fate.
-    pub browser_hdr: Correction,
     /// A browser page composited in HDR with no possible-HDR video decoded; see
     /// [`PresentationMode::WideColor`]. Wide-gamut SDR content (a Display P3 photo), so corrected by
     /// default. `off` is for PCs that decode HDR video in software, which the detection cannot see; it
@@ -52,15 +48,20 @@ pub struct Policy {
     pub wide_color: Correction,
     /// Per-executable overrides keyed by file name (`wow.exe`), matched case-insensitively.
     pub apps: BTreeMap<String, Correction>,
+    /// `browser_hdr = "on"` or `"off"`, which settings files saved by earlier versions may hold: read, so
+    /// those files load, and ignored. Never written. A page showing HDR video is corrected only by an app
+    /// override.
+    #[serde(skip_serializing)]
+    browser_hdr: Ignored,
 }
 
 impl Default for Policy {
     fn default() -> Self {
         Self {
             auto_hdr: Correction::On,
-            browser_hdr: Correction::Off,
             wide_color: Correction::On,
             apps: BTreeMap::new(),
+            browser_hdr: Ignored,
         }
     }
 }
@@ -107,6 +108,16 @@ fn is_on(correction: &Correction) -> bool {
     *correction == Correction::On
 }
 
+/// A [`Correction`] read from the settings file and not kept.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Ignored;
+
+impl<'de> Deserialize<'de> for Ignored {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Correction::deserialize(deserializer).map(|_| Self)
+    }
+}
+
 impl Policy {
     #[must_use]
     pub fn decide(&self, mode: PresentationMode, exe: Option<&str>) -> Decision {
@@ -116,8 +127,9 @@ impl Policy {
         match mode {
             m if m.is_native_hdr() => Decision { correction: Correction::Off, reason: Reason::NativeHdr },
             PresentationMode::AutoHdr => Decision { correction: self.auto_hdr, reason: Reason::AutoHdr },
+            // HDR video in a page, playing or paused: left alone like native HDR.
             PresentationMode::BrowserHdr => {
-                Decision { correction: self.browser_hdr, reason: Reason::BrowserHdr }
+                Decision { correction: Correction::Off, reason: Reason::BrowserHdr }
             }
             PresentationMode::WideColor => {
                 Decision { correction: self.wide_color, reason: Reason::WideColor }
@@ -168,8 +180,6 @@ mod tests {
             Decision { correction: Correction::Off, reason: Reason::WideColor }
         );
         assert_eq!(p.decide(BrowserHdr, None).correction, Correction::Off, "independent of browser HDR");
-        let p = Policy { browser_hdr: Correction::On, ..Policy::default() };
-        assert_eq!(p.decide(WideColor, None).correction, Correction::On);
     }
 
     #[test]
@@ -186,13 +196,28 @@ mod tests {
     }
 
     #[test]
-    fn browser_hdr_follows_setting() {
-        let p = Policy { browser_hdr: Correction::On, ..Policy::default() };
+    fn browser_hdr_is_never_corrected_by_a_setting() {
+        for p in [
+            Policy::default(),
+            Policy { auto_hdr: Correction::Off, wide_color: Correction::Off, ..Policy::default() },
+        ] {
+            assert_eq!(
+                p.decide(BrowserHdr, Some("brave.exe")),
+                Decision { correction: Correction::Off, reason: Reason::BrowserHdr },
+                "{p:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_app_override_corrects_browser_hdr() {
+        let mut p = Policy::default();
+        p.set_app_override("Brave.exe", Some(Correction::On));
         assert_eq!(
-            p.decide(BrowserHdr, None),
-            Decision { correction: Correction::On, reason: Reason::BrowserHdr }
+            p.decide(BrowserHdr, Some("brave.exe")),
+            Decision { correction: Correction::On, reason: Reason::AppOverride }
         );
-        assert_eq!(p.decide(AutoHdr, None).correction, Correction::On, "independent of Auto HDR");
+        assert_eq!(p.decide(BrowserHdr, Some("chrome.exe")).correction, Correction::Off, "only that app");
     }
 
     #[test]

@@ -5,10 +5,10 @@
 //!   almost as fast: until it does, the correction darkens the HDR picture. The wait is for native HDR
 //!   in any encoding, so an owner that changes encoding on the way in (HDR10 to scRGB) does not start it
 //!   over.
-//! - So does a browser page turning HDR from SDR: browser HDR is left uncorrected by default, and until
-//!   the change applies the correction sits on top of the HDR page. A page turning wide color does too,
-//!   which changes nothing by default (both are corrected) and keeps the `wide_color = "off"` escape
-//!   hatch as quick as browser HDR always was.
+//! - So does a browser page turning HDR from SDR: browser HDR is HDR video, left uncorrected like native
+//!   HDR, and until the change applies the correction sits on top of it. A page turning wide color does
+//!   too, which changes nothing by default (both are corrected) and keeps the `wide_color = "off"` escape
+//!   hatch as quick as browser HDR.
 //! - Any other change by the same owner must hold for longer: rides out swapchain re-creation, loading
 //!   screens that briefly drop to SDR, and Chromium rebuilding a video's swapchain on play, seek or a
 //!   player resize (0.3 to 0.8 s of SDR in recordings).

@@ -228,6 +228,7 @@ pub fn secure_service_log_dir() -> anyhow::Result<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    use autogamma_core::PresentationMode;
     use autogamma_core::policy::Correction;
 
     use super::*;
@@ -244,15 +245,36 @@ mod tests {
         assert_eq!(toml::from_str::<Config>(&text).unwrap(), config);
     }
 
-    /// The settings file as versions before `wide_color` wrote it by default.
-    const BEFORE_WIDE_COLOR: &str = "gamma = \"2.2\"\npaused = false\ncheck_for_updates = true\n\
-        exclude_displays = []\n\n[policy]\nauto_hdr = \"on\"\nbrowser_hdr = \"off\"\n\n[policy.apps]\n";
+    /// The settings file as v0.2.2 saved it with its defaults: no `wide_color`, and `browser_hdr` on.
+    const V0_2_2: &str = "# autogamma settings. Edited by the tray menu; comments are not kept.\n\
+        gamma = \"2.2\"\npaused = false\ncheck_for_updates = true\nexclude_displays = []\n\n\
+        [policy]\nauto_hdr = \"on\"\nbrowser_hdr = \"on\"\n\n[policy.apps]\n";
 
     #[test]
-    fn files_from_before_wide_color_load_with_it_on() {
-        let config: Config = toml::from_str(BEFORE_WIDE_COLOR).unwrap();
-        assert_eq!(config, Config::default());
-        assert_eq!(config.policy.wide_color, Correction::On);
+    fn files_saved_by_v0_2_2_load_and_their_browser_hdr_is_ignored() {
+        for value in ["on", "off"] {
+            let dir = Scratch::new(&format!("config-v0.2.2-{value}"));
+            let path = dir.0.join("config.toml");
+            fs::write(&path, V0_2_2.replace("browser_hdr = \"on\"", &format!("browser_hdr = \"{value}\"")))
+                .unwrap();
+            let config = ConfigFile::at(path).load().unwrap();
+            assert_eq!(config, Config::default(), "browser_hdr = {value}");
+            assert_eq!(config.policy.wide_color, Correction::On);
+            let browser_page = config.policy.decide(PresentationMode::BrowserHdr, Some("brave.exe"));
+            assert_eq!(browser_page.correction, Correction::Off, "browser_hdr = {value}");
+        }
+    }
+
+    #[test]
+    fn browser_hdr_is_never_saved() {
+        let dir = Scratch::new("config-browser-hdr");
+        let path = dir.0.join("config.toml");
+        fs::write(&path, V0_2_2).unwrap();
+        let mut file = ConfigFile::at(path.clone());
+        let config = file.load().unwrap();
+        file.save(&config).unwrap();
+        // Otherwise the same file, so v0.2.2, which fills in a missing `browser_hdr`, still loads it.
+        assert_eq!(fs::read_to_string(&path).unwrap(), V0_2_2.replace("browser_hdr = \"on\"\n", ""));
     }
 
     #[test]
@@ -260,7 +282,6 @@ mod tests {
         // Left out when on, so a file the tray saves still loads in versions that predate the field.
         let text = toml::to_string_pretty(&Config::default()).unwrap();
         assert!(!text.contains("wide_color"), "{text}");
-        assert_eq!(text, BEFORE_WIDE_COLOR);
         let config: Config = toml::from_str("[policy]\nwide_color = \"off\"\n").unwrap();
         assert_eq!(config.policy.wide_color, Correction::Off);
         let text = toml::to_string_pretty(&config).unwrap();
@@ -276,6 +297,8 @@ mod tests {
         assert_eq!(config.policy.app_override("GAME.EXE"), Some(Correction::Off));
         assert!(toml::from_str::<Config>("gama = \"2.4\"").is_err());
         assert!(toml::from_str::<Config>("gamma = \"2.3\"").is_err());
+        let error = toml::from_str::<Config>("[policy]\nbrowser_hrd = \"on\"\n").unwrap_err();
+        assert!(error.message().contains("unknown field `browser_hrd`"), "{error}");
     }
 
     #[test]

@@ -613,19 +613,37 @@ mod tests {
         assert_eq!(chat_shows_a_wide_gamut_image(&mut rig), [(1500, LEFT, Correction::Off)]);
     }
 
-    #[test]
-    fn hdr_video_in_the_page_takes_the_correction_off() {
-        let mut rig = Rig::new();
-        // Decoding P010 from 0.1 s before the page turns scRGB, then twice a second.
+    /// The chat app's GPU process decoding P010 from 0.1 s before its page turns scRGB, then twice a second.
+    fn chat_decodes_hdr_video(rig: &mut Rig) {
         for t in [0.9, 1.4, 1.9, 2.4] {
             rig.video.decoded(
                 &rig.state,
                 VideoDecoded { time: at(t), pid: CHAT_GPU, depth: VideoDepth::PossiblyHdr },
             );
         }
+    }
+
+    #[test]
+    fn hdr_video_in_the_page_takes_the_correction_off() {
+        let mut rig = Rig::new();
+        chat_decodes_hdr_video(&mut rig);
         assert_eq!(chat_shows_a_wide_gamut_image(&mut rig), [(1500, LEFT, Correction::Off)]);
         let stable = rig.tick(at(4.0)).remove(LEFT).unwrap().stable.unwrap();
         assert_eq!(stable.mode, PresentationMode::BrowserHdr, "paused: the page stays");
+        assert_eq!(stable.decision.reason, Reason::BrowserHdr);
+    }
+
+    #[test]
+    fn an_app_override_keeps_hdr_video_in_the_page_corrected() {
+        let mut rig = Rig::new();
+        rig.policy.set_app_override("chat.exe", Some(Correction::On));
+        chat_decodes_hdr_video(&mut rig);
+        assert_eq!(chat_shows_a_wide_gamut_image(&mut rig), NO_CHANGE);
+        let stable = rig.tick(at(4.0)).remove(LEFT).unwrap().stable.unwrap();
+        assert_eq!(
+            (stable.mode, stable.decision.reason),
+            (PresentationMode::BrowserHdr, Reason::AppOverride)
+        );
     }
 
     #[test]
