@@ -161,6 +161,7 @@ fn read_capped(path: &Path, limit: u64) -> anyhow::Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scratch::Scratch;
 
     #[test]
     fn the_release_allowlist_is_exactly_the_installed_binaries() {
@@ -171,24 +172,6 @@ mod tests {
     #[test]
     fn this_build_has_a_release_version() {
         assert_eq!(current_version().to_string(), crate::VERSION);
-    }
-
-    /// A temporary folder, removed on drop.
-    struct Scratch(PathBuf);
-
-    impl Scratch {
-        fn new(name: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!("autogamma-{name}-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
-            Self(dir)
-        }
-    }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
     }
 
     /// Stages a release signed with a fresh key, as [`download`] would, and returns that public key.
