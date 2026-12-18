@@ -16,8 +16,8 @@ use std::thread::JoinHandle;
 
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::Storage::FileSystem::{
-    FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FindFirstChangeNotificationW,
-    FindNextChangeNotification,
+    FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FindCloseChangeNotification,
+    FindFirstChangeNotificationW, FindNextChangeNotification,
 };
 use windows::Win32::System::Registry::{
     HKEY, HKEY_LOCAL_MACHINE, KEY_NOTIFY, REG_NOTIFY_CHANGE_LAST_SET, REG_NOTIFY_CHANGE_NAME,
@@ -56,6 +56,14 @@ impl Target {
         // SAFETY: PostMessageW is thread-safe; a stale window just makes it fail.
         unsafe { PostMessageW(Some(hwnd), message, WPARAM(0), LPARAM(0)) }.is_ok()
     }
+
+    /// Tells the app that a monitor's settings changed, unless it has yet to handle being told.
+    fn monitors_changed(self) {
+        // Handling the message re-arms the next post; a message never posted could not.
+        if !MONITORS_POSTED.swap(true, Ordering::AcqRel) && !self.post(self.monitors_changed) {
+            monitors_seen();
+        }
+    }
 }
 
 /// Starts the thread that waits for notices, for the life of the process. `settings_dir`: the folder
@@ -66,12 +74,18 @@ pub(super) fn spawn(target: Target, settings_dir: Option<PathBuf>) -> io::Result
 
 /// Something to wait on.
 enum Source {
-    Monitors {
-        key: Owned<HKEY>,
-        changed: Owned<HANDLE>,
-    },
-    /// A change-notification handle. Never closed: the thread runs until the process ends.
-    Folder(HANDLE),
+    Monitors { key: Owned<HKEY>, changed: Owned<HANDLE> },
+    Folder(FolderChanges),
+}
+
+/// A change-notification handle on a folder.
+struct FolderChanges(HANDLE);
+
+impl Drop for FolderChanges {
+    fn drop(&mut self) {
+        // SAFETY: a change-notification handle we own.
+        let _ = unsafe { FindCloseChangeNotification(self.0) };
+    }
 }
 
 impl Source {
@@ -96,13 +110,13 @@ impl Source {
         let filter = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE;
         // SAFETY: a valid path.
         let handle = unsafe { FindFirstChangeNotificationW(&HSTRING::from(dir), false, filter) }?;
-        Ok(Self::Folder(handle))
+        Ok(Self::Folder(FolderChanges(handle)))
     }
 
     fn handle(&self) -> HANDLE {
         match self {
             Self::Monitors { changed, .. } => **changed,
-            Self::Folder(handle) => *handle,
+            Self::Folder(changes) => changes.0,
         }
     }
 
@@ -115,7 +129,7 @@ impl Source {
                 unsafe { RegNotifyChangeKeyValue(**key, true, filter, Some(**changed), true) }.ok()
             }
             // SAFETY: a change-notification handle.
-            Self::Folder(handle) => unsafe { FindNextChangeNotification(*handle) },
+            Self::Folder(changes) => unsafe { FindNextChangeNotification(changes.0) },
         }
     }
 
@@ -128,12 +142,7 @@ impl Source {
 
     fn notify(&self, target: Target) {
         match self {
-            // Handling the message re-arms the next post; a message never posted could not.
-            Self::Monitors { .. } => {
-                if !MONITORS_POSTED.swap(true, Ordering::AcqRel) && !target.post(target.monitors_changed) {
-                    monitors_seen();
-                }
-            }
+            Self::Monitors { .. } => target.monitors_changed(),
             Self::Folder(_) => {
                 target.post(target.settings_touched);
             }
@@ -169,5 +178,43 @@ fn run(target: Target, settings_dir: Option<&Path>) {
             tracing::warn!("no more notices of {} changes (the heartbeat still checks): {e}", source.name());
             sources.remove(index);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use windows::Win32::System::Threading::WaitForSingleObject;
+
+    use super::*;
+    use crate::scratch::Scratch;
+
+    #[test]
+    fn every_save_in_the_settings_folder_is_noticed() {
+        let dir = Scratch::new("notices-folder");
+        let source = Source::folder(&dir.0).unwrap();
+        // SAFETY: a handle the source owns.
+        let noticed = |ms| unsafe { WaitForSingleObject(source.handle(), ms) } == WAIT_OBJECT_0;
+        assert!(!noticed(0), "nothing has changed yet");
+        for save in ["first", "second"] {
+            std::fs::write(dir.0.join("settings.toml"), save).unwrap();
+            assert!(noticed(10_000), "{save} save");
+            // One save can be noticed more than once (created, then written): take them all, as the
+            // quiet period before the file is read does.
+            loop {
+                source.arm().unwrap();
+                if !noticed(200) {
+                    break;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_monitor_notice_that_could_not_be_posted_does_not_hold_back_the_next() {
+        // No window has this handle (the low half of a window handle is never zero), and the
+        // message would mean nothing to one that did.
+        let nowhere = Target { hwnd: 0x7FFF_0000, monitors_changed: 0, settings_touched: 0 };
+        nowhere.monitors_changed();
+        assert!(!MONITORS_POSTED.load(Ordering::Acquire), "the next notice posts again");
     }
 }

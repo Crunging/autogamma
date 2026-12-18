@@ -8,9 +8,16 @@
 //! after each of those the displays are checked every [`CLOSE`] for [`SPAN`], instead of once a
 //! heartbeat: a reset ramp is back within a few frames, not up to a second later.
 //!
-//! A check that had to put a ramp back makes the next ones wait twice as long. Something that keeps
-//! replacing the ramp then meets a correction that gives ground to the heartbeat's pace within
-//! [`SPAN`], rather than one written twenty times a second.
+//! A check that had to put a ramp back makes the next ones wait twice as long, and a window coming to
+//! the front meanwhile does not undo that. Something that keeps replacing the ramp then meets a
+//! correction that gives ground to the heartbeat's pace, rather than one written twenty times a
+//! second for as long as windows come and go.
+//!
+//! A notice that a monitor's settings changed is different in two ways. The white level it may bring
+//! is worth following at once, so the checks go back to every [`CLOSE`]. And the same notice comes
+//! when HDR is switched off, before the display says so: a ramp found reset in that moment belongs to
+//! the switch, and putting the correction back would put it on an SDR signal. So for [`QUIET`] after
+//! such a notice no ramp is put back.
 
 use std::time::{Duration, Instant};
 
@@ -20,6 +27,9 @@ pub(super) const CLOSE: Duration = Duration::from_millis(50);
 /// How long after the last thing that happened the close checks go on. Windows has reset the ramp
 /// up to 1.2 s after the SDR white level changed.
 pub(super) const SPAN: Duration = Duration::from_secs(2);
+/// How long after a notice that a monitor's settings changed no ramp is put back. After the slider
+/// moved, Windows reset the ramp 0.28 s later at the earliest, so this costs it nothing.
+pub(super) const QUIET: Duration = Duration::from_millis(250);
 
 /// Whether the displays are being checked closely, and how closely.
 #[derive(Debug, Default)]
@@ -28,17 +38,40 @@ pub(super) struct Watch {
     until: Option<Instant>,
     /// The wait before the next check.
     wait: Duration,
+    /// Until when a ramp found replaced is left as it is.
+    quiet_until: Option<Instant>,
 }
 
 impl Watch {
-    /// Something happened at `now` that a ramp reset or a new white level may follow. Returns the
-    /// wait to start the timer with, or `None` when checks are already running every [`CLOSE`]:
-    /// restarting the timer on every one of a stream of events would keep it from ever firing.
+    /// Something happened at `now` that a ramp reset may follow. Returns the wait to start the timer
+    /// with, or `None` when checks are already running: they go on for another [`SPAN`] at the pace
+    /// they have, slowed or not.
     pub(super) fn start(&mut self, now: Instant) -> Option<Duration> {
+        let running = self.active(now);
+        self.until = Some(now + SPAN);
+        if running {
+            return None;
+        }
+        self.wait = CLOSE;
+        Some(CLOSE)
+    }
+
+    /// A monitor's settings changed at `now`: a new white level may follow at once, and a ramp reset
+    /// later. Returns the wait to start the timer over with, or `None` when checks are already
+    /// running every [`CLOSE`]: restarting the timer on every one of a stream of notices would keep
+    /// it from ever firing.
+    pub(super) fn follow(&mut self, now: Instant) -> Option<Duration> {
         let running = self.active(now) && self.wait == CLOSE;
         self.until = Some(now + SPAN);
         self.wait = CLOSE;
+        self.quiet_until = Some(now + QUIET);
         (!running).then_some(CLOSE)
+    }
+
+    /// Whether a ramp found replaced may be put back at `now`: not just after a monitor's settings
+    /// changed.
+    pub(super) fn may_restore(&self, now: Instant) -> bool {
+        self.quiet_until.is_none_or(|until| now >= until)
     }
 
     /// A check ran at `now`. `restored`: it had to put a ramp back. Returns the wait before the
@@ -118,16 +151,62 @@ mod tests {
         assert_eq!(watch.start(t0), Some(CLOSE));
         let later = t0 + Duration::from_millis(30);
         assert_eq!(watch.start(later), None, "the running timer fires as planned");
-        assert_eq!(watch.checked(later + SPAN, false), None, "and the span counts from the later event");
+        assert!(watch.active(later + SPAN), "the span counts from the later event");
+        assert_eq!(
+            watch.checked(later + Duration::from_millis(1950), false),
+            Some(CLOSE),
+            "so a check this late has a next"
+        );
+        assert_eq!(watch.checked(later + SPAN, false), None);
         assert_eq!(watch.start(later + SPAN), Some(CLOSE), "over: the next event starts the timer again");
     }
 
     #[test]
-    fn something_else_happening_brings_slowed_checks_back_to_close() {
+    fn a_window_coming_to_the_front_leaves_slowed_checks_slowed() {
         let (mut watch, t0) = (Watch::default(), Instant::now());
         watch.start(t0);
         assert_eq!(watch.checked(t0 + CLOSE, true), Some(CLOSE * 2));
-        assert_eq!(watch.start(t0 + CLOSE), Some(CLOSE), "the timer is running at the slower pace");
+        assert_eq!(watch.start(t0 + CLOSE), None, "the timer runs on at the slower pace");
+        assert_eq!(watch.checked(t0 + CLOSE * 3, false), Some(CLOSE * 2));
+        assert!(watch.active(t0 + CLOSE + SPAN), "for the longer span all the same");
+    }
+
+    #[test]
+    fn a_monitor_notice_brings_slowed_checks_back_to_close() {
+        let (mut watch, t0) = (Watch::default(), Instant::now());
+        watch.start(t0);
+        assert_eq!(watch.checked(t0 + CLOSE, true), Some(CLOSE * 2));
+        assert_eq!(watch.follow(t0 + CLOSE), Some(CLOSE), "the timer is running at the slower pace");
+        assert_eq!(watch.checked(t0 + CLOSE * 2, false), Some(CLOSE));
+    }
+
+    #[test]
+    fn a_stream_of_monitor_notices_does_not_restart_the_timer() {
+        let (mut watch, t0) = (Watch::default(), Instant::now());
+        assert_eq!(watch.follow(t0), Some(CLOSE));
+        for ms in [5, 10, 15, 45] {
+            assert_eq!(watch.follow(t0 + Duration::from_millis(ms)), None, "{ms} ms");
+        }
+        assert_eq!(watch.checked(t0 + CLOSE, false), Some(CLOSE));
+    }
+
+    #[test]
+    fn no_ramp_is_put_back_just_after_a_monitor_notice() {
+        let (mut watch, t0) = (Watch::default(), Instant::now());
+        assert!(watch.may_restore(t0));
+        watch.start(t0);
+        assert!(watch.may_restore(t0), "a window coming to the front holds nothing back");
+        watch.follow(t0);
+        assert!(!watch.may_restore(t0));
+        assert!(!watch.may_restore(t0 + Duration::from_millis(249)));
+        assert!(watch.may_restore(t0 + QUIET));
+        // Each notice counts: while the slider is dragged, nothing is put back.
+        watch.follow(t0 + QUIET);
+        assert!(!watch.may_restore(t0 + QUIET + CLOSE));
+        // Nor by the heartbeat, should the watch have been stopped meanwhile.
+        watch.stop();
+        assert!(!watch.may_restore(t0 + QUIET + CLOSE));
+        assert!(watch.may_restore(t0 + QUIET * 2));
     }
 
     #[test]

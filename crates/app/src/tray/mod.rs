@@ -120,6 +120,9 @@ thread_local! {
 /// (which open with the app released).
 static WINDOW: AtomicUsize = AtomicUsize::new(0);
 static FOCUS_POSTED: AtomicBool = AtomicBool::new(false);
+/// Set when a window came to the front since the app last looked: the one kind of focus event a
+/// ramp reset follows.
+static FRONT_CHANGED: AtomicBool = AtomicBool::new(false);
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
 /// Runs the tray until the user exits. Returns the process exit code. `after_update`: started by the
@@ -245,7 +248,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 
 unsafe extern "system" fn on_win_event(
     _hook: HWINEVENTHOOK,
-    _event: u32,
+    event: u32,
     hwnd: HWND,
     id_object: i32,
     _id_child: i32,
@@ -255,6 +258,9 @@ unsafe extern "system" fn on_win_event(
     // Only whole windows (OBJID_WINDOW) matter; cloak events also fire for child objects.
     if id_object != 0 || hwnd.is_invalid() {
         return;
+    }
+    if event == EVENT_SYSTEM_FOREGROUND {
+        FRONT_CHANGED.store(true, Ordering::Release);
     }
     if !FOCUS_POSTED.swap(true, Ordering::AcqRel) {
         // SAFETY: posting to our own window.
@@ -322,8 +328,6 @@ struct App {
     leaving: bool,
     /// The close checks of the displays that follow anything a ramp reset may follow.
     watch: Watch,
-    /// What the app is acting on, for the logs: see [`Event::cause`].
-    cause: &'static str,
     /// When the settings file is read after a notice that its folder changed: [`SETTINGS_QUIET`]
     /// after the last one.
     settings_due: Option<Instant>,
@@ -387,7 +391,6 @@ impl App {
             modals: Modals::default(),
             leaving: false,
             watch: Watch::default(),
-            cause: "start",
             settings_due: None,
         }
     }
@@ -528,7 +531,7 @@ impl App {
         }
         match file.load() {
             Ok(config) => {
-                tracing::info!(cause = self.cause, "settings file changed; reloading");
+                tracing::info!("settings file changed; reloading");
                 self.config_error = None;
                 self.set_config(config);
             }
@@ -796,7 +799,10 @@ impl Handler for App {
         if self.leaving {
             return;
         }
-        self.cause = event.cause();
+        // Every line logged while acting on the event names it, the display guard's included: so
+        // the logs say what found each change, and above all whether the heartbeat was first to find
+        // something a notice should have brought.
+        let _acting = tracing::info_span!("event", cause = %event.cause()).entered();
         match event {
             Event::IconClicked => self.icon_clicked(),
             // Not a reason to watch closely, though a game that rebuilds its swapchain without
@@ -808,16 +814,21 @@ impl Handler for App {
                 self.evaluate();
             }
             // A game coming to the front or leaving it is when Windows resets its display's ramp.
+            // A window that only moved, was minimized or was cloaked is no such moment, and there
+            // are many of those.
             Event::FocusChanged => {
                 FOCUS_POSTED.store(false, Ordering::Release);
+                let front = FRONT_CHANGED.swap(false, Ordering::AcqRel);
                 self.evaluate();
-                self.watch_closely();
+                if front {
+                    self.watch_closely();
+                }
             }
             // The new white level can be read only a moment from now, and Windows resets the ramp a
             // moment after that: the close checks find both.
             Event::MonitorsChanged => {
                 notices::monitors_seen();
-                self.watch_closely();
+                self.monitor_settings_changed();
             }
             Event::SettingsTouched => {
                 self.settings_due = Some(Instant::now() + SETTINGS_QUIET);
