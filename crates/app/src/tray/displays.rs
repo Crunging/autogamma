@@ -164,9 +164,9 @@ impl App {
     }
 
     /// Follows SDR white levels that moved, when nothing else about the displays did: each display
-    /// that holds the correction gets the one for its new level. Nothing is decided again, and
-    /// nothing is written where the correction is off, so a slider being dragged costs one write a
-    /// check and no more log than debugging asks for.
+    /// whose correction is on gets the one for its new level. Nothing is decided again, and nothing
+    /// is written where the correction is off, so a slider being dragged costs one write a check
+    /// and no more log than debugging asks for.
     fn follow_white_levels(&mut self, fresh: Vec<Display>) {
         for (known, fresh) in self.displays.iter_mut().zip(fresh) {
             if *known == fresh {
@@ -178,7 +178,10 @@ impl App {
                 "SDR white level changed"
             );
             *known = fresh;
-            if self.corrector.is_correcting(&known.id)
+            // By the decision, not by what the display shows: a correction still being retried
+            // there is retried for the new level.
+            if !self.config.paused
+                && self.controller.issued(&known.id) == Some(Correction::On)
                 && let Err(e) = self.corrector.apply(known, Correction::On)
             {
                 tracing::warn!(display = known.friendly_name, "applying {}: {e}", Correction::On);
@@ -189,18 +192,22 @@ impl App {
 
     /// Puts back every correction something else replaced. Returns whether there was one.
     ///
-    /// Not while a display that holds the correction is about to lose it: a native HDR game coming
-    /// to the front is also when Windows resets the ramp, and the correction put back would darken
-    /// the game until its verdict has held long enough to take it off again. And not just after a
+    /// Not while a display whose correction is on is about to lose it: a native HDR game coming to
+    /// the front is also when Windows resets the ramp, and the correction put back would darken the
+    /// game until its verdict has held long enough to take it off again. And not just after a
     /// monitor's settings changed (see [`super::watch`]).
     pub(super) fn restore_ramps(&mut self) -> bool {
         let turning_off = |a: &Assessment<DisplayId>| {
-            a.pending == Some(Correction::Off) && self.corrector.is_correcting(&a.display)
+            a.pending == Some(Correction::Off) && self.controller.issued(&a.display) == Some(Correction::On)
         };
         if !self.watch.may_restore(Instant::now()) || self.assessments.iter().any(turning_off) {
             return false;
         }
-        self.corrector.verify_and_restore() > 0
+        let restored = self.corrector.verify_and_restore();
+        if restored > 0 {
+            tracing::info!(restored, "re-applied gamma ramps something else overwrote");
+        }
+        restored > 0
     }
 
     /// Something happened that Windows may follow with a ramp reset: check the displays closely for
