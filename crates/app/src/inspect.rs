@@ -82,6 +82,7 @@ pub fn run(opts: &InspectOptions) -> anyhow::Result<()> {
             continue;
         }
         next_report = Instant::now() + TICK;
+        desktop.follow_replica(&replica);
         let report = Report::take(
             replica.state(),
             replica.video(),
@@ -124,6 +125,9 @@ impl Report {
             (targets, pids)
         } else {
             let target = foreground_window().and_then(owned);
+            if let Some(target) = target {
+                desktop.front_window(target.window, target.pid);
+            }
             (target.into_iter().collect(), target.map(|t| t.pid).into_iter().collect())
         };
 

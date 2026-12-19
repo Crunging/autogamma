@@ -169,6 +169,7 @@ impl Probe {
     }
 
     fn tick(&mut self, now: autogamma_core::MonoTime) {
+        self.desktop.follow_replica(&self.replica);
         let env = LiveEnvironment { desktop: &self.desktop, displays: &self.displays };
         let assessments = self.controller.tick(
             &env,

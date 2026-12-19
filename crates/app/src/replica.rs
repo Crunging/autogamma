@@ -22,6 +22,8 @@ pub struct Replica {
     synced: bool,
     /// See [`Self::snapshots`].
     snapshots: u64,
+    /// See [`Self::process_changes`].
+    process_changes: u64,
 }
 
 impl Replica {
@@ -39,6 +41,7 @@ impl Replica {
                 self.state = *state;
                 self.synced = true;
                 self.snapshots += 1;
+                self.process_changes += 1;
                 let unowned: Vec<Hwnd> =
                     self.state.window_links().filter(|l| l.owner.is_none()).map(|l| l.hwnd).collect();
                 for hwnd in unowned {
@@ -49,6 +52,9 @@ impl Replica {
                 true
             }
             ServerMessage::Event(stamped) => {
+                if self.tells_of_a_process_change(&stamped.observation) {
+                    self.process_changes += 1;
+                }
                 let effect = self.state.apply(&stamped);
                 self.video.observe(&self.state, &stamped);
                 if let Observation::DwmWindowFlip { hwnd, .. } = stamped.observation
@@ -60,6 +66,23 @@ impl Replica {
                 effect == Effect::Changed
             }
             ServerMessage::Video(report) => self.video.decoded(&self.state, report),
+        }
+    }
+
+    /// Whether `observation` may come from a process that started after the desktop last listed the
+    /// processes, or end one it listed: a process start or exit, or a swapchain created or seen for the
+    /// first time. The service forwards starts and exits only of processes it holds swapchains of, so a
+    /// new swapchain is the first sign of a new presenting process (a browser's GPU process restarted
+    /// under a new id, say).
+    fn tells_of_a_process_change(&self, observation: &Observation) -> bool {
+        match *observation {
+            Observation::ProcessStarted { .. }
+            | Observation::ProcessExited { .. }
+            | Observation::SwapChainCreated { .. } => true,
+            Observation::ColorSpaceSet { key, .. } | Observation::Presented { key } => {
+                self.state.swapchain(key).is_none()
+            }
+            _ => false,
         }
     }
 
@@ -81,6 +104,15 @@ impl Replica {
     #[must_use]
     pub const fn snapshots(&self) -> u64 {
         self.snapshots
+    }
+
+    /// How many messages may have changed which processes are running, as far as deciding goes: every
+    /// snapshot, process start and exit, and swapchain created or first seen. A reader that sees the
+    /// count change knows a process list taken before may be missing a process that presents, or name
+    /// one that has gone (see [`crate::desktop::Win32Desktop::follow_replica`]).
+    #[must_use]
+    pub const fn process_changes(&self) -> u64 {
+        self.process_changes
     }
 
     #[must_use]
@@ -116,7 +148,7 @@ pub const PRUNE_INTERVAL: Duration = Duration::from_secs(5);
 mod tests {
     use autogamma_core::compact::Compactor;
     use autogamma_core::video::{VideoDecoded, VideoDepth};
-    use autogamma_core::{Format, Stamped, SurfaceLuid, SwapChainDesc, SwapChainKey};
+    use autogamma_core::{ColorSpace, Format, Stamped, SurfaceLuid, SwapChainDesc, SwapChainKey};
 
     use super::*;
 
@@ -210,6 +242,32 @@ mod tests {
         assert!(replica.video().shows_hdr_video(Pid(20), later));
         replica.apply(ServerMessage::Snapshot(Box::default()), |_| None);
         assert!(replica.video().process(Pid(20)).is_none());
+    }
+
+    #[test]
+    fn process_changes_count_what_may_start_or_end_a_presenting_process() {
+        let key = SwapChainKey::new(20, 0xA);
+        let event = |observation| ServerMessage::Event(Stamped::new(T, observation));
+        let mut replica = Replica::new();
+        replica.apply(ServerMessage::Snapshot(Box::default()), |_| None);
+        assert_eq!(replica.process_changes(), 1, "a snapshot");
+        // The first present of a swapchain the replica never saw created, then its repeats.
+        replica.apply(event(Observation::Presented { key }), |_| None);
+        assert_eq!(replica.process_changes(), 2);
+        for _ in 0..10 {
+            replica.apply(event(Observation::Presented { key }), |_| None);
+            replica.apply(event(Observation::ColorSpaceSet { key, color_space: ColorSpace(12) }), |_| None);
+            replica.apply(flip(0x10), |_| Some(Pid(20)));
+        }
+        assert_eq!(replica.process_changes(), 2, "nothing about which processes run");
+        let desc = SwapChainDesc::UNKNOWN;
+        let other = SwapChainKey::new(21, 0xB);
+        replica.apply(event(Observation::SwapChainCreated { key: other, desc, rundown: false }), |_| None);
+        replica.apply(event(Observation::ProcessExited { pid: Pid(20) }), |_| None);
+        replica.apply(event(Observation::ProcessStarted { pid: Pid(22), parent: Pid(21) }), |_| None);
+        assert_eq!(replica.process_changes(), 5);
+        replica.apply(event(Observation::SwapChainDestroyed { key: other }), |_| None);
+        assert_eq!(replica.process_changes(), 5);
     }
 
     #[test]

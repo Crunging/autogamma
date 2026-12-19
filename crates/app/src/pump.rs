@@ -33,6 +33,9 @@ pub const SURFACE_MAX_AGE: Duration = Duration::from_secs(30);
 const LINK_MAX_AGE: Duration = Duration::from_hours(12);
 const HEALTH_INTERVAL: Duration = Duration::from_secs(5);
 const PRUNE_INTERVAL: Duration = Duration::from_secs(10);
+/// The compactor forgets objects not forwarded for this long. Only memory depends on how soon after
+/// that it does: an object this old is forwarded again at its next event either way.
+const COMPACTOR_MAX_AGE: Duration = Duration::from_mins(1);
 
 /// Decoded state plus the subscribers that mirror it.
 #[derive(Debug)]
@@ -114,21 +117,21 @@ impl Hub {
         self.lock().health
     }
 
-    fn maintain(&self, now: MonoTime, prune: bool, health: Option<Health>) {
+    /// Prunes the compactor, and with `prune` the state, then sends every subscriber the health with
+    /// the losses in `stats`.
+    fn maintain(&self, now: MonoTime, prune: bool, stats: Health) {
         let mut inner = self.lock();
-        inner.compactor.prune(now, Duration::from_secs(60));
+        inner.compactor.prune(now, COMPACTOR_MAX_AGE);
         if prune {
             inner
                 .state
                 .prune(now, SURFACE_MAX_AGE, |link| now.saturating_since(link.last_seen) <= LINK_MAX_AGE);
             inner.video.prune(now);
         }
-        if let Some(stats) = health {
-            inner.health.events_lost = stats.events_lost;
-            inner.health.buffers_lost = stats.buffers_lost;
-            let health = inner.health;
-            inner.broadcast(&ServerMessage::Health(health));
-        }
+        inner.health.events_lost = stats.events_lost;
+        inner.health.buffers_lost = stats.buffers_lost;
+        let health = inner.health;
+        inner.broadcast(&ServerMessage::Health(health));
     }
 }
 
@@ -252,15 +255,16 @@ impl Drop for Pump {
     }
 }
 
+/// Wakes every [`HEALTH_INTERVAL`] to report health, and at once on a stop. Each wake prunes the
+/// compactor; one in two (every [`PRUNE_INTERVAL`]) prunes the state as well.
 fn maintenance_loop(hub: &Hub, session: &Session, stop: &(Mutex<bool>, Condvar)) {
     let (flag, wake) = stop;
     let mut last_prune = Instant::now();
-    let mut last_health = Instant::now();
     let mut lost = (0u64, 0u64);
     let mut stopped = flag.lock().unwrap_or_else(PoisonError::into_inner);
     loop {
         stopped = wake
-            .wait_timeout_while(stopped, Duration::from_secs(1), |stopped| !*stopped)
+            .wait_timeout_while(stopped, HEALTH_INTERVAL, |stopped| !*stopped)
             .unwrap_or_else(PoisonError::into_inner)
             .0;
         if *stopped {
@@ -270,19 +274,16 @@ fn maintenance_loop(hub: &Hub, session: &Session, stop: &(Mutex<bool>, Condvar))
         if prune {
             last_prune = Instant::now();
         }
-        let health = (last_health.elapsed() >= HEALTH_INTERVAL).then(|| {
-            last_health = Instant::now();
-            let stats = session.stats().unwrap_or_else(|e| {
-                tracing::warn!("querying ETW session: {e}");
-                autogamma_etw::SessionStats::default()
-            });
-            let now_lost = (u64::from(stats.events_lost), u64::from(stats.realtime_buffers_lost));
-            if now_lost != lost {
-                tracing::warn!(events_lost = now_lost.0, buffers_lost = now_lost.1, "ETW is dropping events");
-                lost = now_lost;
-            }
-            Health { events_lost: lost.0, buffers_lost: lost.1, ..Health::default() }
+        let stats = session.stats().unwrap_or_else(|e| {
+            tracing::warn!("querying ETW session: {e}");
+            autogamma_etw::SessionStats::default()
         });
+        let now_lost = (u64::from(stats.events_lost), u64::from(stats.realtime_buffers_lost));
+        if now_lost != lost {
+            tracing::warn!(events_lost = now_lost.0, buffers_lost = now_lost.1, "ETW is dropping events");
+            lost = now_lost;
+        }
+        let health = Health { events_lost: lost.0, buffers_lost: lost.1, ..Health::default() };
         hub.maintain(autogamma_etw::now(), prune, health);
     }
 }
@@ -446,7 +447,7 @@ mod tests {
         drop(hub.subscribe());
         let _kept = hub.subscribe();
         hub.lock().ingest(Stamped::new(at(0), Observation::ProcessStarted { pid: Pid(1), parent: Pid(0) }));
-        hub.maintain(at(1), false, Some(Health::default()));
+        hub.maintain(at(1), false, Health::default());
         assert_eq!(hub.lock().subscribers.len(), 1);
     }
 }

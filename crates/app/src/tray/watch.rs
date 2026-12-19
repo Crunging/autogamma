@@ -8,13 +8,18 @@
 //! after each of those the displays are checked every [`CLOSE`] for [`SPAN`], instead of once a
 //! heartbeat: a reset ramp is back within a few frames, not up to a second later.
 //!
+//! These checks read the ramps back, not the displays, unless a monitor's settings changed (below).
+//! After a window comes to the front or the displays settle, the displays themselves are left to the
+//! heartbeat and to the display events Windows sends.
+//!
 //! A check that had to put a ramp back makes the next ones wait twice as long, up to [`SLOWEST`], and
 //! a window coming to the front meanwhile does not undo that. Something that keeps replacing the ramp then meets a
 //! correction that gives ground to the heartbeat's pace, rather than one written twenty times a
 //! second for as long as windows come and go.
 //!
-//! A notice that a monitor's settings changed is different in two ways. The white level it may bring
-//! is worth following at once, so the checks go back to every [`CLOSE`]. And the same notice comes
+//! A notice that a monitor's settings changed is different in three ways. The white level it may bring
+//! is worth following at once, so the checks go back to every [`CLOSE`], and for [`SPAN`] after the
+//! notice they read the displays as well as the ramps (see [`Watch::scans`]). And the same notice comes
 //! when HDR is switched off, before the display says so: a ramp found reset in that moment belongs to
 //! the switch, and putting the correction back would put it on an SDR signal. So after such a notice
 //! no ramp is put back until the notice has turned out to be a new white level, or [`QUIET`] has
@@ -29,7 +34,7 @@ pub(super) const CLOSE: Duration = Duration::from_millis(50);
 /// up to 1.2 s after the SDR white level changed.
 pub(super) const SPAN: Duration = Duration::from_secs(2);
 /// The longest wait between checks, however often a ramp had to be put back: the heartbeat's pace,
-/// because the heartbeat leaves the displays to these checks for as long as they run.
+/// because the heartbeat leaves the ramps to these checks for as long as they run.
 pub(super) const SLOWEST: Duration = Duration::from_secs(1);
 /// How long after a notice that a monitor's settings changed no ramp is put back, unless a new white
 /// level explains the notice first. When HDR was switched off, the display went on reporting HDR for
@@ -46,6 +51,8 @@ pub(super) struct Watch {
     wait: Duration,
     /// Until when a ramp found replaced is left as it is.
     quiet_until: Option<Instant>,
+    /// Until when the checks read the displays too: [`SPAN`] after a monitor's settings last changed.
+    scan_until: Option<Instant>,
 }
 
 impl Watch {
@@ -71,7 +78,17 @@ impl Watch {
         self.until = Some(now + SPAN);
         self.wait = CLOSE;
         self.quiet_until = Some(now + QUIET);
+        self.scan_until = Some(now + SPAN);
         (!running).then_some(CLOSE)
+    }
+
+    /// Whether a check at `now` reads the displays as well as the ramps: only within [`SPAN`] of a
+    /// notice that a monitor's settings changed, when a new white level may show at any check, or a
+    /// display be on its way out of HDR before Windows says so. A watch that follows a window coming
+    /// to the front or the displays settling only puts back ramps Windows reset, so the heartbeat keeps
+    /// reading the displays meanwhile.
+    pub(super) fn scans(&self, now: Instant) -> bool {
+        self.active(now) && self.scan_until.is_some_and(|until| now <= until)
     }
 
     /// The notice was about a white level, which has been followed: no display is switching modes,
@@ -100,7 +117,7 @@ impl Watch {
         Some(self.wait)
     }
 
-    /// Whether close checks are running at `now`, so the heartbeat can leave the displays to them.
+    /// Whether close checks are running at `now`, so the heartbeat can leave the ramps to them.
     /// By the clock, not by a flag alone: should a check ever fail to come, the watch still ends
     /// when its span is over, and the heartbeat and the next event take over.
     pub(super) fn active(&self, now: Instant) -> bool {
@@ -267,6 +284,54 @@ mod tests {
         let late = t0 + SPAN + CLOSE;
         assert!(!watch.active(late), "the heartbeat checks the displays again");
         assert_eq!(watch.start(late), Some(CLOSE), "and the next event starts the timer again");
+    }
+
+    /// Runs checks from `first` until the watch ends, no ramp put back. Returns how many there were,
+    /// and how many of them read the displays.
+    fn scans(watch: &mut Watch, first: Instant) -> (usize, usize) {
+        let (mut at, mut checks, mut scans) = (first, 0, 0);
+        loop {
+            checks += 1;
+            scans += usize::from(watch.scans(at));
+            match watch.checked(at, false) {
+                Some(wait) => at += wait,
+                None => return (checks, scans),
+            }
+        }
+    }
+
+    #[test]
+    fn a_window_coming_to_the_front_reads_no_display() {
+        let (mut watch, t0) = (Watch::default(), Instant::now());
+        let wait = watch.start(t0).expect("starts the timer");
+        assert!(watch.active(t0 + wait) && !watch.scans(t0 + wait), "the heartbeat still reads them");
+        assert_eq!(scans(&mut watch, t0 + wait), (40, 0), "40 ramp checks in 2 s, and no display scan");
+    }
+
+    #[test]
+    fn a_monitor_notice_reads_the_displays_at_every_check_for_its_span() {
+        let (mut watch, t0) = (Watch::default(), Instant::now());
+        let wait = watch.follow(t0).expect("starts the timer");
+        assert_eq!(scans(&mut watch, t0 + wait), (40, 40));
+    }
+
+    #[test]
+    fn a_window_coming_to_the_front_after_a_monitor_notice_extends_only_the_ramp_checks() {
+        let (mut watch, t0) = (Watch::default(), Instant::now());
+        let wait = watch.follow(t0).expect("starts the timer");
+        assert_eq!(watch.start(t0 + Duration::from_secs(1)), None, "already running");
+        assert_eq!(scans(&mut watch, t0 + wait), (60, 40), "the notice's 2 s, then 1 s of ramps only");
+        // The displays settling after the notice turned out to be a display event: the watch it stopped
+        // starts again, and reads the displays only for what is left of the notice's span.
+        let mut watch = Watch::default();
+        watch.follow(t0);
+        watch.stop();
+        assert!(!watch.scans(t0 + CLOSE), "stopped");
+        let later = t0 + Duration::from_millis(1500);
+        watch.start(later);
+        assert!(watch.scans(later + CLOSE));
+        assert!(!watch.scans(t0 + SPAN + CLOSE));
+        assert!(watch.active(t0 + SPAN + CLOSE));
     }
 
     #[test]

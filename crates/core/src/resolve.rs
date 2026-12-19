@@ -29,6 +29,7 @@
 //! hover preview, a small embed or a store trailer in Steam leaves the page in charge, while a watch
 //! page's player (over a third of a maximized window) speaks for the window.
 
+use std::cell::OnceCell;
 use std::fmt;
 use std::time::Duration;
 
@@ -135,10 +136,13 @@ pub fn resolve(
     cfg: &ResolveConfig,
 ) -> Verdict {
     let in_tree = |hwnd: Hwnd| hwnd == target.window || desktop.root_of(hwnd) == Some(target.window);
-    let children = desktop.children_of(target.pid);
+    // Asked for only when a candidate belongs to another process, or the process has none of its own: a
+    // game presenting into its own window never needs them.
+    let children = OnceCell::new();
+    let children = || children.get_or_init(|| desktop.children_of(target.pid));
     // A child process presenting for the window is a browser-style compositor (Chromium's GPU process).
     // UWP games present into a frame window owned by an unrelated process, so they stay native.
-    let compositor = |s: &SwapChain| s.key.pid != target.pid && children.contains(&s.key.pid);
+    let compositor = |s: &SwapChain| s.key.pid != target.pid && children().contains(&s.key.pid);
 
     // 1) Candidates: bound to the window tree, else the process's unbound swapchains, else a child's
     //    composition swapchains. A swapchain bound to another of the process's windows describes that
@@ -163,10 +167,10 @@ pub fn resolve(
             |s: &&SwapChain| s.desc.hwnd.is_none() && (s.desc.is_video() || !elsewhere.contains(&s.size()));
         matched_by = MatchedBy::Process;
         candidates = state.swapchains().filter(|s| s.key.pid == target.pid).filter(unbound_here).collect();
-        if candidates.is_empty() && !children.is_empty() {
+        if candidates.is_empty() && !children().is_empty() {
             matched_by = MatchedBy::ChildProcess;
             candidates =
-                state.swapchains().filter(|s| children.contains(&s.key.pid)).filter(unbound_here).collect();
+                state.swapchains().filter(|s| children().contains(&s.key.pid)).filter(unbound_here).collect();
         }
     }
     let window_area = client.map(|(w, h)| u64::from(w) * u64::from(h));
@@ -398,6 +402,8 @@ mod tests {
         children: HashMap<Pid, Vec<Pid>>,
         client_sizes: HashMap<Hwnd, (u32, u32)>,
         windows: HashMap<Pid, Vec<Hwnd>>,
+        /// How often the child processes were asked for: the app answers from a process list.
+        children_asked: std::cell::Cell<usize>,
     }
 
     impl Desktop for FakeDesktop {
@@ -408,6 +414,7 @@ mod tests {
             self.owners.get(&hwnd).copied()
         }
         fn children_of(&self, pid: Pid) -> Vec<Pid> {
+            self.children_asked.set(self.children_asked.get() + 1);
             self.children.get(&pid).cloned().unwrap_or_default()
         }
         fn client_size(&self, hwnd: Hwnd) -> Option<(u32, u32)> {
@@ -607,6 +614,22 @@ mod tests {
         assert!(matches!(v.evidence, Evidence::Dxgi { matched_by: MatchedBy::ChildProcess, .. }));
         w.decoded(20, VideoDepth::PossiblyHdr, T0);
         assert_eq!(w.resolve(0x100, 10, T0).mode, BrowserHdr);
+    }
+
+    #[test]
+    fn child_processes_are_asked_for_only_when_another_process_may_present_for_the_window() {
+        let mut w = World::new();
+        w.desktop.children.insert(Pid(10), vec![Pid(20)]);
+        // A game presenting HDR10 into its own window, and an SDR one with no color space set.
+        w.create(30, 0xA, R10G10B10A2, false, 0x300, T0).color_space(30, 0xA, 12, T0).present(30, 0xA, T0);
+        w.create(40, 0xA, B8G8R8A8, false, 0x400, T0).present(40, 0xA, T0);
+        assert_eq!(w.resolve(0x300, 30, T0).mode, Hdr10);
+        assert_eq!(w.resolve(0x400, 40, T0).mode, Sdr);
+        assert_eq!(w.desktop.children_asked.get(), 0);
+        // A browser window: nothing of its own, so its GPU process is looked for, once a resolve.
+        w.create(20, 0xC, FP16, false, 0, T0);
+        assert_eq!(w.resolve(0x100, 10, T0).mode, WideColor);
+        assert_eq!(w.desktop.children_asked.get(), 1);
     }
 
     #[test]
