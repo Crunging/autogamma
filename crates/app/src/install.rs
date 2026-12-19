@@ -312,12 +312,28 @@ pub fn uninstall() -> anyhow::Result<()> {
         Err(windows_service::Error::Winapi(e)) if e.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST) => {}
         Err(e) => return Err(e.into()),
     }
-    let dir = install_dir()?;
-    for name in BINARIES {
-        remove_file(&dir.join(name));
-    }
-    let _ = std::fs::remove_dir(&dir); // only if empty; a running tray is cleaned up at reboot
+    remove_files(&install_dir()?, delete_at_reboot);
     Ok(())
+}
+
+/// Removes the installed binaries from `dir`. One still running (the helper itself, or the tray that
+/// started it) can be renamed but not deleted, so it is renamed out of the way and `at_reboot` deletes
+/// it under that name. Deleting it at the reboot under its own name would delete whatever a reinstall
+/// before then put there.
+fn remove_files(dir: &Path, mut at_reboot: impl FnMut(&Path)) {
+    for name in BINARIES {
+        let path = dir.join(name);
+        if !path.exists() || std::fs::remove_file(&path).is_ok() {
+            continue;
+        }
+        let aside = sibling(&path, &format!(".removed-{}", std::process::id()));
+        match std::fs::rename(&path, &aside) {
+            Ok(()) => at_reboot(&aside),
+            // Left in place, where a reinstall replaces it, rather than deleted at the reboot by name.
+            Err(e) => tracing::warn!("leaving {}: {e}", path.display()),
+        }
+    }
+    let _ = std::fs::remove_dir(dir); // only if empty; a running tray is cleaned up at reboot
 }
 
 fn stop_and_wait(service: &windows_service::service::Service) -> anyhow::Result<()> {
@@ -647,6 +663,9 @@ pub mod autostart {
 
 #[cfg(test)]
 mod tests {
+    use windows::Win32::Foundation::{FreeLibrary, HMODULE};
+    use windows::Win32::System::LibraryLoader::{LOAD_LIBRARY_AS_IMAGE_RESOURCE, LoadLibraryExW};
+
     use super::*;
     use crate::scratch::Scratch;
 
@@ -863,6 +882,82 @@ mod tests {
         transact(Some(&new_release()), &dir.0, &mut scm, rename_patiently).unwrap();
         assert_eq!(versions(&dir), ["new", "new"]);
         assert_eq!(dir.names(), ["autogamma-cli.exe", "autogamma.exe"]);
+    }
+
+    /// A file mapped the way Windows maps a running executable: it can be renamed but not deleted.
+    struct Running(HMODULE);
+
+    impl Running {
+        fn map(path: &Path) -> Self {
+            let path = HSTRING::from(path.as_os_str());
+            // SAFETY: a valid path; mapped as an image resource, so none of its code runs.
+            Self(unsafe { LoadLibraryExW(&path, None, LOAD_LIBRARY_AS_IMAGE_RESOURCE) }.unwrap())
+        }
+    }
+
+    impl Drop for Running {
+        fn drop(&mut self) {
+            // SAFETY: a module this mapped and nothing else uses.
+            let _ = unsafe { FreeLibrary(self.0) };
+        }
+    }
+
+    /// What Windows does at the next reboot with the paths `remove_files` scheduled: deletes each in
+    /// turn, a folder only if it is empty.
+    fn reboot(scheduled: &[PathBuf]) {
+        for path in scheduled {
+            let _ = std::fs::remove_file(path).or_else(|_| std::fs::remove_dir(path));
+        }
+    }
+
+    /// An installation in `dir` whose tray is running from it, as when the elevated helper uninstalls.
+    fn installed_and_running(dir: &Scratch) -> Running {
+        let tray = dir.0.join("autogamma.exe");
+        // Any executable will do: it only has to be mapped as one.
+        std::fs::copy(std::env::current_exe().unwrap(), &tray).unwrap();
+        std::fs::write(dir.0.join("autogamma-cli.exe"), b"old").unwrap();
+        let running = Running::map(&tray);
+        assert!(std::fs::remove_file(&tray).is_err(), "a running executable cannot be deleted");
+        running
+    }
+
+    #[test]
+    fn a_reinstall_before_the_reboot_keeps_its_files() {
+        let dir = Scratch::new("uninstall-reinstall");
+        let running = installed_and_running(&dir);
+        let mut scheduled = Vec::new();
+        remove_files(&dir.0, |path| scheduled.push(path.to_owned()));
+        drop(running);
+
+        transact(Some(&new_release()), &dir.0, &mut FakeScm::default(), rename_patiently).unwrap();
+        reboot(&scheduled);
+        for name in BINARIES {
+            assert!(dir.0.join(name).exists(), "the reboot deleted the reinstalled {name}");
+        }
+        assert_eq!(versions(&dir), ["new", "new"]);
+    }
+
+    #[test]
+    fn a_running_copy_is_gone_after_the_reboot() {
+        let dir = Scratch::new("uninstall-running");
+        let running = installed_and_running(&dir);
+        let mut scheduled = Vec::new();
+        remove_files(&dir.0, |path| scheduled.push(path.to_owned()));
+        drop(running);
+        assert!(!dir.0.join("autogamma.exe").exists(), "out of the way at once");
+        assert!(!dir.0.join("autogamma-cli.exe").exists(), "not running, so deleted at once");
+        reboot(&scheduled);
+        assert!(dir.names().is_empty(), "{:?}", dir.names());
+    }
+
+    #[test]
+    fn an_uninstall_with_nothing_running_removes_everything_at_once() {
+        let dir = Scratch::new("uninstall-idle");
+        installed(&dir);
+        let mut scheduled = Vec::new();
+        remove_files(&dir.0, |path| scheduled.push(path.to_owned()));
+        assert!(scheduled.is_empty(), "{scheduled:?}");
+        assert!(!dir.0.exists());
     }
 
     #[test]
