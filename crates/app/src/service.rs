@@ -2,7 +2,9 @@
 //!
 //! Real-time ETW needs administrator rights, the tray must not, so the privileged half is this small
 //! `LocalSystem` service. It never touches displays, windows or other processes: it only consumes
-//! the DXGI, Direct3D 11, DWM and Kernel-Process event streams, exactly like `PresentMon`.
+//! the DXGI, Direct3D 11, DWM and Kernel-Process event streams, exactly like `PresentMon`. The one
+//! other thing it does is keep autogamma's entry in Settings > Apps > Installed apps up to date when it
+//! starts ([`crate::install::list_in_installed_apps`]).
 
 use std::ffi::OsString;
 use std::sync::mpsc;
@@ -77,6 +79,10 @@ fn run_service() -> anyhow::Result<()> {
     };
     report(status, ServiceState::Running, 0, Duration::ZERO)?;
     tracing::info!(version = crate::VERSION, "service running");
+    // Once running, so a version whose start fails and is rolled back never lists itself.
+    if let Err(e) = crate::install::list_in_installed_apps() {
+        tracing::warn!("{e:#}");
+    }
 
     let exit = match stop_rx.recv() {
         Ok(Stop::DetectorFailed(reason)) => {

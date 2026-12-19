@@ -1,8 +1,12 @@
-//! Installing the service, elevation, and the tray's Start-with-Windows entry.
+//! Installing the service, elevation, the tray's Start-with-Windows entry, and the entry in Settings >
+//! Apps > Installed apps.
 //!
 //! `install` (elevated) copies the binaries to `%ProgramFiles%\autogamma`, registers the service as
 //! auto-start `LocalSystem` with only the privileges it needs, restarts it on failure, and starts it.
-//! `uninstall` (elevated) reverses that. Nothing else on the system is changed.
+//! The service, once running, lists the installation in Installed apps ([`list_in_installed_apps`]).
+//! `uninstall` (elevated) reverses all of that. Nothing else on the system is changed.
+
+mod installed_apps;
 
 use std::ffi::OsString;
 use std::io::{self, Read as _};
@@ -55,6 +59,16 @@ pub enum ServiceAvailability {
     Starting,
     Running,
     Stopping,
+}
+
+/// Whether this process runs from the installed copy.
+#[must_use]
+pub fn running_installed() -> bool {
+    let installed = install_dir().map(|dir| dir.join("autogamma.exe"));
+    match (std::env::current_exe(), installed) {
+        (Ok(current), Ok(installed)) => same_path(&current, &installed),
+        _ => false,
+    }
 }
 
 /// The service's state, queryable without elevation.
@@ -295,7 +309,25 @@ impl ServiceSteps for Scm {
     }
 }
 
-/// Stops and removes the service and the installed files. Needs elevation.
+/// Lists the installation under Settings > Apps > Installed apps, or brings its entry up to date (the
+/// version, the size). The service does this each time it starts: it is the one part of every new
+/// version that runs with the rights to, so an installation that a version without an entry installed
+/// or updated gets one too. Needs elevation.
+pub fn list_in_installed_apps() -> anyhow::Result<()> {
+    // Only the installed copy speaks for the installation. A service registered from anywhere else (a
+    // build being tried out) would list files that are not its own, under its own version.
+    if !running_installed() {
+        return Ok(());
+    }
+    let dir = install_dir()?;
+    let size =
+        BINARIES.iter().filter_map(|name| std::fs::metadata(dir.join(name)).ok()).map(|m| m.len()).sum();
+    let mut entry = installed_apps::Registry::installed_apps();
+    installed_apps::sync(&mut entry, &installed_apps::values(&dir, crate::VERSION, size))
+        .context("listing autogamma in Installed apps")
+}
+
+/// Stops and removes the service, the installed files and the Installed apps entry. Needs elevation.
 pub fn uninstall() -> anyhow::Result<()> {
     if !is_elevated() {
         bail!("removing the service needs administrator rights");
@@ -312,14 +344,25 @@ pub fn uninstall() -> anyhow::Result<()> {
         Err(windows_service::Error::Winapi(e)) if e.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST) => {}
         Err(e) => return Err(e.into()),
     }
-    remove_files(&install_dir()?, delete_at_reboot);
-    Ok(())
+    remove_installation(&install_dir()?, &mut installed_apps::Registry::installed_apps(), delete_at_reboot)
 }
 
-/// Removes the installed binaries from `dir`. One still running (the helper itself, or the tray that
-/// started it) can be renamed but not deleted, so it is renamed out of the way and `at_reboot` deletes
-/// it under that name. Deleting it at the reboot under its own name would delete whatever a reinstall
-/// before then put there.
+/// Removes what is left of an installation in `dir` once its service is gone: its Installed apps entry
+/// and its files. The files go even if the entry cannot.
+fn remove_installation(
+    dir: &Path,
+    entry: &mut impl installed_apps::Store,
+    at_reboot: impl FnMut(&Path),
+) -> anyhow::Result<()> {
+    let unlisted = entry.remove().context("removing autogamma from Installed apps");
+    remove_files(dir, at_reboot);
+    unlisted
+}
+
+/// Removes the installed binaries from `dir`, and `dir`. One still running (the helper itself, or the
+/// tray that started it) can be renamed but not deleted, so it is renamed out of the way and
+/// `at_reboot` deletes it under that name. Deleting it at the reboot under its own name would delete
+/// whatever a reinstall before then put there.
 fn remove_files(dir: &Path, mut at_reboot: impl FnMut(&Path)) {
     for name in BINARIES {
         let path = dir.join(name);
@@ -333,7 +376,10 @@ fn remove_files(dir: &Path, mut at_reboot: impl FnMut(&Path)) {
             Err(e) => tracing::warn!("leaving {}: {e}", path.display()),
         }
     }
-    let _ = std::fs::remove_dir(dir); // only if empty; a running tray is cleaned up at reboot
+    if std::fs::remove_dir(dir).is_err() && dir.exists() {
+        // Windows removes a folder at the reboot only if it is empty by then, so a reinstall keeps it.
+        at_reboot(dir);
+    }
 }
 
 fn stop_and_wait(service: &windows_service::service::Service) -> anyhow::Result<()> {
@@ -554,6 +600,7 @@ fn remove_file(path: &Path) {
     }
 }
 
+/// Deletes `path`, a file or an empty folder, at the next reboot.
 fn delete_at_reboot(path: &Path) {
     let path_w = HSTRING::from(path.as_os_str());
     // SAFETY: valid path string; a null destination with DELAY_UNTIL_REBOOT schedules deletion.
@@ -947,7 +994,33 @@ mod tests {
         assert!(!dir.0.join("autogamma.exe").exists(), "out of the way at once");
         assert!(!dir.0.join("autogamma-cli.exe").exists(), "not running, so deleted at once");
         reboot(&scheduled);
-        assert!(dir.names().is_empty(), "{:?}", dir.names());
+        assert!(!dir.0.exists(), "the folder goes at the reboot too");
+    }
+
+    #[test]
+    fn a_reinstall_before_the_reboot_keeps_its_folder() {
+        let dir = Scratch::new("uninstall-reinstall-folder");
+        let running = installed_and_running(&dir);
+        let mut scheduled = Vec::new();
+        remove_files(&dir.0, |path| scheduled.push(path.to_owned()));
+        drop(running);
+        assert_eq!(scheduled.last(), Some(&dir.0), "the folder, after what is in it");
+
+        transact(Some(&new_release()), &dir.0, &mut FakeScm::default(), rename_patiently).unwrap();
+        reboot(&scheduled);
+        assert_eq!(dir.names(), ["autogamma-cli.exe", "autogamma.exe"]);
+    }
+
+    #[test]
+    fn an_uninstall_removes_the_installed_apps_entry_and_the_files() {
+        let dir = Scratch::new("uninstall-entry");
+        installed(&dir);
+        let mut entry = installed_apps::Fake::default();
+        installed_apps::sync(&mut entry, &installed_apps::values(&dir.0, "1.2.3", 6)).unwrap();
+        remove_installation(&dir.0, &mut entry, |path| panic!("nothing is running: {}", path.display()))
+            .unwrap();
+        assert!(entry.values.is_empty(), "{entry:?}");
+        assert!(!dir.0.exists());
     }
 
     #[test]
