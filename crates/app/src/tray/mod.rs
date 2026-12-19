@@ -65,7 +65,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{HSTRING, Owned, PCWSTR, w};
 
 use self::dispatch::{Dispatch, Handler};
-use self::displays::FadeExperiment;
 use self::event::Event;
 use self::icon::IconSpec;
 use self::link::{LinkStatus, Notify, Shared};
@@ -79,7 +78,7 @@ use self::updates::{UpdateDone, Updates};
 use self::watch::Watch;
 use crate::config::{self, Config, ConfigError, ConfigFile};
 use crate::controller::{Assessment, Controller};
-use crate::corrector::Corrector;
+use crate::corrector::{Corrector, FADE};
 use crate::desktop::Win32Desktop;
 use crate::install::autostart;
 use crate::replica;
@@ -109,20 +108,6 @@ const TIMER_WATCH: usize = 4;
 const TIMER_SETTINGS: usize = 5;
 /// The next step of a correction fading on or off.
 const TIMER_FADE: usize = 6;
-
-/// An experiment, off unless this is set: the time in milliseconds a correction takes to fade on or
-/// off when a decision changes it, instead of switching at once. Only under an app that stays in
-/// front (a browser starting an HDR video): another app coming to the front, or starting, changes
-/// what the display shows at once anyway.
-const FADE_ENV: &str = "AUTOGAMMA_FADE_MS";
-/// With [`FADE_ENV`]: set to `1` to start fading at the first sign that a decision will change, and
-/// back if it does not, instead of once the decision is made.
-const FADE_EARLY_ENV: &str = "AUTOGAMMA_FADE_EARLY";
-/// With [`FADE_ENV`]: set to `1` to fade every change a decision makes, also when another app has come
-/// to the front, to compare with fading only under the app that stays there.
-const FADE_ALWAYS_ENV: &str = "AUTOGAMMA_FADE_ALWAYS";
-/// The longest fade the experiment allows.
-const FADE_MAX: Duration = Duration::from_secs(2);
 
 /// How long the settings folder must stay unchanged before the file is read: a program saving it may
 /// empty it first and write it a moment later, and what is there in between is not what was saved.
@@ -345,8 +330,6 @@ struct App {
     /// installed copy: from then on nothing is handled or opened, so no event still waiting can
     /// correct a display again.
     leaving: bool,
-    /// The fade experiment, when [`FADE_ENV`] turns it on.
-    fade: Option<FadeExperiment>,
     /// The close checks of the displays that follow anything a ramp reset may follow.
     watch: Watch,
     /// When the settings file is read after a notice that its folder changed: [`SETTINGS_QUIET`]
@@ -354,15 +337,6 @@ struct App {
     settings_due: Option<Instant>,
     /// When the first of the notices being waited out came.
     settings_since: Option<Instant>,
-}
-
-/// The fade experiment's time, from [`FADE_ENV`]: zero (no fading) when unset or not a number.
-fn fade_from_env() -> Duration {
-    std::env::var(FADE_ENV)
-        .ok()
-        .and_then(|value| value.trim().parse().ok())
-        .map_or(Duration::ZERO, Duration::from_millis)
-        .min(FADE_MAX)
 }
 
 impl App {
@@ -387,19 +361,8 @@ impl App {
             Vec::new()
         });
         let managed = config.managed_ids(&displays);
-        let fade = fade_from_env();
-        let set = |name| std::env::var(name).is_ok_and(|value| value.trim() == "1");
-        let (fade_early, fade_always) = (set(FADE_EARLY_ENV), set(FADE_ALWAYS_ENV));
-        if !fade.is_zero() {
-            tracing::info!(
-                ?fade,
-                early = fade_early,
-                always = fade_always,
-                "experiment: corrections fade on and off"
-            );
-        }
         let mut corrector = Corrector::new(config.gamma.into());
-        corrector.set_fade(fade);
+        corrector.set_fade(FADE);
         Self {
             hwnd,
             instance_mutex: Some(instance),
@@ -435,7 +398,6 @@ impl App {
             outage: Outage::default(),
             modals: Modals::default(),
             leaving: false,
-            fade: (!fade.is_zero()).then(|| FadeExperiment::new(fade_early, fade_always)),
             watch: Watch::default(),
             settings_due: None,
             settings_since: None,

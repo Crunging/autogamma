@@ -2,7 +2,6 @@
 
 use std::time::{Duration, Instant};
 
-use autogamma_core::arbiter::Owner;
 use autogamma_core::policy::Correction;
 use autogamma_display::{Display, DisplayId, active_displays};
 use windows::Win32::UI::WindowsAndMessaging::SetTimer;
@@ -12,23 +11,6 @@ use super::{App, TIMER_DEADLINE, TIMER_DISPLAYS, TIMER_FADE, TIMER_WATCH, outage
 use crate::controller::Assessment;
 use crate::corrector::FADE_STEP;
 use crate::live::LiveEnvironment;
-
-/// What the fade experiment keeps between events (see [`super::FADE_ENV`]).
-#[derive(Debug)]
-pub(super) struct FadeExperiment {
-    /// Start fading at the first sign that a decision will change, not once it is made.
-    early: bool,
-    /// Fade every change, also when another app has come to the front.
-    always: bool,
-    /// The displays whose correction is fading toward a decision not yet made.
-    leaning: Vec<DisplayId>,
-}
-
-impl FadeExperiment {
-    pub(super) const fn new(early: bool, always: bool) -> Self {
-        Self { early, always, leaning: Vec::new() }
-    }
-}
 
 impl App {
     pub(super) fn evaluate(&mut self) {
@@ -63,10 +45,8 @@ impl App {
             for a in assessments.iter().filter(|a| a.changed) {
                 self.apply(a);
             }
-            if self.fade.as_ref().is_some_and(|fade| fade.early) {
-                for a in &assessments {
-                    self.lean(a);
-                }
+            for a in &assessments {
+                self.lean(a);
             }
         }
         self.assessments = assessments;
@@ -88,17 +68,9 @@ impl App {
             return;
         };
         let correction = stable.decision.correction;
-        let gradual = self.may_fade(&a.display, stable.owner);
-        // The decision has caught up with whatever the display was leaning toward.
-        if let Some(fade) = &mut self.fade {
-            fade.leaning.retain(|id| *id != a.display);
-        }
-        let applied = if gradual {
-            self.corrector.fade_to(screen, correction, Instant::now())
-        } else {
-            self.corrector.apply(screen, correction).map(|()| false)
-        };
-        match applied {
+        // Faded there, from wherever the display is. Most often it is there already, or on its
+        // way: it started when the verdict behind this decision first showed (see `lean`).
+        match self.corrector.fade_to(screen, correction, Instant::now()) {
             Ok(fading) => {
                 tracing::info!(
                     display = screen.friendly_name,
@@ -119,53 +91,31 @@ impl App {
         }
     }
 
-    /// The fade experiment's early start: a display whose verdict is waiting out its hold starts
-    /// fading toward what its correction becomes if the verdict holds, and fades back if it does
-    /// not. The decision itself is made when it always was.
+    /// Starts a display's correction on its way before its decision is made. While a verdict that
+    /// would change the decision waits out its hold, the correction fades toward what it becomes if
+    /// the verdict holds, and fades back from wherever it got to if the verdict does not.
+    ///
+    /// The holds still make every decision, when they always did. What they no longer do is delay
+    /// what shows: a correction that used to jump a quarter of a second to two seconds after the
+    /// change in front of it now moves with that change, and a verdict that lasts only a moment
+    /// shows as a little of a fade and back, where a decision made that early would have jumped
+    /// both ways.
     fn lean(&mut self, a: &Assessment<DisplayId>) {
         let Some(issued) = self.controller.issued(&a.display) else { return };
         let want = a.pending.unwrap_or(issued);
-        let leaning = self.fade.as_ref().is_some_and(|fade| fade.leaning.contains(&a.display));
-        if (want != issued) == leaning {
+        if self.corrector.asked(&a.display) == Some(want) {
             return;
-        }
-        // Nothing leans toward a change another app brings: that one shows at once.
-        if !leaning && !self.may_fade(&a.display, a.owner) {
-            return;
-        }
-        if let Some(fade) = &mut self.fade {
-            fade.leaning.retain(|id| *id != a.display);
         }
         let Some(screen) = self.displays.iter().find(|d| d.id == a.display) else { return };
         match self.corrector.fade_to(screen, want, Instant::now()) {
             Ok(fading) => {
-                tracing::debug!(display = screen.friendly_name, toward = %want, back = leaning, "leaning");
-                if !leaning && let Some(fade) = &mut self.fade {
-                    fade.leaning.push(a.display.clone());
-                }
+                tracing::debug!(display = screen.friendly_name, toward = %want, back = want == issued, "leaning");
                 if fading {
                     self.set_timer(TIMER_FADE, Some(FADE_STEP));
                 }
             }
             Err(e) => tracing::debug!(display = screen.friendly_name, "leaning toward {want}: {e}"),
         }
-    }
-
-    /// Whether a change of `display`'s correction may be faded: the experiment is on, and `owner`
-    /// (the app in front there now) is the app the decision in force rests on. An app coming to the
-    /// front, or starting, changes what the display shows at once, and the correction changes with
-    /// it. A change under the app that stays in front (a browser starting an HDR video, windowed or
-    /// fullscreen) is the one that shows as a jump.
-    ///
-    /// `self.assessments` is what the last evaluation left: the decision in force until this one.
-    fn may_fade(&self, display: &DisplayId, owner: Option<Owner>) -> bool {
-        let before = self
-            .assessments
-            .iter()
-            .find(|a| a.display == *display)
-            .and_then(|a| a.stable.as_ref())
-            .and_then(|stable| stable.owner);
-        self.fade.as_ref().is_some_and(|fade| fade.always || same_app(before, owner))
     }
 
     /// The next step of every correction that is fading on or off.
@@ -281,10 +231,11 @@ impl App {
             );
             *known = fresh;
             self.watch.level_followed();
-            // By the decision, not by what the display shows: a correction still being retried
-            // there is retried for the new level.
+            // By what the display was last asked for, not by what it shows: a correction still
+            // being retried there is retried for the new level, one fading on fades to it, and one
+            // fading off ahead of its decision is left to go.
             if !self.config.paused
-                && self.controller.issued(&known.id) == Some(Correction::On)
+                && self.corrector.asked(&known.id) == Some(Correction::On)
                 && let Err(e) = self.corrector.follow_white_level(known)
             {
                 tracing::warn!(display = known.friendly_name, "applying {}: {e}", Correction::On);
@@ -425,11 +376,6 @@ impl App {
     }
 }
 
-/// Whether the app in front is the one that was: the same process, whichever of its windows.
-fn same_app(before: Option<Owner>, now: Option<Owner>) -> bool {
-    matches!((before, now), (Some(before), Some(now)) if before.pid == now.pid)
-}
-
 /// Whether `fresh` is `known` but for SDR white levels (or no different at all): the same displays
 /// in the same places and modes.
 fn white_levels_apart(known: &[Display], fresh: &[Display]) -> bool {
@@ -447,7 +393,6 @@ fn left_hdr<'a>(managed: &[DisplayId], fresh: &'a [Display]) -> impl Iterator<It
 
 #[cfg(test)]
 mod tests {
-    use autogamma_core::{Hwnd, Pid};
     use autogamma_display::Rect;
 
     use super::*;
@@ -462,17 +407,6 @@ mod tests {
             hdr,
             sdr_white_nits: 203.0,
         }
-    }
-
-    #[test]
-    fn the_app_in_front_is_the_same_only_when_its_process_is() {
-        let owner = |window, pid| Some(Owner { window: Hwnd(window), pid: Pid(pid) });
-        assert!(same_app(owner(1, 100), owner(1, 100)), "a browser starting an HDR video");
-        assert!(same_app(owner(1, 100), owner(2, 100)), "another window of the same app");
-        assert!(!same_app(owner(1, 100), owner(3, 200)), "a game coming to the front");
-        assert!(!same_app(None, owner(1, 100)), "the first app to own the display");
-        assert!(!same_app(owner(1, 100), None));
-        assert!(!same_app(None, None));
     }
 
     #[test]

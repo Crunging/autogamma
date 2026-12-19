@@ -654,6 +654,12 @@ impl<D: RampDevice> GammaController<D> {
         failures
     }
 
+    /// Whether `display` shows `ramp` right now, within [`RAMP_MATCH_TOLERANCE`], whoever wrote
+    /// it. A display that cannot be read does not.
+    pub fn shows(&mut self, display: &Display, ramp: &GammaRamp) -> bool {
+        self.device.read(&display.gdi_name).is_ok_and(|shown| shown.matches(ramp, RAMP_MATCH_TOLERANCE))
+    }
+
     /// The ramp `id` is guarded with, once read-back has shown it there (or could not be read).
     /// `None` while a write of it that did not show is being retried: the display most likely
     /// still shows something else.
@@ -1110,6 +1116,28 @@ mod tests {
             assert!(ctl.device.on(&d1.gdi_name).is_identity());
             assert!(!ctl.owes_identity());
         }
+    }
+
+    #[test]
+    fn clears_what_a_run_killed_in_the_middle_of_a_fade_left() {
+        let (mut ctl, d1) = (controller(), display(1));
+        let halfway = GammaRamp::IDENTITY.blend(&correction(), 0.5);
+        ctl.device.hardware.insert(d1.gdi_name.clone(), halfway);
+        assert!(ctl.release_if_ours(&d1).unwrap());
+        assert!(ctl.device.on(&d1.gdi_name).is_identity());
+        assert!(!ctl.owes_identity());
+    }
+
+    #[test]
+    fn says_whether_a_display_shows_a_ramp_whoever_wrote_it() {
+        let (mut ctl, d1) = (controller(), display(1));
+        assert!(!ctl.shows(&d1, &correction()), "identity");
+        ctl.device.hardware.insert(d1.gdi_name.clone(), correction());
+        assert!(ctl.shows(&d1, &correction()), "written by an earlier run");
+        assert!(!ctl.shows(&d1, &theirs()));
+        ctl.device.unreadable = true;
+        assert!(!ctl.shows(&d1, &correction()), "a display that cannot be read");
+        assert_eq!(ctl.device.writes.len(), 0);
     }
 
     #[test]
