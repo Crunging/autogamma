@@ -18,13 +18,15 @@ use crate::live::LiveEnvironment;
 pub(super) struct FadeExperiment {
     /// Start fading at the first sign that a decision will change, not once it is made.
     early: bool,
+    /// Fade every change, also when another app has come to the front.
+    always: bool,
     /// The displays whose correction is fading toward a decision not yet made.
     leaning: Vec<DisplayId>,
 }
 
 impl FadeExperiment {
-    pub(super) const fn new(early: bool) -> Self {
-        Self { early, leaning: Vec::new() }
+    pub(super) const fn new(early: bool, always: bool) -> Self {
+        Self { early, always, leaning: Vec::new() }
     }
 }
 
@@ -163,7 +165,7 @@ impl App {
             .find(|a| a.display == *display)
             .and_then(|a| a.stable.as_ref())
             .and_then(|stable| stable.owner);
-        self.fade.is_some() && same_app(before, owner)
+        self.fade.as_ref().is_some_and(|fade| fade.always || same_app(before, owner))
     }
 
     /// The next step of every correction that is fading on or off.

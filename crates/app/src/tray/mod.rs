@@ -118,6 +118,9 @@ const FADE_ENV: &str = "AUTOGAMMA_FADE_MS";
 /// With [`FADE_ENV`]: set to `1` to start fading at the first sign that a decision will change, and
 /// back if it does not, instead of once the decision is made.
 const FADE_EARLY_ENV: &str = "AUTOGAMMA_FADE_EARLY";
+/// With [`FADE_ENV`]: set to `1` to fade every change a decision makes, also when another app has come
+/// to the front, to compare with fading only under the app that stays there.
+const FADE_ALWAYS_ENV: &str = "AUTOGAMMA_FADE_ALWAYS";
 /// The longest fade the experiment allows.
 const FADE_MAX: Duration = Duration::from_secs(2);
 
@@ -385,9 +388,15 @@ impl App {
         });
         let managed = config.managed_ids(&displays);
         let fade = fade_from_env();
-        let fade_early = !fade.is_zero() && std::env::var(FADE_EARLY_ENV).is_ok_and(|v| v.trim() == "1");
+        let set = |name| std::env::var(name).is_ok_and(|value| value.trim() == "1");
+        let (fade_early, fade_always) = (set(FADE_EARLY_ENV), set(FADE_ALWAYS_ENV));
         if !fade.is_zero() {
-            tracing::info!(?fade, early = fade_early, "experiment: corrections fade on and off");
+            tracing::info!(
+                ?fade,
+                early = fade_early,
+                always = fade_always,
+                "experiment: corrections fade on and off"
+            );
         }
         let mut corrector = Corrector::new(config.gamma.into());
         corrector.set_fade(fade);
@@ -426,7 +435,7 @@ impl App {
             outage: Outage::default(),
             modals: Modals::default(),
             leaving: false,
-            fade: (!fade.is_zero()).then(|| FadeExperiment::new(fade_early)),
+            fade: (!fade.is_zero()).then(|| FadeExperiment::new(fade_early, fade_always)),
             watch: Watch::default(),
             settings_due: None,
             settings_since: None,
