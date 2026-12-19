@@ -34,9 +34,11 @@ impl Corrector {
         self.gamma.set(display, ramp.as_ref())
     }
 
-    /// Re-asserts ramps something else overwrote (fullscreen games, driver resets, other tools).
-    pub fn verify_and_restore(&mut self) -> usize {
-        self.gamma.verify_and_restore(Instant::now())
+    /// Re-asserts ramps something else overwrote (fullscreen games, driver resets, other tools),
+    /// but not on a display `held` names. A correction that would not come off is retried on every
+    /// display, held or not.
+    pub fn verify_and_restore(&mut self, held: impl Fn(&DisplayId) -> bool) -> usize {
+        self.gamma.verify_and_restore_unless(Instant::now(), held)
     }
 
     /// Writes every correction again, for after a wake, an unlock or a display powering on, when

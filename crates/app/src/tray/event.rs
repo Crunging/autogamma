@@ -13,8 +13,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use super::menu::Command;
 use super::modal::FollowUp;
 use super::{
-    TIMER_DEADLINE, TIMER_DISPLAYS, TIMER_HEARTBEAT, WM_APP_ANOTHER_INSTANCE, WM_APP_FOCUS, WM_APP_LINK,
-    WM_APP_STATE, WM_APP_TRAY, WM_APP_WORK_DONE,
+    TIMER_DEADLINE, TIMER_DISPLAYS, TIMER_HEARTBEAT, TIMER_SETTINGS, TIMER_WATCH, WM_APP_ANOTHER_INSTANCE,
+    WM_APP_FOCUS, WM_APP_LINK, WM_APP_MONITORS, WM_APP_SETTINGS, WM_APP_STATE, WM_APP_TRAY, WM_APP_WORK_DONE,
 };
 use crate::win::size_u32;
 
@@ -37,9 +37,17 @@ pub(super) enum Event {
     WorkDone,
     /// A second copy was started, and left.
     AnotherInstance,
+    /// A monitor's stored settings changed: its SDR content brightness, most likely.
+    MonitorsChanged,
+    /// Something in the settings folder changed.
+    SettingsTouched,
+    /// The settings folder has been quiet since it last changed: whoever saved the file is done.
+    SettingsSaved,
     Heartbeat,
     /// A decision deadline passed.
     Deadline,
+    /// A close check of the displays is due (see [`super::watch`]).
+    CloseCheck,
     /// The displays have settled after display events.
     DisplaysSettled,
     /// Topology, resolution, HDR or SDR white level changed.
@@ -86,10 +94,14 @@ impl Event {
             WM_APP_LINK => Self::LinkChanged,
             WM_APP_WORK_DONE => Self::WorkDone,
             WM_APP_ANOTHER_INSTANCE => Self::AnotherInstance,
+            WM_APP_MONITORS => Self::MonitorsChanged,
+            WM_APP_SETTINGS => Self::SettingsTouched,
             WM_TIMER => match wparam.0 {
                 TIMER_HEARTBEAT => Self::Heartbeat,
                 TIMER_DEADLINE => Self::Deadline,
                 TIMER_DISPLAYS => Self::DisplaysSettled,
+                TIMER_WATCH => Self::CloseCheck,
+                TIMER_SETTINGS => Self::SettingsSaved,
                 _ => return None,
             },
             WM_DISPLAYCHANGE | WM_SETTINGCHANGE => Self::DisplaysChanged,
@@ -111,6 +123,32 @@ impl Event {
             _ => return None,
         };
         Some(event)
+    }
+
+    /// What the logs call this event as the cause of a change: which of them the app acts on, and
+    /// above all whether the heartbeat was the first to find something a notice should have brought.
+    pub(super) const fn cause(&self) -> &'static str {
+        match self {
+            Self::IconClicked => "icon",
+            Self::StateChanged => "state",
+            Self::FocusChanged => "focus",
+            Self::LinkChanged => "link",
+            Self::WorkDone => "work",
+            Self::AnotherInstance => "instance",
+            Self::MonitorsChanged => "monitors",
+            Self::SettingsTouched | Self::SettingsSaved => "settings",
+            Self::Heartbeat => "heartbeat",
+            Self::Deadline => "deadline",
+            Self::CloseCheck => "watch",
+            Self::DisplaysSettled | Self::DisplaysChanged => "displays",
+            Self::Resumed => "resume",
+            Self::DisplayPower(_) => "power",
+            Self::Unlocked => "unlock",
+            Self::Close | Self::EndSession => "leaving",
+            Self::TaskbarCreated => "taskbar",
+            Self::MenuClosed(_) => "menu",
+            Self::DialogClosed(_) => "dialog",
+        }
     }
 }
 
@@ -180,6 +218,8 @@ mod tests {
         assert_eq!(event(WM_TIMER, TIMER_HEARTBEAT, 0), Some(Event::Heartbeat));
         assert_eq!(event(WM_TIMER, TIMER_DEADLINE, 0), Some(Event::Deadline));
         assert_eq!(event(WM_TIMER, TIMER_DISPLAYS, 0), Some(Event::DisplaysSettled));
+        assert_eq!(event(WM_TIMER, TIMER_WATCH, 0), Some(Event::CloseCheck));
+        assert_eq!(event(WM_TIMER, TIMER_SETTINGS, 0), Some(Event::SettingsSaved));
         assert_eq!(event(WM_TIMER, 99, 0), None);
     }
 
@@ -210,6 +250,12 @@ mod tests {
         let lparam = area.as_ptr().expose_provenance().cast_signed();
         assert_eq!(event(WM_SETTINGCHANGE, 0, lparam), Some(Event::DisplaysChanged));
         assert_eq!(event(WM_DISPLAYCHANGE, 32, 0x0438_0780), Some(Event::DisplaysChanged));
+    }
+
+    #[test]
+    fn notices_from_the_watching_thread() {
+        assert_eq!(event(WM_APP_MONITORS, 0, 0), Some(Event::MonitorsChanged));
+        assert_eq!(event(WM_APP_SETTINGS, 0, 0), Some(Event::SettingsTouched));
     }
 
     #[test]

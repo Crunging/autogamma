@@ -131,7 +131,7 @@ impl Probe {
             if due(last_guard, RAMP_GUARD)
                 && let Some(corrector) = &mut self.corrector
             {
-                let restored = corrector.verify_and_restore();
+                let restored = corrector.verify_and_restore(|_| false);
                 if restored > 0 {
                     println!("{}  re-applied {restored} ramp(s) something else overwrote", local_time());
                 }
