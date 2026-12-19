@@ -80,9 +80,9 @@ impl GammaRamp {
 
     /// Whether this is, within `tolerance` counts, a ramp [`GammaRamp::hdr_correction`] builds for
     /// either target at any SDR white level Windows allows: a correction of ours, even one an
-    /// earlier run wrote at a white level since changed. Pass
-    /// [`RAMP_MATCH_TOLERANCE`]: white levels are tried on a grid, which uses up to 70 counts of
-    /// it, and a correction is thousands of counts from identity or a calibration curve.
+    /// earlier run wrote at a white level since changed. Pass [`RAMP_MATCH_TOLERANCE`]: white
+    /// levels are tried on a grid, which uses up to 70 counts of it, and a correction is thousands
+    /// of counts from identity or a calibration curve.
     ///
     /// This builds up to 85 corrections (about 10 ms), so it is for a one-off check, not for
     /// every read-back.

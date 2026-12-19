@@ -78,7 +78,7 @@ fn transfer_functions_match_bit_for_bit() {
             ("pq_inverse_eotf", &[x]) => transfer::pq_inverse_eotf(x),
             ("srgb_oetf", &[x]) => transfer::srgb_oetf(x),
             ("sanitize_sdr_white", &[x]) => sanitize_sdr_white(x),
-            // Gloam functions the correction does not need here: the LUT records cover the result.
+            // Gloam functions this port does without: the `lut` records check what they fed into.
             ("srgb_eotf" | "srgb_inverse_eotf", _) => continue,
             _ => panic!("unknown transfer function record {fields:?}"),
         };

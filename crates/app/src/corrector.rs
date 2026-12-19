@@ -55,6 +55,7 @@ impl Fade {
 impl Corrector {
     #[must_use]
     pub fn new(target: GammaTarget) -> Self {
+        tracing::debug!(%target, "gamma corrector ready");
         Self { gamma: GammaController::new(), target, fades: Vec::new(), asked: HashMap::new() }
     }
 }
