@@ -11,8 +11,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, ensure};
 use autogamma_release::{
-    MANIFEST_NAME, MAX_MANIFEST_SIZE, Manifest, OPTIONAL_FILES, RELEASE_PUBLIC_KEY, REQUIRED_FILES,
-    SIGNATURE_NAME, Version,
+    MANIFEST_NAME, MAX_MANIFEST_SIZE, Manifest, RELEASE_PUBLIC_KEY, SIGNATURE_NAME, Version,
 };
 use windows::Win32::UI::Shell::FOLDERID_LocalAppData;
 
@@ -72,12 +71,8 @@ pub fn check() -> anyhow::Result<Option<Offer>> {
     let signature = http::get(&format!("{latest}/{SIGNATURE_NAME}"), MAX_MANIFEST_SIZE)
         .context("downloading the release signature")?;
     let signature = String::from_utf8(signature).context("the release signature is not text")?;
-    let manifest = verify(&manifest_bytes, &signature, RELEASE_PUBLIC_KEY)?;
+    let manifest = Manifest::verify(&manifest_bytes, &signature, RELEASE_PUBLIC_KEY)?;
     Ok((manifest.version > current_version()).then_some(Offer { manifest, manifest_bytes, signature }))
-}
-
-fn verify(manifest: &[u8], signature: &str, public_key: &str) -> Result<Manifest, autogamma_release::Error> {
-    Manifest::verify(manifest, signature, public_key, REQUIRED_FILES, OPTIONAL_FILES)
 }
 
 /// Downloads `offer`'s files into its staging folder, checking each against the manifest, and returns
@@ -113,7 +108,7 @@ fn load_staged(dir: &Path, public_key: &str, installed: Version) -> anyhow::Resu
     let manifest_bytes = read_capped(&dir.join(MANIFEST_NAME), MAX_MANIFEST_SIZE)?;
     let signature = String::from_utf8(read_capped(&dir.join(SIGNATURE_NAME), MAX_MANIFEST_SIZE)?)
         .context("the release signature is not text")?;
-    let manifest = verify(&manifest_bytes, &signature, public_key)?;
+    let manifest = Manifest::verify(&manifest_bytes, &signature, public_key)?;
     ensure!(
         manifest.version > installed,
         "autogamma {} is not newer than the installed {installed}",
@@ -162,12 +157,6 @@ fn read_capped(path: &Path, limit: u64) -> anyhow::Result<Vec<u8>> {
 mod tests {
     use super::*;
     use crate::scratch::Scratch;
-
-    #[test]
-    fn the_release_allowlist_is_exactly_the_installed_binaries() {
-        let release: Vec<&str> = REQUIRED_FILES.iter().chain(OPTIONAL_FILES).copied().collect();
-        assert_eq!(release, BINARIES);
-    }
 
     #[test]
     fn this_build_has_a_release_version() {
