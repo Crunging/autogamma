@@ -474,11 +474,13 @@ mod tests {
         (0..1024_u16).map(|i| curve(f64::from(i) / 1023.0)).collect()
     }
 
-    /// What a driver that keeps `bits` bits per entry reads `ramp` back as.
-    fn kept_bits(mut ramp: GammaRamp, bits: u32) -> GammaRamp {
-        let mask = u16::MAX << (16 - bits);
+    /// What a driver that keeps `bits` bits per entry reads `ramp` back as, cutting the rest off
+    /// or (`round`) rounding to the nearest.
+    fn kept_bits(mut ramp: GammaRamp, bits: u32, round: bool) -> GammaRamp {
+        let step = 1_u32 << (16 - bits);
         for word in ramp.red.iter_mut().chain(&mut ramp.green).chain(&mut ramp.blue) {
-            *word &= mask;
+            let kept = (u32::from(*word) + if round { step / 2 } else { 0 }) / step * step;
+            *word = u16::try_from(kept).unwrap_or(u16::MAX - (u16::MAX % u16::try_from(step).unwrap_or(1)));
         }
         ramp
     }
@@ -494,19 +496,22 @@ mod tests {
 
     #[test]
     fn a_step_of_a_fade_shows_its_correction_in_part() {
-        // Read back as written, and through drivers that keep 10 and 8 bits per entry: a step is
-        // told from identity once it is four times as deep as what the driver drops.
+        // Read back as written, and through drivers that keep 10 and 8 bits per entry, cutting
+        // the rest off or rounding: a step is told from identity once it is four times as deep as
+        // what the driver drops.
         let drivers = [(16, FAINTEST_PART), (10, 4 * 64), (8, 4 * 256)];
         for whole in corrections() {
             for step in 1..=100 {
                 let part = GammaRamp::IDENTITY.blend(&whole, f64::from(step) / 100.0);
                 let depth = part.max_abs_diff(&GammaRamp::IDENTITY);
                 for (bits, deep_enough) in drivers {
-                    let read = kept_bits(part.clone(), bits);
-                    assert!(
-                        depth < deep_enough || whole.shows_in_part(&read, RAMP_MATCH_TOLERANCE),
-                        "step {step} of 100, {depth} counts deep, read back at {bits} bits"
-                    );
+                    for round in [false, true] {
+                        let read = kept_bits(part.clone(), bits, round);
+                        assert!(
+                            depth < deep_enough || whole.shows_in_part(&read, RAMP_MATCH_TOLERANCE),
+                            "step {step} of 100, {depth} counts deep, at {bits} bits, rounded: {round}"
+                        );
+                    }
                 }
             }
         }
@@ -516,8 +521,10 @@ mod tests {
     fn identity_is_no_part_of_a_correction_however_a_driver_rounds_it() {
         for whole in corrections() {
             for bits in [8, 9, 10, 12, 16] {
-                let read = kept_bits(GammaRamp::IDENTITY, bits);
-                assert!(!whole.shows_in_part(&read, RAMP_MATCH_TOLERANCE), "{bits} bits");
+                for round in [false, true] {
+                    let read = kept_bits(GammaRamp::IDENTITY, bits, round);
+                    assert!(!whole.shows_in_part(&read, RAMP_MATCH_TOLERANCE), "{bits} bits, {round}");
+                }
             }
             // Nor is the last trace of a fade: under one step of a 10-bit ramp.
             let trace = GammaRamp::IDENTITY.blend(&whole, 0.005);

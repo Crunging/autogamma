@@ -24,10 +24,13 @@
 //! dropped, or one an earlier run left), is retried, so a correction never outlives the decision
 //! to drop it. That holds part of the way through a fade as well: each step is written with the
 //! correction it is a step of ([`GammaController::pass`]), so a step left showing by a fade that
-//! was cut short is known for ours ([`GammaRamp::shows_in_part`]). A read-back that fails is
-//! retried as well where a ramp of ours may be showing, until no check has been able to read the
-//! display for `TRANSFORM_SPAN` (ten seconds): such a display will never confirm anything, and
-//! identity has been written at every check by then.
+//! was cut short is known for ours ([`GammaRamp::shows_in_part`]). A step so late that it is as
+//! near identity as a driver's rounding of identity is kept at for `TRANSFORM_SPAN` (ten seconds)
+//! and no longer: a display that drops writes takes them again well within that, and what still
+//! shows then is how this display shows identity. A read-back that fails is retried as well where
+//! a ramp of ours may be showing, until no check has been able to read the display for
+//! `TRANSFORM_SPAN`: such a display will never confirm anything, and identity has been written at
+//! every check by then.
 //! Otherwise only a new ramp or the display going away ends a release. A display whose new ramp
 //! could not be written may still hold an older one of ours, so shutdown owes it identity as well.
 
@@ -88,12 +91,16 @@ pub struct GammaController<D = GdiRamps> {
 struct Owed {
     /// Where identity goes. It follows the display when the topology renames it.
     gdi_name: String,
-    /// The ramp of ours it may show all or part of, if known: the one it was guarded with, the
-    /// correction that one was a step of while fading, or a correction read-back has shown there
-    /// since. Comparing a read-back with it is cheap. Telling whether any other ramp is a
-    /// correction ([`GammaRamp::is_hdr_correction`]) is not, so a release makes that test only on
-    /// a ramp it has not matched before, and remembers a match here.
+    /// The ramp of ours it may show, if known: the one it was guarded with, or a correction
+    /// read-back has shown there since. Comparing a read-back with it is cheap. Telling whether
+    /// any other ramp is a correction ([`GammaRamp::is_hdr_correction`]) is not, so a release
+    /// makes that test only on a ramp it has not matched before, and remembers a match here.
     ours: Option<GammaRamp>,
+    /// The ramp `ours` was a step of, where a fade was passing through: the display may show
+    /// another step of it. Without one, `ours` is the whole ramp.
+    whole: Option<GammaRamp>,
+    /// When a check first found a step within tolerance of identity, if every check since has.
+    faint_since: Option<Instant>,
     /// When a check first failed to read the display back, if every check since has failed too.
     unread_since: Option<Instant>,
 }
@@ -167,7 +174,7 @@ impl Guard {
     /// What the display is owed once it is no longer guarded: identity, and until then a check
     /// for the ramp it may still show all or part of.
     fn into_owed(self) -> Owed {
-        Owed::new(self.gdi_name, Some(self.whole.unwrap_or(self.ramp)))
+        Owed { whole: self.whole, ..Owed::new(self.gdi_name, Some(self.ramp)) }
     }
 
     /// Whether a retry is waiting out its backoff at `now`.
@@ -260,7 +267,7 @@ fn write_checked<D: RampDevice>(
 
 impl Owed {
     const fn new(gdi_name: String, ours: Option<GammaRamp>) -> Self {
-        Self { gdi_name, ours, unread_since: None }
+        Self { gdi_name, ours, whole: None, faint_since: None, unread_since: None }
     }
 
     /// Writes identity and reads it back. `Ok` once no correction of ours shows: read-back shows
@@ -269,7 +276,8 @@ impl Owed {
     /// the one that was fading (the write was dropped: [`RampError::Ignored`]), or read-back
     /// failed while a ramp of ours may be showing ([`RampError::Read`]). A check passes `now`, and
     /// once no check has read the display for [`TRANSFORM_SPAN`], a failed read-back no longer
-    /// keeps the release owed.
+    /// keeps the release owed. Nor does a step within tolerance of identity once checks have
+    /// found one for that long.
     fn restore<D: RampDevice>(
         &mut self,
         device: &mut D,
@@ -282,22 +290,38 @@ impl Owed {
             Err(error) => return self.unread(id, error, now),
         };
         self.unread_since = None;
-        // A fade that was cut short leaves one of its steps. That is tested for first: a late step
-        // is as near identity as a driver's rounding of identity is.
-        let step = self.ours.as_ref().is_some_and(|ours| ours.shows_in_part(&after, RAMP_MATCH_TOLERANCE));
-        if !step {
-            if after.matches(&GammaRamp::IDENTITY, RAMP_MATCH_TOLERANCE) {
+        // A fade that was cut short leaves one of its steps: of the ramp that was fading, or of
+        // the one last written, whose fade on may not have landed either.
+        let whole = self.whole.as_ref().or(self.ours.as_ref());
+        let step = whole.is_some_and(|whole| whole.shows_in_part(&after, RAMP_MATCH_TOLERANCE));
+        if after.matches(&GammaRamp::IDENTITY, RAMP_MATCH_TOLERANCE) {
+            // A late step is this near identity, and so may identity be as this driver shows it.
+            return if step && self.faint_step_is_owed(now) {
+                Err(RampError::Ignored(self.gdi_name.clone()))
+            } else {
+                Ok(())
+            };
+        }
+        self.faint_since = None;
+        if !step && !self.ours.as_ref().is_some_and(|ours| after.matches(ours, RAMP_MATCH_TOLERANCE)) {
+            if !after.is_hdr_correction(RAMP_MATCH_TOLERANCE) {
+                debug!(display = %id, ramp = ?after, "gamma ramp after identity is not a correction of ours; done");
                 return Ok(());
             }
-            if !self.ours.as_ref().is_some_and(|ours| after.matches(ours, RAMP_MATCH_TOLERANCE)) {
-                if !after.is_hdr_correction(RAMP_MATCH_TOLERANCE) {
-                    debug!(display = %id, ramp = ?after, "gamma ramp after identity is not a correction of ours; done");
-                    return Ok(());
-                }
-                self.ours = Some(after);
-            }
+            self.ours = Some(after);
         }
         Err(RampError::Ignored(self.gdi_name.clone()))
+    }
+
+    /// Whether a step within tolerance of identity still keeps the release owed: until checks
+    /// have found one for [`TRANSFORM_SPAN`]. A display that drops writes takes them again well
+    /// within that. What reads back the same after that long of identity writes is how this
+    /// display shows identity, or another program's ramp, and neither is ours to keep writing
+    /// over. Without `now` there is no telling how long it has been, so it is owed.
+    fn faint_step_is_owed(&mut self, now: Option<Instant>) -> bool {
+        let Some(now) = now else { return true };
+        let since = *self.faint_since.get_or_insert(now);
+        now.saturating_duration_since(since) < TRANSFORM_SPAN
     }
 
     /// Decides a release whose read-back failed with `error`: still owed while a ramp of ours may
@@ -1266,16 +1290,57 @@ mod tests {
 
     #[test]
     fn a_fade_step_is_still_owed_on_a_driver_that_rounds() {
-        let (mut ctl, d1) = (controller(), display(1));
-        ctl.device.transform = Some(kept_bits::<8>);
-        ctl.set(&d1, Some(&correction())).unwrap();
-        ctl.pass(&d1, &step(0.5), &correction()).unwrap();
-        ctl.device.ignore_writes = 1;
-        assert!(matches!(ctl.set(&d1, None), Err(RampError::Ignored(_))));
+        // Nothing reads back as written, so a shallow step is not told from identity by its shape.
+        // The step last asked for is known as it was written, an earlier and deeper one by shape.
+        for (shown, dropped) in [(0.2, None), (0.5, Some(0.3))] {
+            let (mut ctl, d1) = (controller(), display(1));
+            ctl.device.transform = Some(kept_bits::<8>);
+            ctl.set(&d1, Some(&correction())).unwrap();
+            ctl.pass(&d1, &step(shown), &correction()).unwrap();
+            if let Some(dropped) = dropped {
+                ctl.device.ignore_writes = 1;
+                ctl.pass(&d1, &step(dropped), &correction()).unwrap();
+            }
+            ctl.device.ignore_writes = 1;
+            assert!(matches!(ctl.set(&d1, None), Err(RampError::Ignored(_))), "{shown}");
 
+            ctl.verify_and_restore(at(0));
+            assert_eq!(ctl.device.on(&d1.gdi_name), &kept_bits::<8>(&GammaRamp::IDENTITY));
+            assert!(!ctl.owes_identity(), "identity as the driver rounds it");
+        }
+    }
+
+    /// A driver that shows every ramp a little darker in the shadows: identity comes out as a
+    /// late step of a fade of [`correction`] would.
+    fn darker_shadows(ramp: &GammaRamp) -> GammaRamp {
+        let (trace, mut shown) = (step(0.05), ramp.clone());
+        for (shown, trace) in
+            [(&mut shown.red, &trace.red), (&mut shown.green, &trace.green), (&mut shown.blue, &trace.blue)]
+        {
+            for ((word, &trace), &identity) in shown.iter_mut().zip(trace).zip(&GammaRamp::IDENTITY.red) {
+                *word = word.saturating_sub(identity.saturating_sub(trace));
+            }
+        }
+        shown
+    }
+
+    #[test]
+    fn identity_that_reads_back_like_a_late_step_ends_a_release_after_a_while() {
+        let (mut ctl, d1) = (controller(), display(1));
+        ctl.device.transform = Some(darker_shadows);
+        ctl.set(&d1, Some(&correction())).unwrap();
+        assert!(correction().shows_in_part(&darker_shadows(&GammaRamp::IDENTITY), RAMP_MATCH_TOLERANCE));
+        // For a while it is taken for a step the display has yet to let go of.
+        assert!(matches!(ctl.set(&d1, None), Err(RampError::Ignored(_))));
         ctl.verify_and_restore(at(0));
-        assert_eq!(ctl.device.on(&d1.gdi_name), &kept_bits::<8>(&GammaRamp::IDENTITY));
-        assert!(!ctl.owes_identity(), "identity as the driver rounds it");
+        ctl.verify_and_restore(at(9));
+        assert!(ctl.is_releasing(&d1.id));
+        // Then for how this display shows identity.
+        ctl.verify_and_restore(at(10));
+        assert!(!ctl.owes_identity());
+        let writes = ctl.device.writes.len();
+        ctl.verify_and_restore(at(11));
+        assert_eq!(ctl.device.writes.len(), writes, "nothing more is written");
     }
 
     #[test]
