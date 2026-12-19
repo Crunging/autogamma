@@ -2,7 +2,7 @@
 
 use autogamma_core::PresentationMode;
 use autogamma_core::policy::{Correction, Reason};
-use autogamma_display::DisplayId;
+use autogamma_display::{Display, DisplayId};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS, DeleteObject,
     HBITMAP,
@@ -100,8 +100,8 @@ impl App {
         if self.config.paused {
             lines.push("Paused: no corrections".into());
         }
-        if self.managed.is_empty() {
-            lines.push("No HDR displays: nothing to correct".into());
+        if let Some(line) = unmanaged_line(&self.displays, &self.managed) {
+            lines.push(line.into());
         }
         for a in &self.assessments {
             let name = self
@@ -202,6 +202,20 @@ impl App {
     }
 }
 
+/// The status line for when no display is managed, if none is. With none managed, every display in HDR
+/// is one the settings exclude (see [`crate::config::Config::managed_ids`]), and the line says so:
+/// "No HDR displays" would send the user looking for a fault in Windows' HDR settings.
+fn unmanaged_line(displays: &[Display], managed: &[DisplayId]) -> Option<&'static str> {
+    if !managed.is_empty() {
+        return None;
+    }
+    Some(match displays.iter().filter(|d| d.hdr).count() {
+        0 => "No HDR displays: nothing to correct",
+        1 => "HDR display excluded: nothing to correct",
+        _ => "All HDR displays excluded: nothing to correct",
+    })
+}
+
 fn icon_size() -> u32 {
     // SAFETY: no preconditions.
     let dpi = unsafe { GetDpiForSystem() };
@@ -266,6 +280,28 @@ mod tests {
     fn creates_a_real_icon() {
         let icon = create_icon(IconSpec { glyph: Glyph::Idle, alert: true }, 32).unwrap();
         assert!(!icon.is_invalid());
+    }
+
+    #[test]
+    fn excluded_hdr_displays_are_not_called_missing() {
+        let display = |name: &str, hdr: bool| Display {
+            id: DisplayId(format!(r"\\?\DISPLAY#{name}")),
+            gdi_name: format!(r"\\.\{name}"),
+            friendly_name: name.to_owned(),
+            hmonitor: 1,
+            rect: autogamma_display::Rect::default(),
+            hdr,
+            sdr_white_nits: 203.0,
+        };
+        let (hdr, other, sdr) = (display("A", true), display("B", true), display("C", false));
+        assert_eq!(unmanaged_line(&[], &[]), Some("No HDR displays: nothing to correct"));
+        let none = [sdr.clone()];
+        assert_eq!(unmanaged_line(&none, &[]), Some("No HDR displays: nothing to correct"));
+        let one = [hdr.clone(), sdr.clone()];
+        assert_eq!(unmanaged_line(&one, &[]), Some("HDR display excluded: nothing to correct"));
+        let both = [hdr.clone(), other, sdr];
+        assert_eq!(unmanaged_line(&both, &[]), Some("All HDR displays excluded: nothing to correct"));
+        assert_eq!(unmanaged_line(&both, &[hdr.id]), None, "one is managed");
     }
 
     #[test]
