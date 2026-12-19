@@ -252,7 +252,7 @@ mod tests {
 
     use autogamma_core::policy::Reason;
     use autogamma_core::protocol::ServerMessage;
-    use autogamma_core::video::{VideoDecoded, VideoDepth};
+    use autogamma_core::video::VideoDecoded;
     use autogamma_core::{
         ColorSpace, Format, Hwnd, Observation, Stamped, SwapChainDesc, SwapChainKey, arbiter::Owner as O,
     };
@@ -718,10 +718,7 @@ mod tests {
     /// The chat app's GPU process decoding P010 from 0.1 s before its page turns scRGB, then twice a second.
     fn chat_decodes_hdr_video(rig: &mut Rig) {
         for t in [0.9, 1.4, 1.9, 2.4] {
-            rig.video.decoded(
-                &rig.state,
-                VideoDecoded { time: at(t), pid: CHAT_GPU, depth: VideoDepth::PossiblyHdr },
-            );
+            rig.video.decoded(&rig.state, VideoDecoded { time: at(t), pid: CHAT_GPU });
         }
     }
 
@@ -759,7 +756,7 @@ mod tests {
         let mut replica = Replica::new();
         replica.apply(snapshot.clone(), |_| None);
         for t in [0.0, 0.5, 1.0] {
-            let report = VideoDecoded { time: at(t), pid: CHAT_GPU, depth: VideoDepth::PossiblyHdr };
+            let report = VideoDecoded { time: at(t), pid: CHAT_GPU };
             replica.apply(ServerMessage::Video(report), |_| None);
         }
         rig.video = replica.video().clone();

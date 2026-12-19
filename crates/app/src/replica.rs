@@ -32,7 +32,7 @@ impl Replica {
     /// Applies one message. Returns whether decisions may have changed (worth a tick).
     pub fn apply(&mut self, message: ServerMessage, owner_of: impl Fn(Hwnd) -> Option<Pid>) -> bool {
         match message {
-            ServerMessage::Hello { .. } | ServerMessage::Health(_) => false,
+            ServerMessage::Hello { .. } | ServerMessage::Health => false,
             ServerMessage::Snapshot(state) => {
                 self.video.carry_over(&self.state, &state);
                 self.state = *state;
@@ -136,7 +136,7 @@ pub const PRUNE_INTERVAL: Duration = Duration::from_secs(5);
 #[cfg(test)]
 mod tests {
     use autogamma_core::compact::Compactor;
-    use autogamma_core::video::{VideoDecoded, VideoDepth};
+    use autogamma_core::video::VideoDecoded;
     use autogamma_core::{ColorSpace, Format, Stamped, SurfaceLuid, SwapChainDesc, SwapChainKey};
 
     use super::*;
@@ -211,15 +211,13 @@ mod tests {
             T,
             Observation::SwapChainCreated { key, desc, rundown: false },
         ));
-        let decoded = |secs, depth| {
-            ServerMessage::Video(VideoDecoded { time: T + Duration::from_secs(secs), pid: Pid(20), depth })
-        };
+        let decoded =
+            |secs| ServerMessage::Video(VideoDecoded { time: T + Duration::from_secs(secs), pid: Pid(20) });
         let mut replica = Replica::new();
         replica.apply(ServerMessage::Snapshot(Box::default()), |_| None);
         replica.apply(page, |_| None);
-        assert!(!replica.apply(decoded(1, VideoDepth::EightBit), |_| None), "8-bit video is not HDR");
-        assert!(replica.apply(decoded(1, VideoDepth::PossiblyHdr), |_| None));
-        assert!(!replica.apply(decoded(2, VideoDepth::PossiblyHdr), |_| None), "already showing it");
+        assert!(replica.apply(decoded(1), |_| None));
+        assert!(!replica.apply(decoded(2), |_| None), "already showing it");
         let later = T + Duration::from_secs(600);
         assert!(replica.video().shows_hdr_video(Pid(20), later), "paused, the page still there");
         replica.prune(later, |_| true);
@@ -253,7 +251,7 @@ mod tests {
         let other = SwapChainKey::new(21, 0xB);
         replica.apply(event(Observation::SwapChainCreated { key: other, desc, rundown: false }), |_| None);
         replica.apply(event(Observation::ProcessExited { pid: Pid(20) }), |_| None);
-        replica.apply(event(Observation::ProcessStarted { pid: Pid(22), parent: Pid(21) }), |_| None);
+        replica.apply(event(Observation::ProcessStarted { pid: Pid(22) }), |_| None);
         assert_eq!(replica.process_changes(), 5);
         replica.apply(event(Observation::SwapChainDestroyed { key: other }), |_| None);
         assert_eq!(replica.process_changes(), 5);

@@ -371,7 +371,7 @@ mod tests {
 
     use super::*;
     use crate::PresentationMode::{AutoHdr, BrowserHdr, Hdr10, ScRgb, Sdr, Unknown, WideColor};
-    use crate::video::{VideoDecoded, VideoDepth};
+    use crate::video::VideoDecoded;
     use crate::{ColorSpace, Observation, Stamped, SurfaceLuid, SwapChainDesc, SwapChainKey};
 
     const T0: MonoTime = MonoTime::from_ticks(1_000_000_000);
@@ -435,17 +435,17 @@ mod tests {
             self
         }
 
-        /// The service reports `pid` decoding video of `depth` at `t`.
-        fn decoded(&mut self, pid: u32, depth: VideoDepth, t: MonoTime) -> &mut Self {
-            self.video.decoded(&self.state, VideoDecoded { time: t, pid: Pid(pid), depth });
+        /// The service reports `pid` decoding a frame that may be HDR at `t`.
+        fn decoded(&mut self, pid: u32, t: MonoTime) -> &mut Self {
+            self.video.decoded(&self.state, VideoDecoded { time: t, pid: Pid(pid) });
             self
         }
 
         /// Reports every half second from `from` to `to`, as the service sends them while video plays.
-        fn decoding(&mut self, pid: u32, depth: VideoDepth, from: f64, to: f64) -> &mut Self {
+        fn decoding(&mut self, pid: u32, from: f64, to: f64) -> &mut Self {
             let mut t = from;
             while t <= to {
-                self.decoded(pid, depth, at(t));
+                self.decoded(pid, at(t));
                 t += 0.5;
             }
             self
@@ -474,14 +474,8 @@ mod tests {
             (width, height): (u32, u32),
             t: MonoTime,
         ) -> &mut Self {
-            let desc = SwapChainDesc {
-                hwnd: (hwnd != 0).then_some(Hwnd(hwnd)),
-                format,
-                width,
-                height,
-                swap_effect: 4,
-                flags: 0,
-            };
+            let desc =
+                SwapChainDesc { hwnd: (hwnd != 0).then_some(Hwnd(hwnd)), format, width, height, flags: 0 };
             self.at(t, Observation::SwapChainCreated { key: SwapChainKey::new(pid, ptr), desc, rundown })
         }
 
@@ -494,14 +488,8 @@ mod tests {
             (width, height): (u32, u32),
             t: MonoTime,
         ) -> &mut Self {
-            let desc = SwapChainDesc {
-                hwnd: None,
-                format,
-                width,
-                height,
-                swap_effect: 4,
-                flags: SwapChainDesc::FULLSCREEN_VIDEO,
-            };
+            let desc =
+                SwapChainDesc { hwnd: None, format, width, height, flags: SwapChainDesc::FULLSCREEN_VIDEO };
             self.at(
                 t,
                 Observation::SwapChainCreated { key: SwapChainKey::new(pid, ptr), desc, rundown: false },
@@ -600,7 +588,7 @@ mod tests {
         let v = w.resolve(0x100, 10, T0);
         assert_eq!(v.mode, WideColor, "Chromium's FP16 output, with no HDR video: wide-gamut SDR");
         assert!(matches!(v.evidence, Evidence::Dxgi { matched_by: MatchedBy::ChildProcess, .. }));
-        w.decoded(20, VideoDepth::PossiblyHdr, T0);
+        w.decoded(20, T0);
         assert_eq!(w.resolve(0x100, 10, T0).mode, BrowserHdr);
     }
 
@@ -645,7 +633,7 @@ mod tests {
         w.create_sized(20, 0xA, R10G10B10A2, false, 0, (1672, 1031), T0).color_space(20, 0xA, 12, T0);
         w.present(20, 0xA, T0);
         assert_eq!(w.resolve(0x100, 10, T0).mode, WideColor);
-        w.decoded(20, VideoDepth::PossiblyHdr, T0);
+        w.decoded(20, T0);
         assert_eq!(w.resolve(0x100, 10, T0).mode, BrowserHdr);
     }
 
@@ -777,7 +765,7 @@ mod tests {
         w.create_sized(20, 0xB, B8G8R8A8, false, 0, (1720, 1440), T0).present(20, 0xB, at(5.0));
         let v = w.resolve(0x100, 10, at(5.0));
         assert_eq!(v.mode, WideColor, "{v}");
-        w.decoded(20, VideoDepth::PossiblyHdr, at(5.0));
+        w.decoded(20, at(5.0));
         assert_eq!(w.resolve(0x100, 10, at(5.0)).mode, BrowserHdr);
     }
 
@@ -898,14 +886,14 @@ mod tests {
     #[test]
     fn a_store_trailer_in_a_seventh_of_steams_window_leaves_the_page_in_charge() {
         // Steam's client, as recorded: its store pages are Chromium, drawn by its GPU process, in a
-        // 1930x1187 window, with 8-bit video decoding. RTX Video HDR made a 780x438 trailer HDR10: 15% of
-        // the window. The page was SDR then, and FP16 for wide color a second before.
+        // 1930x1187 window, with 8-bit video decoding (which the service does not report). RTX Video HDR
+        // made a 780x438 trailer HDR10: 15% of the window. The page was SDR then, and FP16 for wide color
+        // a second before.
         for (format, color_space, page) in [(B8G8R8A8, 0, Sdr), (FP16, 1, WideColor)] {
             let mut w = World::new();
             w.desktop.children.insert(Pid(10), vec![Pid(20)]);
             w.desktop.client_sizes.insert(Hwnd(0x100), (1930, 1187));
             w.create_sized(20, 1, format, false, 0, (1930, 1187), T0).color_space(20, 1, color_space, T0);
-            w.decoding(20, VideoDepth::EightBit, 0.0, 1.5);
             w.create_video(20, 2, R10G10B10A2, (780, 438), at(1.0)).color_space(20, 2, 12, at(1.0));
             w.present(20, 1, at(1.0)).present(20, 2, at(1.0)).present(20, 2, at(1.5));
             let v = w.resolve(0x100, 10, at(1.5));
@@ -1013,7 +1001,6 @@ mod tests {
                 format: R10G10B10A2,
                 width: 640,
                 height: 360,
-                swap_effect: 4,
                 flags: SwapChainDesc::FULLSCREEN_VIDEO,
             };
             let key = SwapChainKey::new(10, 2);
@@ -1090,10 +1077,10 @@ mod tests {
     fn brave_playing_hdr_video() -> World {
         let mut w = brave_window();
         w.create_sized(20, 1, B8G8R8A8, false, 0, (3440, 1438), T0).present(20, 1, T0);
-        w.decoding(20, VideoDepth::PossiblyHdr, 10.0, 10.5);
+        w.decoding(20, 10.0, 10.5);
         w.at(at(10.9), Observation::SwapChainDestroyed { key: SwapChainKey::new(20, 1) });
         w.create_sized(20, 2, FP16, false, 0, (3440, 1438), at(10.9)).present(20, 2, at(10.9));
-        w.decoding(20, VideoDepth::PossiblyHdr, 11.0, 20.0).present(20, 2, at(20.0));
+        w.decoding(20, 11.0, 20.0).present(20, 2, at(20.0));
         w
     }
 
@@ -1128,7 +1115,7 @@ mod tests {
     #[test]
     fn sdr_video_on_a_wide_gamut_page_is_wide_color() {
         // An 8-bit (NV12) video playing on a page that is in scRGB for a P3 photo, its video swapchain
-        // too small to speak for the window.
+        // too small to speak for the window. The service does not report 8-bit decoding.
         let mut w = brave_window();
         w.create_sized(20, 1, FP16, false, 0, (3440, 1438), T0).present(20, 1, at(10.0));
         w.create_video(20, 2, Format::NV12, (400, 225), T0).color_space(20, 2, 8, T0).present(
@@ -1136,7 +1123,6 @@ mod tests {
             2,
             at(10.0),
         );
-        w.decoding(20, VideoDepth::EightBit, 0.0, 10.0);
         assert_eq!(w.resolve(0x100, 10, at(10.0)).mode, WideColor);
     }
 

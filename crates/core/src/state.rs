@@ -379,8 +379,7 @@ mod tests {
     }
 
     fn created(format: Format, rundown: bool) -> Observation {
-        let desc =
-            SwapChainDesc { format, width: 3440, height: 1440, swap_effect: 4, ..SwapChainDesc::UNKNOWN };
+        let desc = SwapChainDesc { format, width: 3440, height: 1440, ..SwapChainDesc::UNKNOWN };
         Observation::SwapChainCreated { key: KEY, desc, rundown }
     }
 
@@ -523,7 +522,7 @@ mod tests {
         apply(&mut s, T0, created(Format::B8G8R8A8_UNORM, false));
         let newer = SwapChainKey::new(100, 0xB);
         apply(&mut s, at(10), Observation::Presented { key: newer });
-        let start = Observation::ProcessStarted { pid: Pid(100), parent: Pid(4) };
+        let start = Observation::ProcessStarted { pid: Pid(100) };
         assert_eq!(apply(&mut s, at(5), start), Effect::Changed);
         assert!(s.swapchain(KEY).is_none());
         assert!(s.swapchain(newer).is_some());

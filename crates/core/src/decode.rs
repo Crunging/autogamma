@@ -227,7 +227,7 @@ pub fn decode(ev: &RawEvent<'_>) -> Result<Option<Decoded>, DecodeError> {
     let decoded = match ev.provider {
         Provider::Dxgi => observed(decode_dxgi(ev, &mut r)),
         Provider::DwmCore => observed(decode_dwm(ev.id, ev.version, &mut r)),
-        Provider::KernelProcess => observed(decode_process(ev.id, ev.version, &mut r)),
+        Provider::KernelProcess => observed(decode_process(ev.id, &mut r)),
         Provider::Direct3D11 => decode_d3d11(ev, &mut r).map(|v| v.map(Decoded::Video)),
     };
     decoded.map_err(|problem| DecodeError { provider: ev.provider, id: ev.id, version: ev.version, problem })
@@ -286,10 +286,10 @@ fn swapchain_desc(r: &mut Reader<'_>) -> Result<(u64, SwapChainDesc), Problem> {
     let format = Format(r.u32()?);
     r.skip(5 * 4)?; // scanline ordering, scaling, sample count/quality, usage
     let hwnd = r.ptr()?;
-    r.skip(4)?; // Windowed
-    let (swap_effect, flags) = (r.u32()?, r.u32()?);
+    r.skip(4 + 4)?; // Windowed, SwapEffect
+    let flags = r.u32()?;
     let hwnd = (hwnd != 0).then_some(Hwnd::from_raw(hwnd));
-    Ok((ptr, SwapChainDesc { hwnd, format, width, height, swap_effect, flags }))
+    Ok((ptr, SwapChainDesc { hwnd, format, width, height, flags }))
 }
 
 type DwmDecoder = fn(&mut Reader<'_>) -> Result<Observation, Problem>;
@@ -327,14 +327,9 @@ fn windowed_flip_consumed_v0(r: &mut Reader<'_>) -> Result<Observation, Problem>
     Ok(Observation::DwmWindowFlip { hwnd, surface: SurfaceLuid(r.u64()?) })
 }
 
-fn decode_process(id: u16, version: u8, r: &mut Reader<'_>) -> Result<Option<Observation>, Problem> {
+fn decode_process(id: u16, r: &mut Reader<'_>) -> Result<Option<Observation>, Problem> {
     Ok(Some(match id {
-        process::START => {
-            let pid = Pid(r.u32()?);
-            // v3+ inserted ProcessSequenceNumber before CreateTime.
-            r.skip(if version >= 3 { 8 + 8 } else { 8 })?;
-            Observation::ProcessStarted { pid, parent: Pid(r.u32()?) }
-        }
+        process::START => Observation::ProcessStarted { pid: Pid(r.u32()?) },
         process::STOP => Observation::ProcessExited { pid: Pid(r.u32()?) },
         _ => return Ok(None),
     }))
@@ -502,7 +497,6 @@ mod tests {
         assert_eq!(desc.format, Format::B8G8R8A8_UNORM);
         assert_eq!((desc.width, desc.height), (203, 23)); // a Chromium URL bubble
         assert_eq!(desc.hwnd, None); // composition swapchain
-        assert_eq!(desc.swap_effect, 3); // FLIP_DISCARD
     }
 
     #[test]
@@ -645,7 +639,7 @@ mod tests {
         };
         assert_eq!(key.ptr, 0x00AB_CDEF);
         assert_eq!(desc.hwnd, Some(Hwnd(0x0006_0606)));
-        assert_eq!((desc.width, desc.format, desc.swap_effect, desc.flags), (1920, Format(24), 4, 0x800));
+        assert_eq!((desc.width, desc.format, desc.flags), (1920, Format(24), 0x800));
     }
 
     fn candidate_attributes() -> Vec<u8> {
@@ -705,24 +699,12 @@ mod tests {
         ));
         assert_eq!(
             run(Provider::KernelProcess, process::START, 4, 14824, &start),
-            Some(Observation::ProcessStarted { pid: Pid(11884), parent: Pid(14824) })
+            Some(Observation::ProcessStarted { pid: Pid(11884) })
         );
         let stop = hex("C00100001D16000000000000C5C49F4F0687DD01");
         assert_eq!(
             run(Provider::KernelProcess, process::STOP, 2, 448, &stop),
             Some(Observation::ProcessExited { pid: Pid(448) })
-        );
-    }
-
-    #[test]
-    fn process_start_v0_layout() {
-        let mut d = Vec::new();
-        d.extend_from_slice(&500u32.to_le_bytes());
-        d.extend_from_slice(&[0; 8]); // CreateTime
-        d.extend_from_slice(&4u32.to_le_bytes());
-        assert_eq!(
-            run(Provider::KernelProcess, process::START, 0, 4, &d),
-            Some(Observation::ProcessStarted { pid: Pid(500), parent: Pid(4) })
         );
     }
 

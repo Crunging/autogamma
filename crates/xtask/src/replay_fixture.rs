@@ -22,7 +22,7 @@ use std::time::Duration;
 use anyhow::{Context as _, bail};
 use autogamma_core::protocol::{ProtocolError, ServerMessage, read_message};
 use autogamma_core::state::History;
-use autogamma_core::video::{VideoDecoded, VideoDepth};
+use autogamma_core::video::VideoDecoded;
 use autogamma_core::{
     Hwnd, MonoTime, Observation, Pid, PresentationState, Stamped, SurfaceLuid, SwapChainKey,
 };
@@ -252,11 +252,7 @@ impl Writer<'_> {
     }
 
     fn decoded(&mut self, report: &VideoDecoded) -> std::fmt::Result {
-        let depth = match report.depth {
-            VideoDepth::PossiblyHdr => "possible-hdr",
-            VideoDepth::EightBit => "8-bit",
-        };
-        writeln!(self.out, "{} decode {depth}", self.ms(report.time))
+        writeln!(self.out, "{} decode possible-hdr", self.ms(report.time))
     }
 }
 
@@ -308,22 +304,15 @@ mod tests {
     /// either side of the cut.
     fn reduced(until: Option<u64>) -> Vec<String> {
         let key = SwapChainKey::new(GPU.0, 0xA);
-        let desc = SwapChainDesc {
-            hwnd: None,
-            format: Format::B8G8R8A8_UNORM,
-            width: 1930,
-            height: 1187,
-            swap_effect: 4,
-            flags: 0,
-        };
+        let desc =
+            SwapChainDesc { hwnd: None, format: Format::B8G8R8A8_UNORM, width: 1930, height: 1187, flags: 0 };
         let events = vec![
             Stamped::new(at(0), Observation::SwapChainCreated { key, desc, rundown: false }),
             Stamped::new(at(1), Observation::Presented { key }),
             Stamped::new(at(10), Observation::Presented { key }),
             Stamped::new(at(11), Observation::SwapChainDestroyed { key }),
         ];
-        let decoded =
-            [2, 12].map(|s| VideoDecoded { time: at(s), pid: GPU, depth: VideoDepth::EightBit }).to_vec();
+        let decoded = [2, 12].map(|s| VideoDecoded { time: at(s), pid: GPU }).to_vec();
         let opts = Options {
             capture: Path::new("session.rec"),
             window: Hwnd(0x100),
@@ -339,8 +328,9 @@ mod tests {
 
     #[test]
     fn until_ends_the_fixture_that_long_into_the_capture() {
-        let kept = ["0 create 1 87 1930x1187 flags=0x0 complete", "1000 present 1", "2000 decode 8-bit"];
-        let later = ["10000 present 1", "11000 destroy 1", "12000 decode 8-bit"];
+        let kept =
+            ["0 create 1 87 1930x1187 flags=0x0 complete", "1000 present 1", "2000 decode possible-hdr"];
+        let later = ["10000 present 1", "11000 destroy 1", "12000 decode possible-hdr"];
         assert_eq!(reduced(None), [kept, later].concat());
         assert_eq!(reduced(Some(10)), [&kept[..], &later[..1]].concat());
         assert_eq!(reduced(Some(5)), kept);
