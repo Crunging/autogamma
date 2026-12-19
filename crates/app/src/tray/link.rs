@@ -7,9 +7,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use autogamma_core::protocol::ProtocolError;
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
+use super::{WM_APP_LINK, WM_APP_STATE, post};
 use crate::desktop::window_owner;
 use crate::install::{ServiceAvailability, service_availability};
 use crate::pipe::{Link, LinkError};
@@ -32,7 +31,7 @@ const RETRY_NOT_RUNNING: Duration = Duration::from_secs(2);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum LinkStatus {
     Connecting,
-    Connected { service_version: String },
+    Connected,
     NotInstalled,
     NotRunning,
     Failed(String),
@@ -41,7 +40,7 @@ pub(super) enum LinkStatus {
 impl LinkStatus {
     #[must_use]
     pub(super) const fn is_connected(&self) -> bool {
-        matches!(self, Self::Connected { .. })
+        matches!(self, Self::Connected)
     }
 }
 
@@ -104,31 +103,13 @@ impl Shared {
     }
 }
 
-/// Messages the link thread posts to the tray window.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct Notify {
-    /// The tray window's handle, as an exposed address (`HWND` is not `Send`).
-    pub(super) hwnd: usize,
-    pub(super) state_changed: u32,
-    pub(super) status_changed: u32,
-}
-
-impl Notify {
-    /// Whether the message was posted.
-    fn post(self, message: u32) -> bool {
-        let hwnd = HWND(std::ptr::with_exposed_provenance_mut(self.hwnd));
-        // SAFETY: PostMessageW is thread-safe; a stale window just makes it fail.
-        unsafe { PostMessageW(Some(hwnd), message, WPARAM(0), LPARAM(0)) }.is_ok()
-    }
-}
-
 /// Starts the link thread. It runs for the life of the process. Cancelling its synchronous I/O (when
 /// [`Shared::gone_silent`]) drops the connection, and it reconnects.
-pub(super) fn spawn(shared: Arc<Shared>, notify: Notify) -> std::io::Result<JoinHandle<()>> {
-    std::thread::Builder::new().name("service-link".into()).spawn(move || run(&shared, notify))
+pub(super) fn spawn(shared: Arc<Shared>) -> std::io::Result<JoinHandle<()>> {
+    std::thread::Builder::new().name("service-link".into()).spawn(move || run(&shared))
 }
 
-fn run(shared: &Shared, notify: Notify) {
+fn run(shared: &Shared) {
     let mut backoff = Duration::from_millis(500);
     loop {
         // A connection attempt that hangs counts as silence too.
@@ -141,27 +122,23 @@ fn run(shared: &Shared, notify: Notify) {
             Ok(mut link) => {
                 backoff = Duration::from_millis(500);
                 tracing::info!(service = %link.service_version, "connected to the service");
-                set_status(
-                    shared,
-                    notify,
-                    LinkStatus::Connected { service_version: link.service_version.clone() },
-                );
-                let ended = pump(shared, notify, &mut link);
+                set_status(shared, LinkStatus::Connected);
+                let ended = pump(shared, &mut link);
                 shared.set_heard(None);
                 tracing::warn!("service connection lost: {ended}");
                 shared.replica().reset();
-                set_status(shared, notify, LinkStatus::Connecting);
-                notify.post(notify.state_changed);
+                set_status(shared, LinkStatus::Connecting);
+                post(WM_APP_STATE);
             }
             Err(LinkError::NotRunning) => {
                 let (status, retry) = not_running(service_availability().ok());
-                set_status(shared, notify, status);
+                set_status(shared, status);
                 std::thread::sleep(retry);
                 continue;
             }
             Err(e) => {
                 tracing::warn!("connecting to the service: {e}");
-                set_status(shared, notify, LinkStatus::Failed(e.to_string()));
+                set_status(shared, LinkStatus::Failed(e.to_string()));
             }
         }
         std::thread::sleep(backoff);
@@ -180,7 +157,7 @@ fn not_running(availability: Option<ServiceAvailability>) -> (LinkStatus, Durati
 }
 
 /// Applies messages until the connection ends; returns why.
-fn pump(shared: &Shared, notify: Notify, link: &mut Link) -> ProtocolError {
+fn pump(shared: &Shared, link: &mut Link) -> ProtocolError {
     loop {
         let message = match link.receive() {
             Ok(message) => message,
@@ -189,19 +166,18 @@ fn pump(shared: &Shared, notify: Notify, link: &mut Link) -> ProtocolError {
         shared.set_heard(Some(Instant::now()));
         let changed = shared.replica().apply(message, window_owner);
         // Handling the message re-arms the next post; a message never posted could not.
-        if changed && !shared.state_posted.swap(true, Ordering::AcqRel) && !notify.post(notify.state_changed)
-        {
+        if changed && !shared.state_posted.swap(true, Ordering::AcqRel) && !post(WM_APP_STATE) {
             shared.state_seen();
         }
     }
 }
 
-fn set_status(shared: &Shared, notify: Notify, status: LinkStatus) {
+fn set_status(shared: &Shared, status: LinkStatus) {
     let mut current = shared.status.lock().unwrap_or_else(PoisonError::into_inner);
     if *current != status {
         *current = status;
         drop(current);
-        notify.post(notify.status_changed);
+        post(WM_APP_LINK);
     }
 }
 

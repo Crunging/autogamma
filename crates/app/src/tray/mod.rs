@@ -25,19 +25,17 @@ mod outage;
 mod settle;
 mod setup;
 mod shell;
-mod state;
 mod theme;
 mod updates;
 mod watch;
 
 use std::ffi::OsStr;
 use std::os::windows::io::AsRawHandle as _;
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use anyhow::Context as _;
 use autogamma_core::policy::Correction;
@@ -67,17 +65,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{HSTRING, Owned, PCWSTR, w};
 
 use self::dispatch::{Dispatch, Handler};
-use self::displays::Recount;
 use self::event::Event;
 use self::icon::IconSpec;
-use self::link::{LinkStatus, Notify, Shared};
+use self::link::{LinkStatus, Shared};
 use self::menu::{Activation, Command, Entry, MenuState};
 use self::modal::{Dialog, FollowUp, Modal, Modals};
 use self::outage::Outage;
 use self::settle::{DisplayEvent, DisplayPower, Settle};
 pub use self::setup::uninstall;
 use self::setup::{FirstLook, HelperOutcome, HelperTask};
-use self::state::StateFile;
 use self::updates::{UpdateDone, Updates};
 use self::watch::Watch;
 use crate::config::{self, Config, ConfigError, ConfigFile};
@@ -100,32 +96,22 @@ const WM_APP_WORK_DONE: u32 = WM_APP + 5;
 const WM_APP_ANOTHER_INSTANCE: u32 = WM_APP + 6;
 /// A monitor's stored settings changed (see [`notices`]).
 const WM_APP_MONITORS: u32 = WM_APP + 7;
-/// Something in the settings folder changed (see [`notices`]).
-const WM_APP_SETTINGS: u32 = WM_APP + 8;
 
 const TIMER_HEARTBEAT: usize = 1;
 const TIMER_DEADLINE: usize = 2;
 const TIMER_DISPLAYS: usize = 3;
 /// The next close check of the displays (see [`watch`]).
 const TIMER_WATCH: usize = 4;
-/// The settings folder has been quiet for [`SETTINGS_QUIET`].
-const TIMER_SETTINGS: usize = 5;
 /// The next step of a correction fading on or off.
 const TIMER_FADE: usize = 6;
-
-/// How long the settings folder must stay unchanged before the file is read: a program saving it may
-/// empty it first and write it a moment later, and what is there in between is not what was saved.
-const SETTINGS_QUIET: Duration = Duration::from_millis(250);
-/// For how long changes that keep coming can put that read off.
-const SETTINGS_QUIET_MAX: Duration = Duration::from_secs(2);
 
 const TRAY_ID: u32 = 1;
 
 thread_local! {
     static APP: Dispatch<App> = const { Dispatch::new() };
 }
-/// Our window, for the `WinEvent` callback (which carries no context) and the menus and dialogs
-/// (which open with the app released).
+/// Our window, for the `WinEvent` callback (which carries no context), the threads that post to it,
+/// and the menus and dialogs (which open with the app released).
 static WINDOW: AtomicUsize = AtomicUsize::new(0);
 static FOCUS_POSTED: AtomicBool = AtomicBool::new(false);
 /// Set when a window came to the front since the app last looked: the one kind of focus event a
@@ -231,6 +217,12 @@ fn window() -> HWND {
     HWND(std::ptr::with_exposed_provenance_mut(WINDOW.load(Ordering::Relaxed)))
 }
 
+/// Posts `message` to the tray's window, from any thread. Whether it was posted.
+fn post(message: u32) -> bool {
+    // SAFETY: PostMessageW is thread-safe; a stale window just makes it fail.
+    unsafe { PostMessageW(Some(window()), message, WPARAM(0), LPARAM(0)) }.is_ok()
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if msg == WM_DESTROY {
         // SAFETY: no preconditions.
@@ -274,13 +266,9 @@ unsafe extern "system" fn on_win_event(
     if event == EVENT_SYSTEM_FOREGROUND {
         FRONT_CHANGED.store(true, Ordering::Release);
     }
-    if !FOCUS_POSTED.swap(true, Ordering::AcqRel) {
-        // SAFETY: posting to our own window.
-        let posted = unsafe { PostMessageW(Some(window()), WM_APP_FOCUS, WPARAM(0), LPARAM(0)) };
-        // Handling the message clears the flag; a message never posted could not.
-        if posted.is_err() {
-            FOCUS_POSTED.store(false, Ordering::Release);
-        }
+    // Handling the message clears the flag; a message never posted could not.
+    if !FOCUS_POSTED.swap(true, Ordering::AcqRel) && !post(WM_APP_FOCUS) {
+        FOCUS_POSTED.store(false, Ordering::Release);
     }
 }
 
@@ -308,8 +296,10 @@ struct App {
     desktop: Win32Desktop,
     displays: Vec<Display>,
     managed: Vec<DisplayId>,
-    /// Whether `managed` must be worked out again at the next display scan that succeeds.
-    recount: Recount,
+    /// Whether `managed` must be worked out again at the next display scan that succeeds, whatever it
+    /// finds. A settings change asks for it (an exclusion added or removed), and a scan that fails
+    /// leaves it owed: that is no reason to keep correcting a display just excluded.
+    recount: bool,
     controller: Controller<DisplayId>,
     /// The replica's snapshot count the controller last ticked on. Compared rather than watching the
     /// link go down: the UI thread reads the link's status when it gets to it, and a whole reconnect
@@ -342,11 +332,6 @@ struct App {
     leaving: bool,
     /// The close checks of the displays that follow anything a ramp reset may follow.
     watch: Watch,
-    /// When the settings file is read after a notice that its folder changed: [`SETTINGS_QUIET`]
-    /// after the last one.
-    settings_due: Option<Instant>,
-    /// When the first of the notices being waited out came.
-    settings_since: Option<Instant>,
 }
 
 impl App {
@@ -386,7 +371,7 @@ impl App {
             corrector,
             displays,
             managed,
-            recount: Recount::default(),
+            recount: false,
             controller: Controller::default(),
             snapshots: 0,
             config_file,
@@ -400,7 +385,7 @@ impl App {
             done: mpsc::channel(),
             helper: None,
             updates: Updates::new(
-                StateFile::user()
+                updates::announced_file()
                     .inspect_err(|e| tracing::warn!("no place to remember announced updates: {e}"))
                     .ok(),
             ),
@@ -410,30 +395,16 @@ impl App {
             modals: Modals::default(),
             leaving: false,
             watch: Watch::default(),
-            settings_due: None,
-            settings_since: None,
         }
     }
 
     fn start(&mut self, after_update: bool) {
         tracing::info!(version = crate::VERSION, after_update, displays = ?self.managed, "tray starting");
-        let notify = Notify {
-            hwnd: self.hwnd.0.expose_provenance(),
-            state_changed: WM_APP_STATE,
-            status_changed: WM_APP_LINK,
-        };
-        match link::spawn(Arc::clone(&self.shared), notify) {
+        match link::spawn(Arc::clone(&self.shared)) {
             Ok(thread) => self.link_thread = Some(thread),
             Err(e) => tracing::error!("starting the service link: {e}"),
         }
-        let target = notices::Target {
-            hwnd: self.hwnd.0.expose_provenance(),
-            monitors_changed: WM_APP_MONITORS,
-            settings_touched: WM_APP_SETTINGS,
-        };
-        let settings_dir =
-            self.config_file.as_ref().and_then(|file| file.path().parent()).map(Path::to_owned);
-        if let Err(e) = notices::spawn(target, settings_dir) {
+        if let Err(e) = notices::spawn() {
             tracing::warn!("no change notices (the heartbeat still checks): {e}");
         }
         self.install_hooks();
@@ -495,33 +466,19 @@ impl App {
         }
     }
 
-    /// Reads the settings file if it changed, ending any wait for its folder to go quiet.
-    fn read_settings(&mut self) {
-        self.settings_due = None;
-        self.settings_since = None;
-        self.reload_config_if_changed();
-    }
-
     fn heartbeat(&mut self) {
         self.beats += 1;
         self.unstick_link();
-        // The displays are left alone while display events settle (the settled refresh is moments
-        // away), and so are the ramps. Close checks read the ramps many times a second while they
-        // run, and the displays too only after a monitor's settings changed, so the displays are left
-        // to them only then. Otherwise this is the net under the notices: a notice and the close
-        // checks after it should have brought every change first (see `notices` and `watch`), and
-        // whatever is still found here is logged with the heartbeat as its cause. That is how to tell
-        // whether the net still catches anything.
+        // The net under the notices and the close checks, which should have brought every change
+        // first: what it still finds is logged with the heartbeat as its cause. It leaves alone what
+        // settling display events or running close checks will read anyway.
         let now = Instant::now();
         let settling = self.settle.pending();
         if !settling && !self.watch.scans(now) {
             self.refresh_displays(false);
         }
-        // Not while a save is being waited out; and at once if the timer for that never came.
-        if self.settings_due.is_some_and(|due| now >= due)
-            || (self.settings_due.is_none() && self.beats.is_multiple_of(2))
-        {
-            self.read_settings();
+        if self.config_file.as_mut().is_some_and(ConfigFile::settled_change) {
+            self.load_config();
         }
         if self.beats.is_multiple_of(replica::PRUNE_INTERVAL.as_secs()) {
             self.shared.replica().prune(autogamma_etw::now(), replica::live_window);
@@ -530,11 +487,6 @@ impl App {
         // failed is retried until it is gone.
         if !settling && !self.watch.active(now) {
             self.restore_ramps();
-        }
-        // A fade's own timer carries it on. Should that timer ever fail to come, this does, so no
-        // display is left part of the way.
-        if self.corrector.is_fading() {
-            self.fade_step();
         }
         self.update_tick();
         self.evaluate();
@@ -557,11 +509,16 @@ impl App {
 
     // ---- settings ---------------------------------------------------------------------------
 
+    /// Loads the settings file if it changed on disk, without waiting for it to stop changing.
     fn reload_config_if_changed(&mut self) {
-        let Some(file) = &mut self.config_file else { return };
-        if !file.changed_on_disk() {
-            return;
+        if self.config_file.as_ref().is_some_and(ConfigFile::changed_on_disk) {
+            self.load_config();
         }
+    }
+
+    /// Loads the settings file and switches to what it says, or says what is wrong with it.
+    fn load_config(&mut self) {
+        let Some(file) = &mut self.config_file else { return };
         match file.load() {
             Ok(config) => {
                 tracing::info!("settings file changed; reloading");
@@ -572,7 +529,7 @@ impl App {
             // just saved the file is also told, once per mistake: not again for a save that leaves it
             // in, and not at startup, where nobody is editing.
             // A file that cannot be read is tried again at every check, so the log gets one line
-            // per mistake too, not one every two seconds for as long as it lasts.
+            // per mistake too, not one a second for as long as it lasts.
             Err(e) => {
                 if !self.config_error.as_ref().is_some_and(|known| known.same_as(&e)) {
                     tracing::error!("{e}");
@@ -750,12 +707,9 @@ impl App {
     /// thread could not start.
     fn spawn_work(&self, name: &str, work: impl FnOnce() -> Done + Send + 'static) -> bool {
         let sender = self.done.0.clone();
-        let hwnd = self.hwnd.0.expose_provenance();
         let spawned = std::thread::Builder::new().name(name.to_owned()).spawn(move || {
             let _ = sender.send(work());
-            let window = HWND(std::ptr::with_exposed_provenance_mut(hwnd));
-            // SAFETY: posting to our own window (a no-op if it is gone).
-            let _ = unsafe { PostMessageW(Some(window), WM_APP_WORK_DONE, WPARAM(0), LPARAM(0)) };
+            post(WM_APP_WORK_DONE);
         });
         if let Err(e) = &spawned {
             tracing::error!("starting the {name} thread: {e}");
@@ -857,22 +811,6 @@ impl Handler for App {
             Event::MonitorsChanged => {
                 notices::monitors_seen();
                 self.monitor_settings_changed();
-            }
-            Event::SettingsTouched => {
-                let now = Instant::now();
-                let since = *self.settings_since.get_or_insert(now);
-                // Changes that have kept coming for `SETTINGS_QUIET_MAX` no longer put the read
-                // off: the timer already running fires.
-                if now.saturating_duration_since(since) < SETTINGS_QUIET_MAX {
-                    self.settings_due = Some(now + SETTINGS_QUIET);
-                    let wait = u32::try_from(SETTINGS_QUIET.as_millis()).unwrap_or(u32::MAX);
-                    // SAFETY: our window. Setting a running timer starts its wait over.
-                    unsafe { SetTimer(Some(self.hwnd), TIMER_SETTINGS, wait, None) };
-                }
-            }
-            Event::SettingsSaved => {
-                self.kill_timer(TIMER_SETTINGS);
-                self.read_settings();
             }
             Event::CloseCheck => self.close_check(),
             Event::FadeStep => self.fade_step(),

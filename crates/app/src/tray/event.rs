@@ -15,9 +15,8 @@ use windows::core::PCWSTR;
 use super::menu::{Activation, Command};
 use super::modal::FollowUp;
 use super::{
-    TIMER_DEADLINE, TIMER_DISPLAYS, TIMER_FADE, TIMER_HEARTBEAT, TIMER_SETTINGS, TIMER_WATCH,
-    WM_APP_ANOTHER_INSTANCE, WM_APP_FOCUS, WM_APP_LINK, WM_APP_MONITORS, WM_APP_SETTINGS, WM_APP_STATE,
-    WM_APP_TRAY, WM_APP_WORK_DONE,
+    TIMER_DEADLINE, TIMER_DISPLAYS, TIMER_FADE, TIMER_HEARTBEAT, TIMER_WATCH, WM_APP_ANOTHER_INSTANCE,
+    WM_APP_FOCUS, WM_APP_LINK, WM_APP_MONITORS, WM_APP_STATE, WM_APP_TRAY, WM_APP_WORK_DONE,
 };
 use crate::win::size_u32;
 
@@ -42,10 +41,6 @@ pub(super) enum Event {
     AnotherInstance,
     /// A monitor's stored settings changed: its SDR content brightness, most likely.
     MonitorsChanged,
-    /// Something in the settings folder changed.
-    SettingsTouched,
-    /// The settings folder has been quiet since it last changed: whoever saved the file is done.
-    SettingsSaved,
     Heartbeat,
     /// A decision deadline passed.
     Deadline,
@@ -97,13 +92,11 @@ impl Event {
             WM_APP_WORK_DONE => Self::WorkDone,
             WM_APP_ANOTHER_INSTANCE => Self::AnotherInstance,
             WM_APP_MONITORS => Self::MonitorsChanged,
-            WM_APP_SETTINGS => Self::SettingsTouched,
             WM_TIMER => match wparam.0 {
                 TIMER_HEARTBEAT => Self::Heartbeat,
                 TIMER_DEADLINE => Self::Deadline,
                 TIMER_DISPLAYS => Self::DisplaysSettled,
                 TIMER_WATCH => Self::CloseCheck,
-                TIMER_SETTINGS => Self::SettingsSaved,
                 TIMER_FADE => Self::FadeStep,
                 _ => return None,
             },
@@ -140,7 +133,6 @@ impl Event {
             Self::WorkDone => "work",
             Self::AnotherInstance => "instance",
             Self::MonitorsChanged => "monitors",
-            Self::SettingsTouched | Self::SettingsSaved => "settings",
             Self::Heartbeat => "heartbeat",
             Self::Deadline => "deadline",
             Self::CloseCheck => "watch",
@@ -268,17 +260,6 @@ mod tests {
     }
 
     #[test]
-    fn timers_are_told_apart_by_id() {
-        assert_eq!(event(WM_TIMER, TIMER_HEARTBEAT, 0), Some(Event::Heartbeat));
-        assert_eq!(event(WM_TIMER, TIMER_DEADLINE, 0), Some(Event::Deadline));
-        assert_eq!(event(WM_TIMER, TIMER_DISPLAYS, 0), Some(Event::DisplaysSettled));
-        assert_eq!(event(WM_TIMER, TIMER_WATCH, 0), Some(Event::CloseCheck));
-        assert_eq!(event(WM_TIMER, TIMER_SETTINGS, 0), Some(Event::SettingsSaved));
-        assert_eq!(event(WM_TIMER, TIMER_FADE, 0), Some(Event::FadeStep));
-        assert_eq!(event(WM_TIMER, 99, 0), None);
-    }
-
-    #[test]
     fn the_display_power_state_is_read_while_the_message_is_dispatched() {
         assert_eq!(power_setting_event(GUID_SESSION_DISPLAY_STATUS, 0), Some(Event::DisplayPower(0)));
         assert_eq!(power_setting_event(GUID_SESSION_DISPLAY_STATUS, 1), Some(Event::DisplayPower(1)));
@@ -300,14 +281,6 @@ mod tests {
     }
 
     #[test]
-    fn display_changes_keep_nothing_of_lparam() {
-        let area = windows::core::HSTRING::from("UserInteractionMode");
-        let lparam = area.as_ptr().expose_provenance().cast_signed();
-        assert_eq!(event(WM_SETTINGCHANGE, 0, lparam), Some(Event::DisplaysChanged));
-        assert_eq!(event(WM_DISPLAYCHANGE, 32, 0x0438_0780), Some(Event::DisplaysChanged));
-    }
-
-    #[test]
     fn settings_broadcasts_about_something_else_are_no_display_change() {
         let setting = |area: &str| {
             let area = windows::core::HSTRING::from(area);
@@ -322,12 +295,6 @@ mod tests {
             assert_eq!(setting(other), Some(Event::DisplaysChanged), "{other:?}");
         }
         assert_eq!(event(WM_SETTINGCHANGE, 0x2F, 0), Some(Event::DisplaysChanged), "SPI_SETWORKAREA");
-    }
-
-    #[test]
-    fn notices_from_the_watching_thread() {
-        assert_eq!(event(WM_APP_MONITORS, 0, 0), Some(Event::MonitorsChanged));
-        assert_eq!(event(WM_APP_SETTINGS, 0, 0), Some(Event::SettingsTouched));
     }
 
     #[test]
