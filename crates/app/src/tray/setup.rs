@@ -8,10 +8,11 @@ use anyhow::Context as _;
 use windows::Win32::UI::WindowsAndMessaging::{
     DestroyWindow, MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MB_TOPMOST,
 };
+use windows::core::{PCWSTR, w};
 
 use super::link::LinkStatus;
 use super::modal::{Dialog, FollowUp};
-use super::{App, Done, claim_instance, close_running, message_box};
+use super::{App, Done, claim, claim_instance, close_running, message_box};
 use crate::install::{self, autostart};
 
 /// What the elevated helper (this executable, run as administrator) is asked to do.
@@ -45,13 +46,28 @@ pub(super) enum HelperOutcome {
     Exited(u32),
     /// The user said no to the UAC prompt.
     Declined,
+    /// Not run: another copy in this session is waiting on its own helper.
+    Busy,
     FailedToRun(String),
 }
+
+/// Held by a copy for as long as it waits on its elevated helper. A download started twice, or once
+/// more while its first prompt is still up, then asks once, and two helpers never change the
+/// installation at the same time.
+const HELPER_MUTEX: PCWSTR = w!("Local\\autogamma.setup");
 
 impl HelperOutcome {
     /// Runs the elevated helper with `arguments` (UAC prompt) and waits for it. Blocks: off the UI
     /// thread in the tray.
     fn run(arguments: &str) -> Self {
+        let _claim = match claim(HELPER_MUTEX) {
+            Ok(Some(claim)) => Some(claim),
+            Ok(None) => return Self::Busy,
+            Err(e) => {
+                tracing::warn!("{e:#}");
+                None
+            }
+        };
         match install::run_elevated(arguments) {
             Ok(Some(code)) => Self::Exited(code),
             Ok(None) => Self::Declined,
@@ -62,10 +78,10 @@ impl HelperOutcome {
         }
     }
 
-    /// What went wrong, for the user; `None` on success or when declined.
+    /// What went wrong, for the user; `None` on success, when declined, or when not run.
     pub(super) fn failure(&self) -> Option<String> {
         match self {
-            Self::Exited(0) | Self::Declined => None,
+            Self::Exited(0) | Self::Declined | Self::Busy => None,
             Self::Exited(_) => {
                 Some(install::last_helper_error().unwrap_or_else(|| "See the log folder.".into()))
             }
@@ -128,10 +144,15 @@ impl App {
             // The user did not ask for that prompt: say what declining it means, and offer it once more.
             // A prompt they ask for themselves and decline is their answer, and nothing follows it.
             (HelperTask::Install { automatic: true, first_install }, HelperOutcome::Declined) => {
-                let text = if first_install { SETUP_DECLINED } else { UPGRADE_DECLINED };
-                self.modals.dialog(Dialog::Ask { text: text.into(), then: FollowUp::SetupService });
+                let text = if first_install {
+                    SETUP_DECLINED.to_owned()
+                } else {
+                    upgrade_declined(self.status.is_connected())
+                };
+                self.modals.dialog(Dialog::Ask { text, then: FollowUp::SetupService });
             }
-            (_, HelperOutcome::Declined) => {}
+            // The copy whose helper is running says how that went.
+            (_, HelperOutcome::Declined | HelperOutcome::Busy) => {}
             (HelperTask::Uninstall, HelperOutcome::Exited(0)) => {
                 // As `uninstall` does after Installed apps runs it: without the service there is nothing
                 // to decide with, so leave cleanly.
@@ -147,10 +168,7 @@ impl App {
             }
             (HelperTask::Install { .. }, outcome) => {
                 let detail = outcome.failure().unwrap_or_default();
-                let text = format!(
-                    "The background service could not be set up.\n\n{detail}\n\nTo try again, click the \
-                     autogamma icon in the notification area."
-                );
+                let text = install_failed(&detail, install::replaces_installation());
                 self.modals.dialog(Dialog::Error(text));
             }
         }
@@ -171,7 +189,7 @@ impl App {
     pub(super) fn handover(&mut self, exe: &Path, args: &[&str]) {
         // Release the single-instance mutex first so the new copy can start.
         drop(self.instance_mutex.take());
-        let Err(error) = std::process::Command::new(exe).args(args).spawn() else {
+        let Err(error) = start(exe, args) else {
             // The ramps are the new copy's now.
             self.leaving = true;
             self.remove_shell_icon();
@@ -215,13 +233,47 @@ const SETUP_DECLINED: &str = "autogamma is not set up yet, so it is not correcti
                               autogamma icon in the notification area.";
 
 /// After the permission prompt of a newer download, run with the installed copy's tray closed, was
-/// declined. This copy carries on as the tray.
-const UPGRADE_DECLINED: &str = "The installed autogamma is an older version, and it was not updated. This \
-                                newer copy is running in its place for now.\n\nUpdate the installed copy? \
-                                Windows will ask for administrator approval.";
+/// declined. This copy carries on as the tray, `correcting` if the older service is one it can use.
+fn upgrade_declined(correcting: bool) -> String {
+    let meanwhile = if correcting {
+        "This newer copy is running in its place for now."
+    } else {
+        "Until it is, nothing is being corrected."
+    };
+    format!(
+        "The installed autogamma is an older version, and it was not updated. {meanwhile}\n\nUpdate it \
+         now? Windows will ask for administrator approval. You can also do it later by starting this copy \
+         again."
+    )
+}
+
+/// `upgrade`: this copy was replacing an older installation, which the menu may have no entry for.
+fn install_failed(detail: &str, upgrade: bool) -> String {
+    if upgrade {
+        format!(
+            "autogamma could not be updated.\n\n{detail}\n\nTo try again, start this copy of autogamma \
+             again."
+        )
+    } else {
+        format!(
+            "The background service could not be set up.\n\n{detail}\n\nTo try again, click the \
+             autogamma icon in the notification area."
+        )
+    }
+}
 
 fn uninstall_failed(detail: &str) -> String {
     format!("autogamma could not be uninstalled.\n\n{detail}")
+}
+
+/// Starts `exe` in its own folder. Started in ours, it would keep the folder of a download in use for
+/// as long as it runs.
+fn start(exe: &Path, args: &[&str]) -> std::io::Result<std::process::Child> {
+    let mut command = std::process::Command::new(exe);
+    if let Some(folder) = exe.parent() {
+        command.current_dir(folder);
+    }
+    command.args(args).spawn()
 }
 
 /// Whether the tray has learnt yet if the service is installed. It learns once a run, so setup or an
@@ -259,13 +311,14 @@ pub(super) fn upgrade_under_running_tray() -> i32 {
     tracing::info!(?outcome, "upgrading the installation from a newer download");
     let failure = match outcome {
         // Only now: after a declined prompt or a failure, the running copy carries on as it was.
-        HelperOutcome::Exited(0) => {
-            close_running();
-            match start_installed() {
-                Ok(()) => return 0,
-                Err(e) => format!("autogamma was updated, but the new version did not start.\n\n{e:#}"),
-            }
-        }
+        HelperOutcome::Exited(0) => match close_running().then(start_installed) {
+            Some(Ok(())) => return 0,
+            Some(Err(e)) => format!("autogamma was updated, but the new version did not start.\n\n{e:#}"),
+            // The installed copy would find that one still up, and leave it in charge.
+            None => "autogamma was updated, but the older version is still running. Exit it from its icon \
+                     in the notification area, then start this copy again."
+                .to_owned(),
+        },
         outcome => match outcome.failure() {
             Some(detail) => format!("autogamma could not be updated.\n\n{detail}"),
             None => return 0,
@@ -279,9 +332,7 @@ pub(super) fn upgrade_under_running_tray() -> i32 {
 fn start_installed() -> anyhow::Result<()> {
     let installed = install::install_dir()?.join("autogamma.exe");
     keep_autostart(&installed, false);
-    std::process::Command::new(&installed)
-        .spawn()
-        .with_context(|| format!("starting {}", installed.display()))?;
+    start(&installed, &[]).with_context(|| format!("starting {}", installed.display()))?;
     Ok(())
 }
 
@@ -348,6 +399,32 @@ mod tests {
             assert_eq!(first.service(&LinkStatus::Connecting), None, "{there:?}");
             assert_eq!(first.service(&LinkStatus::NotInstalled), None, "{there:?}");
         }
+    }
+
+    #[test]
+    fn a_second_copy_does_not_run_a_helper_while_one_is_waited_on() {
+        let name = windows::core::HSTRING::from(format!("Local\\autogamma.test-{}", std::process::id()));
+        let name = PCWSTR(name.as_ptr());
+        let first = claim(name).unwrap();
+        assert!(first.is_some());
+        assert!(claim(name).unwrap().is_none(), "held by the first");
+        drop(first);
+        assert!(claim(name).unwrap().is_some(), "free again once the first is done");
+        // Nothing is reported for the copy that stood back: the one that ran the helper reports.
+        assert_eq!(HelperOutcome::Busy.failure(), None);
+    }
+
+    #[test]
+    fn a_declined_upgrade_says_whether_anything_is_being_corrected() {
+        // The older service speaks an older protocol (0.2.x under 0.3): this copy cannot use it.
+        assert!(upgrade_declined(false).contains("nothing is being corrected"));
+        assert!(!upgrade_declined(true).contains("nothing is being corrected"));
+        // The menu has no entry to upgrade a service that works, so neither text points at it.
+        for text in [upgrade_declined(true), upgrade_declined(false), install_failed("why", true)] {
+            assert!(text.contains("this copy"), "{text}");
+            assert!(!text.contains("notification area"), "{text}");
+        }
+        assert!(install_failed("why", false).contains("notification area"));
     }
 
     #[test]

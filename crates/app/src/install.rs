@@ -74,19 +74,13 @@ pub fn running_installed() -> bool {
 
 /// Whether this copy is there to replace the installation: it is not the installed copy, and the
 /// installed copy is an older version. Running a newer download is how its user asks for the upgrade,
-/// as running one with nothing installed asks for the install. A copy of the same or an older version
-/// never replaces the installed one.
+/// as running one with nothing installed asks for the install. Running a copy of the same or an older
+/// version asks for nothing.
 #[must_use]
 pub fn replaces_installation() -> bool {
-    if running_installed() {
-        return false;
-    }
-    let Ok(installed) = install_dir().map(|dir| dir.join("autogamma.exe")) else { return false };
-    if !installed.exists() {
-        return false;
-    }
-    match file_version(&installed) {
-        Ok(version) => is_older(version, crate::update::current_version()),
+    let (Ok(exe), Ok(target)) = (std::env::current_exe(), install_dir()) else { return false };
+    match other_installed(&exe, &target) {
+        Ok(installed) => installed.is_some_and(|installed| installed < crate::update::current_version()),
         Err(e) => {
             // Not known to be older, so left alone: replacing a newer copy would be a downgrade.
             tracing::warn!("reading the installed copy's version: {e}");
@@ -95,10 +89,16 @@ pub fn replaces_installation() -> bool {
     }
 }
 
-/// Whether an installed copy stamped `installed` is older than `this` build. Releases up to 0.2.2
-/// carry no version at all, and every build that can ask is newer than those.
-fn is_older(installed: Option<Version>, this: Version) -> bool {
-    installed.is_none_or(|installed| installed < this)
+/// What a release up to 0.2.2 counts as: those carry no version, and every build that can ask is newer.
+const UNSTAMPED: Version = Version { major: 0, minor: 0, patch: 0 };
+
+/// The version of the copy installed in `target`, if there is one and `exe` is not it.
+pub fn other_installed(exe: &Path, target: &Path) -> io::Result<Option<Version>> {
+    let installed = target.join("autogamma.exe");
+    if !installed.exists() || same_path(exe, &installed) {
+        return Ok(None);
+    }
+    Ok(Some(file_version(&installed)?.unwrap_or(UNSTAMPED)))
 }
 
 /// The service's state, queryable without elevation.
@@ -144,7 +144,19 @@ impl Payload {
 /// Installs (or repairs) from the running executable. Returns the installed tray executable. Needs
 /// elevation.
 pub fn install() -> anyhow::Result<PathBuf> {
-    let payload = manual_payload(&std::env::current_exe()?, &install_dir()?)?;
+    let (exe, target) = (std::env::current_exe()?, install_dir()?);
+    // Looked at here, at the moment of replacing it, whatever the copy that asked saw: the installed
+    // copy may have been updated since. One whose version cannot be read is there to be repaired.
+    let this = crate::update::current_version();
+    if let Ok(Some(installed)) = other_installed(&exe, &target)
+        && installed > this
+    {
+        bail!(
+            "autogamma {installed} is installed, which is newer than this copy ({this}). To go back to \
+             {this}, uninstall autogamma first."
+        );
+    }
+    let payload = manual_payload(&exe, &target)?;
     deploy(payload.as_ref())
 }
 
@@ -747,17 +759,11 @@ mod tests {
     use crate::scratch::Scratch;
 
     #[test]
-    fn only_an_older_installed_copy_is_replaced_by_a_download() {
+    fn a_release_without_a_version_is_older_than_any_that_has_one() {
         let version = |s: &str| s.parse::<Version>().unwrap();
-        let this = version("0.3.0");
-        // Releases up to 0.2.2 carry no version at all.
-        assert!(is_older(None, this));
-        assert!(is_older(Some(version("0.2.9")), this));
-        assert!(is_older(Some(version("0.2.10")), this), "compared as numbers, not as text");
-        // The same build run again from Downloads, or an old download: never a reinstall or a downgrade.
-        assert!(!is_older(Some(this), this));
-        assert!(!is_older(Some(version("0.3.1")), this));
-        assert!(!is_older(Some(version("1.0.0")), this));
+        assert!(UNSTAMPED < version("0.0.1"));
+        assert!(UNSTAMPED < version("0.3.0"));
+        assert!(version("0.2.10") > version("0.2.9"), "compared as numbers, not as text");
     }
 
     impl Scratch {

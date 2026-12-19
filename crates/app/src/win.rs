@@ -121,7 +121,8 @@ pub fn known_folder(id: &GUID) -> std::io::Result<PathBuf> {
 }
 
 /// The version an executable is stamped with (the product version in its version information), or
-/// `None` if it carries no version information.
+/// `None` if it carries no version information. Version information that is there but cannot be read
+/// is an error: nothing tells what such a file is.
 pub fn file_version(path: &Path) -> std::io::Result<Option<Version>> {
     /// `ERROR_RESOURCE_DATA_NOT_FOUND` to `ERROR_RESOURCE_LANG_NOT_FOUND`: the file has no resources,
     /// or none that is version information.
@@ -146,13 +147,14 @@ pub fn file_version(path: &Path) -> std::io::Result<Option<Version>> {
     let mut length = 0u32;
     // SAFETY: `data` is version information from GetFileVersionInfoW; both outputs are writable.
     let found = unsafe { VerQueryValueW(data.as_ptr().cast(), w!("\\"), &raw mut value, &raw mut length) };
+    let damaged = || std::io::Error::new(std::io::ErrorKind::InvalidData, "damaged version information");
     if !found.as_bool() || value.is_null() || (length as usize) < size_of::<VS_FIXEDFILEINFO>() {
-        return Ok(None);
+        return Err(damaged());
     }
     // SAFETY: VerQueryValueW points at a whole VS_FIXEDFILEINFO inside `data`, at any alignment.
     let fixed = unsafe { value.cast::<VS_FIXEDFILEINFO>().read_unaligned() };
     if fixed.dwSignature != SIGNATURE {
-        return Ok(None);
+        return Err(damaged());
     }
     Ok(Some(Version {
         major: fixed.dwProductVersionMS >> 16,

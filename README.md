@@ -77,8 +77,9 @@ menu, or with `check_for_updates = false` in the settings file.
 **Upgrading by hand:** running a newer `autogamma.exe` that you downloaded yourself replaces an older
 installed copy. Approve the administrator prompt, and the installed version closes and the new one
 takes over from `C:\Program Files\autogamma`. This installs the file you ran without checking it against
-the signed manifest, as a first install does. A download of the same or an older version never
-replaces the installed copy.
+the signed manifest, as a first install does, and removes an installed `autogamma-cli.exe` until the next
+update brings the matching one. Running a download of the same or an older version does not replace the
+installed copy, and an older version is never installed over a newer one: to go back, uninstall first.
 
 Settings live in `%APPDATA%\autogamma\config.toml` (also reachable from the menu). If an edit leaves
 an error in it, the menu says on which line and nothing overwrites the file; the fix applies within
