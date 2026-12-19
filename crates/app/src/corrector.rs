@@ -34,9 +34,11 @@ impl Corrector {
         self.gamma.set(display, ramp.as_ref())
     }
 
-    /// Re-asserts ramps something else overwrote (fullscreen games, driver resets, other tools).
-    pub fn verify_and_restore(&mut self) -> usize {
-        self.gamma.verify_and_restore(Instant::now())
+    /// Re-asserts ramps something else overwrote (fullscreen games, driver resets, other tools),
+    /// but not on a display `held` names. A correction that would not come off is retried on every
+    /// display, held or not.
+    pub fn verify_and_restore(&mut self, held: impl Fn(&DisplayId) -> bool) -> usize {
+        self.gamma.verify_and_restore_unless(Instant::now(), held)
     }
 
     /// Writes every correction again, for after a wake, an unlock or a display powering on, when
@@ -71,6 +73,16 @@ impl Corrector {
     /// Restores identity everywhere we wrote. Call on shutdown and pause.
     pub fn release_all(&mut self) -> Vec<(DisplayId, RampError)> {
         self.gamma.release_all()
+    }
+
+    /// Restores identity everywhere we wrote, as [`Self::release_all`] does, and on each of
+    /// `displays` that shows a correction this app makes though this run did not write it (one a
+    /// crashed run left behind), leaving any other ramp alone.
+    pub fn release_all_and_leftovers<'a>(
+        &mut self,
+        displays: impl IntoIterator<Item = &'a Display>,
+    ) -> Vec<(DisplayId, RampError)> {
+        self.gamma.release_all_and_leftovers(displays)
     }
 
     /// Whether any display may hold a ramp of ours, including one whose last write failed.

@@ -41,6 +41,10 @@ pub struct Assessment<D> {
     pub stable: Option<Stable>,
     /// Set when the decision differs from what was last handed out for this display: apply it.
     pub changed: bool,
+    /// What the correction becomes if the verdict holds: set while a verdict that differs from the
+    /// stable mode waits out its hold. A display whose correction is about to come off (a native HDR
+    /// game has just come to the front) should not have it put back meanwhile.
+    pub pending: Option<Correction>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -187,7 +191,11 @@ impl<D: Clone + Eq + Hash + fmt::Debug> Controller<D> {
                 if changed {
                     slot.issued = wanted;
                 }
-                Assessment { display: display.clone(), owner, verdict, stable, changed }
+                let pending = slot.stabilizer.deadline().is_some().then(|| {
+                    let exe = owner.and_then(|o| env.exe_name(o.pid));
+                    policy.decide(mode, exe.as_deref()).correction
+                });
+                Assessment { display: display.clone(), owner, verdict, stable, changed, pending }
             })
             .collect()
     }
@@ -480,6 +488,34 @@ mod tests {
         assert_eq!(rig.ctl.next_deadline(), Some(at(0.25)));
         assert_eq!(rig.changes(at(0.25)), HashSet::from([(LEFT, Correction::On), (RIGHT, Correction::On)]));
         assert!(rig.changes(at(1.0)).is_empty(), "unchanged decisions are not reissued");
+    }
+
+    #[test]
+    fn a_verdict_waiting_out_its_hold_says_what_the_correction_becomes() {
+        let mut rig = Rig::new();
+        rig.env.focus(CHAT, LEFT);
+        rig.tick(at(0.0));
+        assert_eq!(rig.tick(at(0.1))[LEFT].pending, Some(Correction::On), "before the first settle");
+        assert_eq!(rig.tick(at(0.3))[LEFT].pending, None, "settled");
+
+        // The game comes to the front presenting HDR10: its display is about to lose the correction.
+        rig.env.focus(GAME, LEFT);
+        rig.present(GAME, Format::R10G10B10A2_UNORM, Some(ColorSpace::RGB_FULL_G2084_NONE_P2020), at(1.0));
+        let left = rig.tick(at(1.0)).remove(LEFT).unwrap();
+        assert_eq!((left.pending, left.changed), (Some(Correction::Off), false));
+        assert_eq!(rig.ctl.issued(&LEFT), Some(Correction::On), "still corrected meanwhile");
+        let left = rig.tick(at(1.3)).remove(LEFT).unwrap();
+        assert_eq!((left.pending, left.changed), (None, true));
+
+        // An override that keeps the game corrected: the same verdict would change nothing.
+        let mut rig = Rig::new();
+        rig.policy.set_app_override("game.exe", Some(Correction::On));
+        rig.env.focus(CHAT, LEFT);
+        rig.tick(at(0.0));
+        rig.tick(at(0.3));
+        rig.env.focus(GAME, LEFT);
+        rig.present(GAME, Format::R10G10B10A2_UNORM, Some(ColorSpace::RGB_FULL_G2084_NONE_P2020), at(1.0));
+        assert_eq!(rig.tick(at(1.0))[LEFT].pending, Some(Correction::On));
     }
 
     #[test]

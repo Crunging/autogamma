@@ -37,6 +37,7 @@ pub(super) enum Command {
     Exit,
 }
 
+/// A menu entry. Its text is shown as written, `&` included: no entry has a keyboard shortcut.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Entry {
     /// Grayed informational text.
@@ -241,7 +242,9 @@ fn render(entries: &[Entry], commands: &mut Vec<Command>) -> windows::core::Resu
 }
 
 fn append(menu: HMENU, flags: MENU_ITEM_FLAGS, id: usize, text: Option<&str>) -> windows::core::Result<()> {
-    let text = text.map(HSTRING::from);
+    // A menu takes `&` to underline the letter after it, and `&&` for an `&` itself. Entries hold
+    // text as it reads, app names among it: unescaped, `R&D Tool.exe` would show as "RD Tool.exe".
+    let text = text.map(|text| HSTRING::from(text.replace('&', "&&")));
     match &text {
         // SAFETY: `menu` is valid; AppendMenuW copies the text.
         Some(text) => unsafe { AppendMenuW(menu, flags, id, text) },
@@ -252,6 +255,10 @@ fn append(menu: HMENU, flags: MENU_ITEM_FLAGS, id: usize, text: Option<&str>) ->
 
 #[cfg(test)]
 mod tests {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetMenuItemCount, GetMenuStringW, GetSubMenu, MF_BYPOSITION,
+    };
+
     use super::*;
 
     fn state() -> MenuState {
@@ -393,5 +400,45 @@ mod tests {
         let menu = render(&build(&state()), &mut commands).unwrap();
         assert!(!menu.is_invalid());
         assert!(commands.contains(&Command::Exit));
+    }
+
+    /// The text Windows holds for each item of `menu` and its submenus, in order.
+    fn menu_texts(menu: HMENU) -> Vec<String> {
+        // SAFETY: a valid menu.
+        let count = unsafe { GetMenuItemCount(Some(menu)) };
+        let mut texts = Vec::new();
+        for position in 0..count {
+            let mut text = [0u16; 256];
+            let at = u32::try_from(position).unwrap();
+            // SAFETY: a valid menu and position, and a buffer the call fills.
+            let len = unsafe { GetMenuStringW(menu, at, Some(&mut text), MF_BYPOSITION) };
+            texts.push(String::from_utf16_lossy(&text[..usize::try_from(len).unwrap()]));
+            // SAFETY: as above.
+            let sub = unsafe { GetSubMenu(menu, position) };
+            if !sub.is_invalid() {
+                texts.extend(menu_texts(sub));
+            }
+        }
+        texts
+    }
+
+    #[test]
+    fn an_ampersand_in_an_apps_name_shows_as_written() {
+        // A menu takes `&` to underline the letter after it, so `R&D` alone would show as "RD".
+        let mut s = state();
+        s.status_lines = vec!["AW3425DW: R&D Tool.exe · HDR10 · correcting".into()];
+        s.apps = vec![("R&D Tool.exe".into(), None)];
+        let mut commands = Vec::new();
+        let menu = render(&build(&s), &mut commands).unwrap();
+        let texts = menu_texts(*menu);
+        for shown in ["AW3425DW: R&&D Tool.exe · HDR10 · correcting", "R&&D Tool.exe"] {
+            assert!(texts.iter().any(|text| text == shown), "{shown}: {texts:?}");
+        }
+        // Our own labels are as they were, and the override names the app as it is.
+        for ours in ["Pause", "Always correct", "Open settings file", "Exit"] {
+            assert!(texts.iter().any(|text| text == ours), "{ours}: {texts:?}");
+        }
+        let exe = "R&D Tool.exe".to_owned();
+        assert!(commands.contains(&Command::AppOverride { exe, correction: Some(Correction::On) }));
     }
 }
