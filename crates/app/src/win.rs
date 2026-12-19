@@ -1,10 +1,11 @@
 //! Small Win32 conveniences shared by the rest of the app.
 
-use std::ffi::OsString;
+use std::ffi::{OsString, c_void};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use autogamma_core::Hwnd;
+use autogamma_release::Version;
 use windows::Win32::Foundation::{HANDLE, HLOCAL, HWND, LocalFree};
 use windows::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -12,12 +13,15 @@ use windows::Win32::Security::Authorization::{
 use windows::Win32::Security::{
     GetTokenInformation, PSECURITY_DESCRIPTOR, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
 };
+use windows::Win32::Storage::FileSystem::{
+    GetFileVersionInfoSizeW, GetFileVersionInfoW, VS_FIXEDFILEINFO, VerQueryValueW,
+};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::Shell::{KF_FLAG_DEFAULT, SHGetKnownFolderPath};
-use windows::core::{GUID, HSTRING, Owned};
+use windows::core::{GUID, HSTRING, Owned, w};
 
 /// Makes every later `LoadLibrary` of a bare DLL name look in System32 only, never in the folder the
 /// executable was started from (a Downloads folder, where anything can drop a DLL) or the current
@@ -114,6 +118,49 @@ pub fn known_folder(id: &GUID) -> std::io::Result<PathBuf> {
     // SAFETY: allocated by the shell with CoTaskMemAlloc, freed exactly once.
     unsafe { CoTaskMemFree(Some(path.0.cast_const().cast())) };
     Ok(PathBuf::from(OsString::from_wide(&result)))
+}
+
+/// The version an executable is stamped with (the product version in its version information), or
+/// `None` if it carries no version information. Version information that is there but cannot be read
+/// is an error: nothing tells what such a file is.
+pub fn file_version(path: &Path) -> std::io::Result<Option<Version>> {
+    /// `ERROR_RESOURCE_DATA_NOT_FOUND` to `ERROR_RESOURCE_LANG_NOT_FOUND`: the file has no resources,
+    /// or none that is version information.
+    const NO_SUCH_RESOURCE: std::ops::RangeInclusive<i32> = 1812..=1815;
+    /// `VS_FIXEDFILEINFO::dwSignature`.
+    const SIGNATURE: u32 = 0xFEEF_04BD;
+
+    let path = HSTRING::from(path.as_os_str());
+    // SAFETY: a valid path.
+    let size = unsafe { GetFileVersionInfoSizeW(&path, None) };
+    if size == 0 {
+        let error = std::io::Error::last_os_error();
+        return match error.raw_os_error() {
+            Some(code) if NO_SUCH_RESOURCE.contains(&code) => Ok(None),
+            _ => Err(error),
+        };
+    }
+    let mut data = vec![0u8; size as usize];
+    // SAFETY: `data` holds the `size` bytes the call writes.
+    unsafe { GetFileVersionInfoW(&path, None, size, data.as_mut_ptr().cast()) }?;
+    let mut value: *mut c_void = std::ptr::null_mut();
+    let mut length = 0u32;
+    // SAFETY: `data` is version information from GetFileVersionInfoW; both outputs are writable.
+    let found = unsafe { VerQueryValueW(data.as_ptr().cast(), w!("\\"), &raw mut value, &raw mut length) };
+    let damaged = || std::io::Error::new(std::io::ErrorKind::InvalidData, "damaged version information");
+    if !found.as_bool() || value.is_null() || (length as usize) < size_of::<VS_FIXEDFILEINFO>() {
+        return Err(damaged());
+    }
+    // SAFETY: VerQueryValueW points at a whole VS_FIXEDFILEINFO inside `data`, at any alignment.
+    let fixed = unsafe { value.cast::<VS_FIXEDFILEINFO>().read_unaligned() };
+    if fixed.dwSignature != SIGNATURE {
+        return Err(damaged());
+    }
+    Ok(Some(Version {
+        major: fixed.dwProductVersionMS >> 16,
+        minor: fixed.dwProductVersionMS & 0xFFFF,
+        patch: fixed.dwProductVersionLS >> 16,
+    }))
 }
 
 /// A self-relative security descriptor in memory from `LocalAlloc`, freed on drop.

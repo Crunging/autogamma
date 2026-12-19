@@ -43,7 +43,7 @@ use anyhow::Context as _;
 use autogamma_core::policy::Correction;
 use autogamma_display::{Display, DisplayId, active_displays};
 use windows::Win32::Foundation::{
-    ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM,
+    ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, WAIT_OBJECT_0, WPARAM,
 };
 use windows::Win32::System::IO::CancelSynchronousIo;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -83,7 +83,7 @@ use crate::config::{self, Config, ConfigError, ConfigFile};
 use crate::controller::{Assessment, Controller};
 use crate::corrector::{Corrector, FADE};
 use crate::desktop::Win32Desktop;
-use crate::install::autostart;
+use crate::install::{self, autostart};
 use crate::replica;
 use crate::win::size_u32;
 
@@ -137,6 +137,10 @@ static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 /// one says nothing, and the previous version has already reported any failure.
 pub fn run(after_update: bool) -> anyhow::Result<i32> {
     let Some(mutex) = claim_instance()? else {
+        if install::replaces_installation() {
+            // A newer download, run while the copy it replaces is up.
+            return Ok(setup::upgrade_under_running_tray());
+        }
         // SAFETY: valid class name.
         if let Ok(other) = unsafe { FindWindowW(CLASS_NAME, None) } {
             // SAFETY: the other instance's window gets a message it understands.
@@ -768,10 +772,12 @@ impl App {
             return;
         }
         tracing::info!(?status, "service link");
-        let missing = self.first_look.service_missing(&status);
+        let first = self.first_look.service(&status);
         self.status = status;
-        if missing {
-            self.on_service_missing();
+        match first {
+            Some(setup::Service::Missing) => self.on_service_missing(),
+            Some(setup::Service::Found) => self.on_service_found(),
+            None => {}
         }
         self.evaluate();
     }
@@ -946,10 +952,12 @@ impl Handler for App {
 }
 
 /// Asks the tray running in this session, if any, to exit as its menu's Exit does (gamma back to
-/// normal), and waits a few seconds for it to go.
-fn close_running() {
+/// normal), and waits a few seconds for it to go. False if it is still there: it did not go in that
+/// time, or it could not be asked (a tray run as administrator takes no message from a copy that is
+/// not).
+fn close_running() -> bool {
     // SAFETY: valid class name.
-    let Ok(window) = (unsafe { FindWindowW(CLASS_NAME, None) }) else { return };
+    let Ok(window) = (unsafe { FindWindowW(CLASS_NAME, None) }) else { return true };
     let mut id = 0;
     // SAFETY: a window handle and a valid out pointer.
     unsafe { GetWindowThreadProcessId(window, Some(&raw mut id)) };
@@ -960,18 +968,22 @@ fn close_running() {
     // SAFETY: the tray's window, which takes WM_CLOSE as Exit.
     if let Err(e) = unsafe { PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0)) } {
         tracing::warn!("closing the tray: {e}");
-        return;
+        return false;
     }
-    if let Some(process) = process {
-        // SAFETY: a process handle with SYNCHRONIZE access.
-        unsafe { WaitForSingleObject(*process, 5_000) };
-    }
+    // SAFETY: a process handle with SYNCHRONIZE access.
+    process.is_none_or(|process| unsafe { WaitForSingleObject(*process, 5_000) } == WAIT_OBJECT_0)
 }
 
 /// Takes the single-instance mutex, or `None` if another tray holds it.
 fn claim_instance() -> anyhow::Result<Option<Owned<HANDLE>>> {
-    // SAFETY: valid name; the caller keeps the handle for as long as it is the running tray.
-    let mutex = unsafe { CreateMutexW(None, true, MUTEX_NAME) }.context("creating the instance mutex")?;
+    claim(MUTEX_NAME)
+}
+
+/// Creates the mutex `name`, or `None` if something in this session already holds one of that name.
+/// Held until the handle is dropped.
+fn claim(name: PCWSTR) -> anyhow::Result<Option<Owned<HANDLE>>> {
+    // SAFETY: valid name; the caller keeps the handle for as long as the claim is its own.
+    let mutex = unsafe { CreateMutexW(None, true, name) }.context("creating a named mutex")?;
     // SAFETY: reads this thread's last error, set by CreateMutexW.
     let taken = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
     // SAFETY: a fresh handle we own.

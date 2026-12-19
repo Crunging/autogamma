@@ -78,6 +78,50 @@ fn both_executables_have_the_application_icon_at_every_size() {
     }
 }
 
+/// What a newer download reads from the installed copy to tell whether it replaces it.
+#[test]
+fn the_version_is_read_back_from_an_executable_and_missing_from_a_file_without_one() {
+    let version = env!("CARGO_PKG_VERSION").parse().unwrap();
+    for (exe, _) in EXECUTABLES {
+        assert_eq!(autogamma::win::file_version(exe.as_ref()).unwrap(), Some(version), "{exe}");
+    }
+    // Releases up to 0.2.2 had no resources at all. Neither has a file that is no executable.
+    let plain = std::env::temp_dir().join(format!("autogamma-no-version-{}.exe", std::process::id()));
+    std::fs::write(&plain, b"no resources here").unwrap();
+    let read = autogamma::win::file_version(&plain);
+    std::fs::remove_file(&plain).unwrap();
+    assert_eq!(read.unwrap(), None);
+    // A file that is not there is an error, not a copy without a version.
+    assert!(autogamma::win::file_version(&plain).is_err());
+}
+
+/// What decides whether a download replaces the installed copy, and whether an install would go back
+/// a version.
+#[test]
+fn the_installed_copy_is_compared_only_when_it_is_another_file_than_the_one_run() {
+    let (built, _) = EXECUTABLES[0];
+    let version = env!("CARGO_PKG_VERSION").parse().unwrap();
+    let target = std::env::temp_dir().join(format!("autogamma-installed-{}", std::process::id()));
+    std::fs::create_dir_all(&target).unwrap();
+    let installed = target.join("autogamma.exe");
+    let other_installed = |exe: &str| autogamma::install::other_installed(exe.as_ref(), &target);
+
+    let nothing_installed = other_installed(built);
+    // A release up to 0.2.2: no version, so older than any build that asks.
+    std::fs::write(&installed, b"no resources here").unwrap();
+    let unstamped = other_installed(built);
+    std::fs::copy(built, &installed).unwrap();
+    let stamped = other_installed(built);
+    // The installed copy never replaces itself, whatever its version.
+    let itself = other_installed(installed.to_str().unwrap());
+    std::fs::remove_dir_all(&target).unwrap();
+
+    assert_eq!(nothing_installed.unwrap(), None);
+    assert_eq!(unstamped.unwrap(), Some("0.0.0".parse().unwrap()));
+    assert_eq!(stamped.unwrap(), Some(version));
+    assert_eq!(itself.unwrap(), None);
+}
+
 #[test]
 fn both_executables_have_version_information_with_the_crate_version() {
     let part = |s: &str| s.parse::<u32>().unwrap();
