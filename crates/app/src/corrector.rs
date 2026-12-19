@@ -202,7 +202,7 @@ impl<D: RampDevice> Corrector<D> {
         if last {
             return false;
         }
-        if let Err(error) = self.gamma.pass(&fade.display, &ramp) {
+        if let Err(error) = self.gamma.pass(&fade.display, &ramp, &whole) {
             tracing::debug!(display = %fade.display.id, %error, "a fade step failed");
             return false;
         }
@@ -264,8 +264,8 @@ impl<D: RampDevice> Corrector<D> {
     }
 
     /// Puts identity back on `display` if it shows a correction this app makes, at any target or
-    /// SDR white level and however far through a fade (one a crashed run left behind, say), and
-    /// leaves any other ramp alone. Returns whether it wrote identity.
+    /// SDR white level (one a crashed run left behind, say), and leaves any other ramp alone.
+    /// Returns whether it wrote identity.
     pub fn release_if_ours(&mut self, display: &Display) -> Result<bool, RampError> {
         self.forget(&display.id);
         self.gamma.release_if_ours(display)
@@ -804,19 +804,9 @@ mod tests {
                 assert!(!b.corrector.owes_identity(), "{last_shown} ms, {dropped} ms");
             }
         }
-        // Less than one step of a 10-bit ramp, under 2% of the correction: what is too faint to
+        // Less than one step of a 10-bit ramp, under 2% of this correction: what is too faint to
         // tell from identity as a driver rounds it.
         assert!(worst < 64, "{worst} of {}", full_depth());
-    }
-
-    #[test]
-    fn a_correction_left_part_of_the_way_by_an_earlier_run_is_cleared() {
-        // A run killed in the middle of a fade leaves the step it had reached.
-        let mut b = bench(FADE);
-        b.leave(GammaRamp::IDENTITY.blend(&full(200.0), 0.5));
-        assert!(b.corrector.release_if_ours(&b.screen).unwrap());
-        assert!(b.shown().is_identity());
-        assert!(!b.corrector.owes_identity());
     }
 
     #[test]

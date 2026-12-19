@@ -26,8 +26,8 @@ pub const GDI_ENVELOPE_HALF_RANGE: u8 = 128;
 const WHITE_GRID_POINTS: u16 = 85;
 
 /// The least a ramp must differ from identity, in 16-bit counts, to count as part of a correction
-/// ([`GammaRamp::is_hdr_correction`]): one step of a 10-bit ramp. Less than that is what a driver's
-/// rounding leaves of identity, and under 2% of a correction: nothing anyone would see.
+/// ([`GammaRamp::shows_in_part`]): one step of a 10-bit ramp. Less than that is what a driver's
+/// rounding leaves of identity, and at most 3% of a correction: nothing anyone would see.
 const FAINTEST_PART: u16 = 64;
 
 /// A display's hardware gamma ramp: for each channel, the 16-bit output for each of 256 evenly
@@ -86,54 +86,45 @@ impl GammaRamp {
         Self::from_lut(&hdr_correction_lut(target, sdr_white_nits), envelope)
     }
 
-    /// Whether this is a correction of ours, whole or part of the way through a fade.
+    /// Whether this is, within `tolerance` counts, a ramp [`GammaRamp::hdr_correction`] builds for
+    /// either target at any SDR white level Windows allows, with or without the envelope: a
+    /// correction of ours, even one an earlier run wrote at a white level since changed. Pass
+    /// [`RAMP_MATCH_TOLERANCE`]: white levels are tried on a grid, which uses up to 70 counts of
+    /// it, and a correction is thousands of counts from identity or a calibration curve.
     ///
-    /// Whole: within `tolerance` counts of a ramp [`GammaRamp::hdr_correction`] builds for either
-    /// target at any SDR white level Windows allows, with or without the envelope, so also one an
-    /// earlier run wrote at a white level since changed. Pass [`RAMP_MATCH_TOLERANCE`]: white levels
-    /// are tried on a grid, which uses up to 70 counts of it, and a correction is thousands of
-    /// counts from identity or a calibration curve.
-    ///
-    /// Part of the way: a [`blend`](Self::blend) of identity and such a ramp, which is what a fade
-    /// writes at each step and what a fade that is cut short leaves on the display. One of those
-    /// can be any depth, so it is held to more than a whole one ([`Self::shows_in_part`]), and a
-    /// ramp less than [`FAINTEST_PART`] from identity is never one, however a driver rounds it.
-    ///
-    /// Unless the ramp is ruled out at once (too near identity, or channels that differ), this
-    /// builds up to 170 corrections (about 20 ms), so it is for a one-off check, not for every
-    /// read-back.
+    /// This builds up to 170 corrections (about 20 ms), so it is for a one-off check, not for
+    /// every read-back.
     #[must_use]
     pub fn is_hdr_correction(&self, tolerance: u16) -> bool {
-        // Ours put the same curve on all three channels.
-        let one_curve = self.red.iter().zip(&self.green).zip(&self.blue).all(|((&red, &green), &blue)| {
-            red.max(green).max(blue) - red.min(green).min(blue) <= tolerance.saturating_mul(2)
-        });
-        if !one_curve || self.max_abs_diff(&Self::IDENTITY) < FAINTEST_PART {
-            return false;
-        }
         white_grid().any(|white| {
             [GammaTarget::Gamma22, GammaTarget::Gamma24].into_iter().any(|target| {
                 let lut = hdr_correction_lut(target, white);
-                [false, true].into_iter().any(|envelope| {
-                    let whole = Self::from_lut(&lut, envelope);
-                    whole.matches(self, tolerance) || whole.shows_in_part(self, tolerance / 4)
-                })
+                [false, true]
+                    .into_iter()
+                    .any(|envelope| Self::from_lut(&lut, envelope).matches(self, tolerance))
             })
         })
     }
 
-    /// Whether `shown` is this correction part of the way through a fade from or to identity: the
-    /// [`blend`](Self::blend) of identity and this ramp that fits `shown` best is at least
-    /// [`FAINTEST_PART`] from identity, and `shown` is within `tolerance` counts of it and within
-    /// half its depth.
+    /// Whether `shown` is this ramp part of the way through a fade from or to identity: what a
+    /// fade writes at each step, and what a fade that is cut short leaves on the display.
     ///
-    /// Half its depth, because a shallow blend is within a fixed tolerance of identity itself: a
-    /// ramp only counts as part of a correction if the correction's shape accounts for most of
-    /// what sets it apart from identity. That keeps identity as a driver rounds it, and another
-    /// program's slight adjustment, from being taken for ours.
-    fn shows_in_part(&self, shown: &Self, tolerance: u16) -> bool {
-        // How much of this correction fits `shown` best: least squares over every entry, with
-        // both ramps measured from identity.
+    /// The [`blend`](Self::blend) of identity and this ramp that fits `shown` best must be at
+    /// least [`FAINTEST_PART`] from identity, and `shown` within `tolerance` counts of it and
+    /// within a quarter of its depth. A quarter, because a shallow blend is within a fixed
+    /// tolerance of identity itself: `shown` only counts as part of this ramp if this ramp's shape
+    /// accounts for most of what sets it apart from identity. That keeps identity as a driver
+    /// rounds it from being taken for a step. The price is that a step read back through a driver
+    /// that rounds is only told from identity once it is about four times as deep as the rounding.
+    ///
+    /// This is for the one correction a display is known to have been fading, and cheap enough
+    /// for every read-back. It does not tell corrections from other ramps in general, as
+    /// [`is_hdr_correction`](Self::is_hdr_correction) does for whole ones: many a smooth curve
+    /// that darkens only the shadows is within a quarter of some part of a correction.
+    #[must_use]
+    pub fn shows_in_part(&self, shown: &Self, tolerance: u16) -> bool {
+        // How much of this ramp fits `shown` best: least squares over every entry, with both
+        // measured from identity.
         let (mut along, mut length) = (0.0, 0.0);
         for (whole, shown) in self.channels().into_iter().zip(shown.channels()) {
             for ((&whole, &shown), &identity) in whole.iter().zip(shown).zip(&Self::IDENTITY.red) {
@@ -147,7 +138,7 @@ impl GammaRamp {
         }
         let part = Self::IDENTITY.blend(self, along / length);
         let depth = part.max_abs_diff(&Self::IDENTITY);
-        depth >= FAINTEST_PART && part.matches(shown, tolerance.min(depth / 2))
+        depth >= FAINTEST_PART && part.matches(shown, tolerance.min(depth / 4))
     }
 
     /// The red, green and blue channels, in that order.
@@ -473,12 +464,7 @@ mod tests {
             blue: GammaRamp::from_lut(&[0.0, 0.6], false).blue,
             ..GammaRamp::hdr_correction(GammaTarget::Gamma22, 203.0, false)
         };
-        // One curve on every channel, as ours are, but not our shape: a gamma adjustment, a dimmer,
-        // and shadows lifted where a correction lowers them.
-        let gamma = GammaRamp::from_lut(&unit_lut(|x| x.powf(1.1)), false);
-        let dimmer = GammaRamp::from_lut(&[0.0, 0.9], false);
-        let lifted = GammaRamp::from_lut(&unit_lut(|x| x + 0.02 * (1.0 - x)), false);
-        for ramp in [GammaRamp::IDENTITY, calibration, night_light, gamma, dimmer, lifted] {
+        for ramp in [GammaRamp::IDENTITY, calibration, night_light] {
             assert!(!ramp.is_hdr_correction(RAMP_MATCH_TOLERANCE), "{ramp:?}");
         }
     }
@@ -497,35 +483,67 @@ mod tests {
         ramp
     }
 
+    /// A correction for each target at white levels on and off the grid.
+    fn corrections() -> impl Iterator<Item = GammaRamp> {
+        [GammaTarget::Gamma22, GammaTarget::Gamma24].into_iter().flat_map(|target| {
+            [MIN_SDR_WHITE_NITS, 97.3, 200.0, 311.7, MAX_SDR_WHITE_NITS]
+                .into_iter()
+                .map(move |white| GammaRamp::hdr_correction(target, white, true))
+        })
+    }
+
     #[test]
-    fn recognizes_a_correction_part_of_the_way_through_a_fade() {
-        for target in [GammaTarget::Gamma22, GammaTarget::Gamma24] {
-            for white in [MIN_SDR_WHITE_NITS, 97.3, 200.0, 311.7, MAX_SDR_WHITE_NITS] {
-                let whole = GammaRamp::hdr_correction(target, white, true);
-                for share in [0.05, 0.1, 0.25, 0.5, 0.75, 0.9, 0.97] {
-                    let part = GammaRamp::IDENTITY.blend(&whole, share);
-                    assert!(part.is_hdr_correction(RAMP_MATCH_TOLERANCE), "{target} @ {white}, {share}");
-                    // Read back through a driver that keeps 10 bits per entry.
-                    if share >= 0.1 {
-                        let read = kept_bits(part, 10);
-                        assert!(read.is_hdr_correction(RAMP_MATCH_TOLERANCE), "{target} @ {white}, {share}");
-                    }
+    fn a_step_of_a_fade_shows_its_correction_in_part() {
+        // Read back as written, and through drivers that keep 10 and 8 bits per entry: a step is
+        // told from identity once it is four times as deep as what the driver drops.
+        let drivers = [(16, FAINTEST_PART), (10, 4 * 64), (8, 4 * 256)];
+        for whole in corrections() {
+            for step in 1..=100 {
+                let part = GammaRamp::IDENTITY.blend(&whole, f64::from(step) / 100.0);
+                let depth = part.max_abs_diff(&GammaRamp::IDENTITY);
+                for (bits, deep_enough) in drivers {
+                    let read = kept_bits(part.clone(), bits);
+                    assert!(
+                        depth < deep_enough || whole.shows_in_part(&read, RAMP_MATCH_TOLERANCE),
+                        "step {step} of 100, {depth} counts deep, read back at {bits} bits"
+                    );
                 }
             }
         }
     }
 
     #[test]
-    fn identity_is_never_part_of_a_correction_however_a_driver_rounds_it() {
-        for bits in [8, 10, 12] {
-            let read = kept_bits(GammaRamp::IDENTITY, bits);
-            assert!(!read.is_hdr_correction(RAMP_MATCH_TOLERANCE), "{bits} bits");
+    fn identity_is_no_part_of_a_correction_however_a_driver_rounds_it() {
+        for whole in corrections() {
+            for bits in [8, 9, 10, 12, 16] {
+                let read = kept_bits(GammaRamp::IDENTITY, bits);
+                assert!(!whole.shows_in_part(&read, RAMP_MATCH_TOLERANCE), "{bits} bits");
+            }
+            // Nor is the last trace of a fade: under one step of a 10-bit ramp.
+            let trace = GammaRamp::IDENTITY.blend(&whole, 0.005);
+            assert!(trace.max_abs_diff(&GammaRamp::IDENTITY) < FAINTEST_PART);
+            assert!(!whole.shows_in_part(&trace, RAMP_MATCH_TOLERANCE));
         }
-        // Nor is the last trace of a fade: under one step of a 10-bit ramp.
-        let whole = GammaRamp::hdr_correction(GammaTarget::Gamma22, 200.0, true);
-        let trace = GammaRamp::IDENTITY.blend(&whole, 0.01);
-        assert!(trace.max_abs_diff(&GammaRamp::IDENTITY) < FAINTEST_PART);
-        assert!(!trace.is_hdr_correction(RAMP_MATCH_TOLERANCE));
+    }
+
+    #[test]
+    fn a_curve_of_another_shape_is_no_part_of_a_correction() {
+        // One curve on every channel, as a correction is, but not its shape: a gamma adjustment, a
+        // dimmer, and shadows lifted where a correction lowers them. And a night light, which
+        // lowers green and blue only.
+        let gamma = GammaRamp::from_lut(&unit_lut(|x| x.powf(1.1)), false);
+        let dimmer = GammaRamp::from_lut(&[0.0, 0.9], false);
+        let lifted = GammaRamp::from_lut(&unit_lut(|x| x + 0.02 * (1.0 - x)), false);
+        let night_light = GammaRamp {
+            green: GammaRamp::from_lut(&[0.0, 0.8], false).green,
+            blue: GammaRamp::from_lut(&[0.0, 0.6], false).blue,
+            ..GammaRamp::IDENTITY
+        };
+        for whole in corrections() {
+            for other in [&gamma, &dimmer, &lifted, &night_light] {
+                assert!(!whole.shows_in_part(other, RAMP_MATCH_TOLERANCE), "{other:?}");
+            }
+        }
     }
 
     #[test]
