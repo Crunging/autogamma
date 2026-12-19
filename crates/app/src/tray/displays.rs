@@ -178,6 +178,7 @@ impl App {
                 "SDR white level changed"
             );
             *known = fresh;
+            self.watch.level_followed();
             // By the decision, not by what the display shows: a correction still being retried
             // there is retried for the new level.
             if !self.config.paused

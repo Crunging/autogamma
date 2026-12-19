@@ -16,8 +16,9 @@
 //! A notice that a monitor's settings changed is different in two ways. The white level it may bring
 //! is worth following at once, so the checks go back to every [`CLOSE`]. And the same notice comes
 //! when HDR is switched off, before the display says so: a ramp found reset in that moment belongs to
-//! the switch, and putting the correction back would put it on an SDR signal. So for [`QUIET`] after
-//! such a notice no ramp is put back.
+//! the switch, and putting the correction back would put it on an SDR signal. So after such a notice
+//! no ramp is put back until the notice has turned out to be a new white level, or [`QUIET`] has
+//! passed.
 
 use std::time::{Duration, Instant};
 
@@ -27,9 +28,11 @@ pub(super) const CLOSE: Duration = Duration::from_millis(50);
 /// How long after the last thing that happened the close checks go on. Windows has reset the ramp
 /// up to 1.2 s after the SDR white level changed.
 pub(super) const SPAN: Duration = Duration::from_secs(2);
-/// How long after a notice that a monitor's settings changed no ramp is put back. After the slider
-/// moved, Windows reset the ramp 0.28 s later at the earliest, so this costs it nothing.
-pub(super) const QUIET: Duration = Duration::from_millis(250);
+/// How long after a notice that a monitor's settings changed no ramp is put back, unless a new white
+/// level explains the notice first. When HDR was switched off, the display went on reporting HDR for
+/// 0.32 s after the notice (measured once), so this leaves room. The slider does not wait it out:
+/// its new level shows within some hundredths of a second.
+pub(super) const QUIET: Duration = Duration::from_secs(1);
 
 /// Whether the displays are being checked closely, and how closely.
 #[derive(Debug, Default)]
@@ -68,8 +71,14 @@ impl Watch {
         (!running).then_some(CLOSE)
     }
 
+    /// The notice was about a white level, which has been followed: no display is switching modes,
+    /// and a ramp found replaced from here on is one to put back.
+    pub(super) fn level_followed(&mut self) {
+        self.quiet_until = None;
+    }
+
     /// Whether a ramp found replaced may be put back at `now`: not just after a monitor's settings
-    /// changed.
+    /// changed, while that may still be a display leaving HDR.
     pub(super) fn may_restore(&self, now: Instant) -> bool {
         self.quiet_until.is_none_or(|until| now >= until)
     }
@@ -198,7 +207,7 @@ mod tests {
         assert!(watch.may_restore(t0), "a window coming to the front holds nothing back");
         watch.follow(t0);
         assert!(!watch.may_restore(t0));
-        assert!(!watch.may_restore(t0 + Duration::from_millis(249)));
+        assert!(!watch.may_restore(t0 + Duration::from_millis(999)));
         assert!(watch.may_restore(t0 + QUIET));
         // Each notice counts: while the slider is dragged, nothing is put back.
         watch.follow(t0 + QUIET);
@@ -207,6 +216,24 @@ mod tests {
         watch.stop();
         assert!(!watch.may_restore(t0 + QUIET + CLOSE));
         assert!(watch.may_restore(t0 + QUIET * 2));
+    }
+
+    #[test]
+    fn a_new_white_level_ends_the_wait_after_its_notice() {
+        let (mut watch, t0) = (Watch::default(), Instant::now());
+        watch.follow(t0);
+        assert!(!watch.may_restore(t0 + CLOSE));
+        // The level the notice was about shows at the next check: the slider, not an HDR switch.
+        watch.level_followed();
+        assert!(
+            watch.may_restore(t0 + CLOSE),
+            "the ramp Windows resets after the slider is put back at once"
+        );
+        // The next step of the slider starts the wait again, until its level shows too.
+        watch.follow(t0 + CLOSE);
+        assert!(!watch.may_restore(t0 + CLOSE * 2));
+        watch.level_followed();
+        assert!(watch.may_restore(t0 + CLOSE * 2));
     }
 
     #[test]
