@@ -1,33 +1,35 @@
 //! The elevated helper: setting up, repairing and removing the service, and handing over to the
-//! installed copy afterwards.
+//! installed copy afterwards. Also `autogamma uninstall`, which Settings > Apps > Installed apps runs.
 
 use std::path::{Path, PathBuf};
 
-use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+use windows::Win32::UI::WindowsAndMessaging::{
+    DestroyWindow, MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MB_TOPMOST,
+};
 
-use super::modal::Dialog;
-use super::{App, Done, claim_instance};
+use super::link::LinkStatus;
+use super::modal::{Dialog, FollowUp};
+use super::{App, Done, claim_instance, close_running, message_box};
 use crate::install::{self, autostart};
 
 /// What the elevated helper (this executable, run as administrator) is asked to do.
 #[derive(Debug)]
 pub(super) enum HelperTask {
-    /// A first-time install also turns on Start with Windows.
-    Install {
-        first_install: bool,
-    },
+    /// A first-time install also turns on Start with Windows. `automatic`: the tray asked on its own,
+    /// not the user from the menu.
+    Install { first_install: bool, automatic: bool },
+    /// The elevated part of uninstalling: the service, the installed files, the Installed apps entry.
     Uninstall,
     /// Install the release staged in `dir`.
-    Update {
-        dir: PathBuf,
-    },
+    Update { dir: PathBuf },
 }
 
 impl HelperTask {
     fn arguments(&self) -> String {
         match self {
             Self::Install { .. } => "install".to_owned(),
-            Self::Uninstall => "uninstall".to_owned(),
+            // `autogamma.rs` runs this; `uninstall` alone is the whole uninstall, for Installed apps.
+            Self::Uninstall => "uninstall --elevated".to_owned(),
             // Windows paths cannot contain quotes, and `dir` does not end in a backslash.
             Self::Update { dir } => format!("update \"{}\"", dir.display()),
         }
@@ -43,6 +45,19 @@ pub(super) enum HelperOutcome {
 }
 
 impl HelperOutcome {
+    /// Runs the elevated helper with `arguments` (UAC prompt) and waits for it. Blocks: off the UI
+    /// thread in the tray.
+    fn run(arguments: &str) -> Self {
+        match install::run_elevated(arguments) {
+            Ok(Some(code)) => Self::Exited(code),
+            Ok(None) => Self::Declined,
+            Err(e) => {
+                tracing::error!("running the elevated helper: {e:#}");
+                Self::FailedToRun(format!("{e:#}"))
+            }
+        }
+    }
+
     /// What went wrong, for the user; `None` on success or when declined.
     pub(super) fn failure(&self) -> Option<String> {
         match self {
@@ -62,20 +77,35 @@ impl App {
             return false;
         }
         let arguments = task.arguments();
-        let started = self.spawn_work("elevated-helper", move || {
-            Done::Helper(match install::run_elevated(&arguments) {
-                Ok(Some(code)) => HelperOutcome::Exited(code),
-                Ok(None) => HelperOutcome::Declined,
-                Err(e) => {
-                    tracing::error!("running the elevated helper: {e:#}");
-                    HelperOutcome::FailedToRun(format!("{e:#}"))
-                }
-            })
-        });
+        let started =
+            self.spawn_work("elevated-helper", move || Done::Helper(HelperOutcome::run(&arguments)));
         if started {
             self.helper = Some(task);
         }
         started
+    }
+
+    /// The service was not there when this run first looked (see [`FirstLook`]).
+    pub(super) fn on_service_missing(&mut self) {
+        if install::running_installed() {
+            // An installation that lost its service. This copy starts at sign-in, and a permission
+            // prompt then would come out of nowhere: the icon and menu say what to do instead.
+            self.balloon(
+                "autogamma is not set up",
+                "Its background service is missing. Click the icon and choose \"Set up background service\" \
+                 (asks for administrator approval).",
+                true,
+            );
+        } else {
+            // A downloaded copy, run to install autogamma: that is what it is for.
+            self.start_helper(HelperTask::Install { first_install: true, automatic: true });
+        }
+    }
+
+    /// Sets the service up, or repairs it, for the user who asked.
+    pub(super) fn set_up_service(&mut self) {
+        let first_install = self.status == LinkStatus::NotInstalled && !install::running_installed();
+        self.start_helper(HelperTask::Install { first_install, automatic: false });
     }
 
     pub(super) fn on_helper_done(&mut self, outcome: &HelperOutcome) {
@@ -83,19 +113,31 @@ impl App {
         tracing::info!(?task, ?outcome, "elevated helper finished");
         match (task, outcome) {
             (HelperTask::Update { .. }, _) => self.on_update_installed(outcome),
+            // The user did not ask for that prompt: say what declining it means, and offer it once more.
+            // A prompt they ask for themselves and decline is their answer, and nothing follows it.
+            (HelperTask::Install { automatic: true, .. }, HelperOutcome::Declined) => {
+                self.modals.dialog(Dialog::Ask { text: SETUP_DECLINED.into(), then: FollowUp::SetupService });
+            }
             (_, HelperOutcome::Declined) => {}
             (HelperTask::Uninstall, HelperOutcome::Exited(0)) => {
-                // Without the service there is nothing to decide with: leave cleanly.
+                // As `uninstall` does after Installed apps runs it: without the service there is nothing
+                // to decide with, so leave cleanly.
                 let _ = autostart::disable();
                 self.exit();
             }
-            (HelperTask::Install { first_install }, HelperOutcome::Exited(0)) => {
+            (HelperTask::Install { first_install, .. }, HelperOutcome::Exited(0)) => {
                 self.after_install(first_install);
             }
-            (task, outcome) => {
-                let what = if matches!(task, HelperTask::Uninstall) { "removed" } else { "set up" };
+            (HelperTask::Uninstall, outcome) => {
+                let text = uninstall_failed(&outcome.failure().unwrap_or_default());
+                self.modals.dialog(Dialog::Error(text));
+            }
+            (HelperTask::Install { .. }, outcome) => {
                 let detail = outcome.failure().unwrap_or_default();
-                let text = format!("The background service could not be {what}.\n\n{detail}");
+                let text = format!(
+                    "The background service could not be set up.\n\n{detail}\n\nTo try again, click the \
+                     autogamma icon in the notification area."
+                );
                 self.modals.dialog(Dialog::Error(text));
             }
         }
@@ -110,9 +152,7 @@ impl App {
         {
             tracing::warn!("enabling Start with Windows: {e}");
         }
-        let current = std::env::current_exe().ok();
-        let running_installed = current.as_deref().is_some_and(|c| install::same_path(c, &installed));
-        if running_installed {
+        if install::running_installed() {
             self.balloon("autogamma is set up", "Gamma now follows what each display shows.", false);
         } else {
             tracing::info!(path = %installed.display(), "handing over to the installed copy");
@@ -151,6 +191,59 @@ impl App {
     }
 }
 
+/// After the first-run permission prompt was declined.
+const SETUP_DECLINED: &str = "autogamma is not set up yet, so it is not correcting anything. It needs a small \
+                              background service to tell HDR apps from SDR ones.\n\nSet it up now? Windows \
+                              will ask for administrator approval. You can also do it later from the \
+                              autogamma icon in the notification area.";
+
+fn uninstall_failed(detail: &str) -> String {
+    format!("autogamma could not be uninstalled.\n\n{detail}")
+}
+
+/// Whether the tray has learnt yet if the service is installed. It learns once a run, so setup starts
+/// on its own at most once a run, and never once the service has been there: not after it was
+/// uninstalled from the menu or from Installed apps.
+#[derive(Debug, Default)]
+pub(super) struct FirstLook {
+    done: bool,
+}
+
+impl FirstLook {
+    /// True if `status` is the first that tells, and tells that the service is not installed.
+    pub(super) fn service_missing(&mut self, status: &LinkStatus) -> bool {
+        if self.done || *status == LinkStatus::Connecting {
+            return false;
+        }
+        self.done = true;
+        *status == LinkStatus::NotInstalled
+    }
+}
+
+/// `autogamma uninstall`: what Settings > Apps > Installed apps runs, without administrator rights.
+/// Asks for them (UAC prompt) to remove the service, the installed files and the Installed apps entry,
+/// then turns off this user's Start with Windows and closes the tray, as the tray's own Uninstall does.
+/// A declined prompt changes nothing and says nothing; a failure says what failed, unless `quiet`.
+/// True once uninstalled.
+pub fn uninstall(quiet: bool) -> bool {
+    let outcome = HelperOutcome::run(&HelperTask::Uninstall.arguments());
+    tracing::info!(?outcome, "uninstall");
+    if let HelperOutcome::Exited(0) = outcome {
+        if let Err(e) = autostart::disable() {
+            tracing::warn!("turning off Start with Windows: {e}");
+        }
+        close_running();
+        return true;
+    }
+    if let Some(detail) = outcome.failure()
+        && !quiet
+    {
+        // In front: Installed apps, which started this, may have the foreground.
+        message_box(None, &uninstall_failed(&detail), MB_OK | MB_ICONERROR | MB_SETFOREGROUND | MB_TOPMOST);
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -162,5 +255,36 @@ mod tests {
         assert_eq!(HelperOutcome::Declined.failure(), None, "the user said no to the prompt");
         let failed = HelperOutcome::FailedToRun("the file cannot be found".into());
         assert_eq!(failed.failure().as_deref(), Some("the file cannot be found"));
+    }
+
+    #[test]
+    fn setup_starts_on_its_own_only_when_the_first_look_finds_no_service() {
+        let mut first = FirstLook::default();
+        assert!(!first.service_missing(&LinkStatus::Connecting), "not known yet");
+        assert!(first.service_missing(&LinkStatus::NotInstalled));
+        // Declined, or set up and handed over: either way, never again this run.
+        assert!(!first.service_missing(&LinkStatus::Connecting));
+        assert!(!first.service_missing(&LinkStatus::NotInstalled));
+    }
+
+    #[test]
+    fn a_service_that_was_there_never_starts_setup() {
+        for there in [
+            LinkStatus::Connected { service_version: "1.0.0".into() },
+            LinkStatus::NotRunning,
+            LinkStatus::Failed("version mismatch".into()),
+        ] {
+            let mut first = FirstLook::default();
+            assert!(!first.service_missing(&there), "{there:?}");
+            // Uninstalled from the menu or from Installed apps while this tray runs.
+            assert!(!first.service_missing(&LinkStatus::Connecting), "{there:?}");
+            assert!(!first.service_missing(&LinkStatus::NotInstalled), "{there:?}");
+        }
+    }
+
+    #[test]
+    fn the_elevated_uninstall_is_not_the_whole_uninstall() {
+        // `autogamma uninstall` runs `autogamma uninstall --elevated`, never itself.
+        assert_eq!(HelperTask::Uninstall.arguments(), "uninstall --elevated");
     }
 }

@@ -25,8 +25,9 @@ pub(super) enum Dialog {
 /// What answering a dialog can lead to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FollowUp {
-    RemoveService,
+    Uninstall,
     InstallUpdate,
+    SetupService,
 }
 
 impl Dialog {
@@ -179,8 +180,8 @@ mod tests {
 
     #[test]
     fn only_ok_or_yes_leads_anywhere() {
-        let confirm = Dialog::Confirm { text: "Remove?".into(), then: FollowUp::RemoveService };
-        assert_eq!(confirm.follow_up(IDOK), Some(FollowUp::RemoveService));
+        let confirm = Dialog::Confirm { text: "Uninstall?".into(), then: FollowUp::Uninstall };
+        assert_eq!(confirm.follow_up(IDOK), Some(FollowUp::Uninstall));
         assert_eq!(confirm.follow_up(IDCANCEL), None);
         assert_eq!(confirm.follow_up(MESSAGEBOX_RESULT(0)), None, "closed with the window");
 

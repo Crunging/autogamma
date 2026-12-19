@@ -53,12 +53,19 @@ Requires Windows 11 with HDR turned on for at least one display.
 
 1. Download `autogamma.exe` from the [latest release](https://github.com/Crunging/autogamma/releases/latest),
    or build it (see below).
-2. Run it. It appears in the notification area.
-3. Choose **Set up background service…** in its menu and approve the administrator prompt. This copies
-   the `autogamma.exe` you ran, and nothing else from its folder, to `C:\Program Files\autogamma`,
-   registers the `autogamma` service and starts it with Windows. `autogamma-cli.exe` is installed beside
-   it by the next update, which checks every file it installs; until then, run it from where you
-   downloaded it.
+2. Run it and approve the administrator prompt. This copies the `autogamma.exe` you ran, and nothing
+   else from its folder, to `C:\Program Files\autogamma`, registers the `autogamma` service, starts
+   autogamma with Windows and lists it under **Settings > Apps > Installed apps**. It then runs from
+   the notification area. `autogamma-cli.exe` is installed beside it by the next update, which checks
+   every file it installs; until then, run it from where you downloaded it.
+
+If you decline the prompt, autogamma offers it once more; after that, **Set up background service…** in
+its menu does it.
+
+**Uninstall** from **Settings > Apps > Installed apps**, or with **Uninstall autogamma…** in its menu.
+Either way the service, the installed files, the Installed apps entry and Start with Windows go, gamma
+returns to normal and autogamma closes. Windows deletes `autogamma.exe` at the next restart if it was
+still running. Your settings file and the logs are kept.
 
 **Updates:** once a day autogamma checks this repository's releases. When a newer one is out, the menu
 offers **Update to autogamma X.Y.Z…**; nothing is downloaded or installed until you choose it and

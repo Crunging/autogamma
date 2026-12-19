@@ -50,17 +50,19 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::{HPOWERNOTIFY, RegisterPowerSettingNotification};
 use windows::Win32::System::RemoteDesktop::{NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification};
 use windows::Win32::System::SystemServices::GUID_SESSION_DISPLAY_STATUS;
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Threading::{
+    CreateMutexW, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DEVICE_NOTIFY_WINDOW_HANDLE, DefWindowProcW, DestroyWindow, DispatchMessageW,
     EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
     EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, FindWindowW, GW_ENABLEDPOPUP, GetMessageW,
-    GetWindow, HICON, KillTimer, MESSAGEBOX_RESULT, MESSAGEBOX_STYLE, MSG, MessageBoxW, PostMessageW,
-    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SW_SHOWNORMAL, SetForegroundWindow, SetTimer,
-    TranslateMessage, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_DESTROY, WM_POWERBROADCAST,
-    WM_SETTINGCHANGE, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
+    GetWindow, GetWindowThreadProcessId, HICON, KillTimer, MESSAGEBOX_RESULT, MESSAGEBOX_STYLE, MSG,
+    MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SW_SHOWNORMAL,
+    SetForegroundWindow, SetTimer, TranslateMessage, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP,
+    WM_CLOSE, WM_DESTROY, WM_POWERBROADCAST, WM_SETTINGCHANGE, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
 };
 use windows::core::{HSTRING, Owned, PCWSTR, w};
 
@@ -72,7 +74,8 @@ use self::menu::{Command, Entry, MenuState};
 use self::modal::{Dialog, FollowUp, Modal, Modals};
 use self::outage::Outage;
 use self::settle::{DisplayEvent, DisplayPower, Settle};
-use self::setup::{HelperOutcome, HelperTask};
+pub use self::setup::uninstall;
+use self::setup::{FirstLook, HelperOutcome, HelperTask};
 use self::state::StateFile;
 use self::updates::{UpdateDone, Updates};
 use self::watch::Watch;
@@ -319,7 +322,7 @@ struct App {
     /// The elevated helper's task, while it runs.
     helper: Option<HelperTask>,
     updates: Updates,
-    setup_hint_shown: bool,
+    first_look: FirstLook,
     beats: u64,
     outage: Outage,
     /// The menu and dialogs, opened by [`dispatch`] while no handler runs.
@@ -389,7 +392,7 @@ impl App {
                     .inspect_err(|e| tracing::warn!("no place to remember announced updates: {e}"))
                     .ok(),
             ),
-            setup_hint_shown: false,
+            first_look: FirstLook::default(),
             beats: 0,
             outage: Outage::default(),
             modals: Modals::default(),
@@ -677,14 +680,11 @@ impl App {
                     shell_open(&dir);
                 }
             }
-            Command::SetupService => {
-                let first_install = self.status == LinkStatus::NotInstalled;
-                self.start_helper(HelperTask::Install { first_install });
-            }
-            Command::RemoveService => {
-                let text = "Remove the autogamma background service?\n\nWithout it autogamma cannot tell HDR from \
-                            SDR apps, so the tray app will exit and gamma returns to normal.";
-                self.modals.dialog(Dialog::Confirm { text: text.into(), then: FollowUp::RemoveService });
+            Command::SetupService => self.set_up_service(),
+            Command::Uninstall => {
+                let text = "Uninstall autogamma?\n\nGamma returns to normal and autogamma closes. Your settings \
+                            are kept.";
+                self.modals.dialog(Dialog::Confirm { text: text.into(), then: FollowUp::Uninstall });
             }
             Command::InstallUpdate => self.install_update(),
             Command::CheckForUpdates => self.check_for_update(true),
@@ -699,9 +699,10 @@ impl App {
     /// Acts on a dialog's answer, against the app as it is now that the dialog has closed.
     fn follow_up(&mut self, follow_up: FollowUp) {
         match follow_up {
-            FollowUp::RemoveService => {
+            FollowUp::Uninstall => {
                 self.start_helper(HelperTask::Uninstall);
             }
+            FollowUp::SetupService => self.set_up_service(),
             FollowUp::InstallUpdate => self.install_update(),
         }
     }
@@ -758,16 +759,11 @@ impl App {
             return;
         }
         tracing::info!(?status, "service link");
-        if status == LinkStatus::NotInstalled && !self.setup_hint_shown {
-            self.setup_hint_shown = true;
-            self.balloon(
-                "One-time setup needed",
-                "autogamma needs a small background service to see which apps use HDR. Click the icon \
-                 and choose \"Set up background service\" (asks for administrator approval).",
-                false,
-            );
-        }
+        let missing = self.first_look.service_missing(&status);
         self.status = status;
+        if missing {
+            self.on_service_missing();
+        }
         self.evaluate();
     }
 
@@ -932,10 +928,33 @@ impl Handler for App {
         match show {
             Show::Menu(entries) => Event::MenuClosed(menu::show(window(), &entries)),
             Show::Dialog(dialog) => {
-                let answer = message_box(window(), dialog.text(), dialog.style());
+                let answer = message_box(Some(window()), dialog.text(), dialog.style());
                 Event::DialogClosed(dialog.follow_up(answer))
             }
         }
+    }
+}
+
+/// Asks the tray running in this session, if any, to exit as its menu's Exit does (gamma back to
+/// normal), and waits a few seconds for it to go.
+fn close_running() {
+    // SAFETY: valid class name.
+    let Ok(window) = (unsafe { FindWindowW(CLASS_NAME, None) }) else { return };
+    let mut id = 0;
+    // SAFETY: a window handle and a valid out pointer.
+    unsafe { GetWindowThreadProcessId(window, Some(&raw mut id)) };
+    // SAFETY: no preconditions.
+    let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, id) }.ok();
+    // SAFETY: a fresh handle we own.
+    let process = process.map(|handle| unsafe { Owned::new(handle) });
+    // SAFETY: the tray's window, which takes WM_CLOSE as Exit.
+    if let Err(e) = unsafe { PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0)) } {
+        tracing::warn!("closing the tray: {e}");
+        return;
+    }
+    if let Some(process) = process {
+        // SAFETY: a process handle with SYNCHRONIZE access.
+        unsafe { WaitForSingleObject(*process, 5_000) };
     }
 }
 
@@ -961,7 +980,7 @@ fn shell_open(target: impl AsRef<OsStr>) -> bool {
 
 /// Shows a message box and waits, in its own message loop, for the answer. Only with the app released
 /// (see [`dispatch`]).
-fn message_box(hwnd: HWND, text: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
-    // SAFETY: valid strings and our window as the owner.
-    unsafe { MessageBoxW(Some(hwnd), &HSTRING::from(text), w!("autogamma"), style) }
+fn message_box(owner: Option<HWND>, text: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
+    // SAFETY: valid strings, and our window or none as the owner.
+    unsafe { MessageBoxW(owner, &HSTRING::from(text), w!("autogamma"), style) }
 }

@@ -1,6 +1,6 @@
-//! The tray app, and the same binary's non-interactive roles: the Windows service (started by the
-//! SCM with `service`) and the elevated setup helper (`install` / `uninstall` / `update <folder>`,
-//! started by the tray).
+//! The tray app, and the same binary's other roles: the Windows service (started by the SCM with
+//! `service`), the elevated setup helper (`install` / `uninstall --elevated` / `update <folder>`,
+//! started by the tray), and `uninstall [--quiet]`, which Settings > Apps > Installed apps runs.
 #![windows_subsystem = "windows"]
 
 use std::path::Path;
@@ -18,8 +18,11 @@ fn main() -> ExitCode {
         ["--updated"] => run_tray(true),
         ["service"] => run_service(),
         ["install"] => run_helper("install", || install::install().map(|_| ())),
-        ["uninstall"] => run_helper("uninstall", install::uninstall),
+        ["uninstall", "--elevated"] => run_helper("uninstall", install::uninstall),
         ["update", dir] => run_helper("update", || update::install_staged(Path::new(dir)).map(|_| ())),
+        // Started without administrator rights: it asks for them, and runs `uninstall --elevated`.
+        ["uninstall"] => run_uninstall(false),
+        ["uninstall", "--quiet"] => run_uninstall(true),
         other => {
             eprintln!("unknown arguments {other:?}; use autogamma-cli for command-line use");
             ExitCode::FAILURE
@@ -36,6 +39,11 @@ fn run_tray(after_update: bool) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn run_uninstall(quiet: bool) -> ExitCode {
+    let _log = user_log_dir().ok().and_then(|dir| logging::to_files(&dir, "uninstall").ok());
+    if tray::uninstall(quiet) { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }
 
 fn run_service() -> ExitCode {

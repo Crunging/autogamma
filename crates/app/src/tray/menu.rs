@@ -29,7 +29,7 @@ pub(super) enum Command {
     OpenConfig,
     OpenLogs,
     SetupService,
-    RemoveService,
+    Uninstall,
     InstallUpdate,
     CheckForUpdates,
     SetUpdateChecks(bool),
@@ -165,7 +165,7 @@ pub(super) fn build(state: &MenuState) -> Vec<Entry> {
         if !state.service_healthy {
             entries.push(Entry::item("Repair background service…", Command::SetupService));
         }
-        entries.push(Entry::item("Remove background service…", Command::RemoveService));
+        entries.push(Entry::item("Uninstall autogamma…", Command::Uninstall));
     } else {
         entries.push(Entry::item("Set up background service…", Command::SetupService));
     }
@@ -315,13 +315,13 @@ mod tests {
     #[test]
     fn service_entries_follow_its_state() {
         let mut s = state();
-        assert!(find(&build(&s), "Remove background service…").is_some());
+        assert!(find(&build(&s), "Uninstall autogamma…").is_some());
         assert!(find(&build(&s), "Repair background service…").is_none());
         s.service_healthy = false;
         assert!(find(&build(&s), "Repair background service…").is_some());
         s.service_installed = false;
         assert!(find(&build(&s), "Set up background service…").is_some());
-        assert!(find(&build(&s), "Remove background service…").is_none());
+        assert!(find(&build(&s), "Uninstall autogamma…").is_none());
     }
 
     #[test]
