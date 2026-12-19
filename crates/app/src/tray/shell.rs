@@ -18,6 +18,7 @@ use windows::core::Owned;
 
 use super::icon::{self, Glyph, IconSpec};
 use super::link::LinkStatus;
+use super::setup::HelperTask;
 use super::{App, TRAY_ID, WM_APP_TRAY};
 use crate::corrector::Corrector;
 use crate::win::{copy_wide, size_u32};
@@ -64,11 +65,38 @@ impl Ramp {
     }
 }
 
+/// What to say about the service link, and whether it is a problem (the icon then flags it and the
+/// menu offers a repair).
+///
+/// While this copy's elevated helper works on the installation (`helper`), the service being gone,
+/// stopped, or a version this copy cannot talk to is the helper doing what was asked. An update swaps
+/// the service in a few seconds before this copy hands over to the new one, and for those seconds the
+/// two can speak different protocols. That is said as what it is.
+fn link_line(status: &LinkStatus, helper: Option<&HelperTask>) -> (Option<String>, bool) {
+    let problem = match status {
+        LinkStatus::Connected => return (None, false),
+        LinkStatus::Connecting => return (Some("Connecting to the background service…".to_owned()), false),
+        LinkStatus::NotInstalled => "Background service not set up".to_owned(),
+        LinkStatus::NotRunning => "Background service not running".to_owned(),
+        LinkStatus::Failed(e) => format!("Service problem: {e}"),
+    };
+    let working = match helper {
+        None => return (Some(problem), true),
+        Some(HelperTask::Install { .. }) => "Setting up the background service…",
+        Some(HelperTask::Update { .. }) => "Restarting the background service…",
+        Some(HelperTask::Uninstall) => "Removing the background service…",
+    };
+    (Some(working.to_owned()), false)
+}
+
 impl App {
+    /// See [`link_line`].
+    pub(super) fn link_line(&self) -> (Option<String>, bool) {
+        link_line(&self.status, self.helper.as_ref())
+    }
+
     fn icon_spec(&self) -> IconSpec {
-        let alert =
-            matches!(self.status, LinkStatus::NotInstalled | LinkStatus::NotRunning | LinkStatus::Failed(_))
-                || self.config_error.is_some();
+        let alert = self.link_line().1 || self.config_error.is_some();
         let glyph = if self.config.paused {
             Glyph::Paused
         } else if self.managed.is_empty() || self.assessments.iter().all(|a| a.stable.is_none()) {
@@ -86,14 +114,7 @@ impl App {
     }
 
     pub(super) fn status_lines(&self) -> Vec<String> {
-        let headline = match &self.status {
-            LinkStatus::NotInstalled => Some("Background service not set up".to_owned()),
-            LinkStatus::NotRunning => Some("Background service not running".to_owned()),
-            LinkStatus::Failed(e) => Some(format!("Service problem: {e}")),
-            LinkStatus::Connecting => Some("Connecting to the background service…".to_owned()),
-            LinkStatus::Connected => None,
-        };
-        let mut lines: Vec<String> = headline.into_iter().collect();
+        let mut lines: Vec<String> = self.link_line().0.into_iter().collect();
         if let Some(e) = &self.config_error {
             lines.push(format!("{}; changes are not saved", e.summary()));
         }
@@ -275,6 +296,38 @@ impl Drop for GdiBitmap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_service_the_helper_is_working_on_is_not_called_a_problem() {
+        let mismatch = LinkStatus::Failed("the service speaks protocol 3, this app 2".into());
+        let problems = [LinkStatus::NotInstalled, LinkStatus::NotRunning, mismatch.clone()];
+        for status in &problems {
+            let (line, problem) = link_line(status, None);
+            assert!(problem && line.is_some(), "{status:?}");
+        }
+        assert_eq!(
+            link_line(&mismatch, None).0.as_deref(),
+            Some("Service problem: the service speaks protocol 3, this app 2")
+        );
+
+        // An update: the new service is up a few seconds before this copy hands over to the new tray.
+        let update = HelperTask::Update { dir: "staged".into() };
+        let tasks =
+            [update, HelperTask::Install { first_install: true, automatic: true }, HelperTask::Uninstall];
+        for task in &tasks {
+            for status in &problems {
+                let (line, problem) = link_line(status, Some(task));
+                assert!(!problem, "{task:?} {status:?}");
+                assert!(line.is_some_and(|line| line.ends_with("the background service…")), "{task:?}");
+            }
+        }
+
+        // A link that is up or coming up reads the same with or without a helper.
+        for status in [LinkStatus::Connected, LinkStatus::Connecting] {
+            assert_eq!(link_line(&status, Some(&tasks[0])), link_line(&status, None), "{status:?}");
+            assert!(!link_line(&status, None).1, "{status:?}");
+        }
+    }
 
     #[test]
     fn creates_a_real_icon() {
