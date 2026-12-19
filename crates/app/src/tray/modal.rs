@@ -7,8 +7,8 @@
 use std::collections::VecDeque;
 
 use windows::Win32::UI::WindowsAndMessaging::{
-    IDOK, IDYES, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_OKCANCEL, MB_YESNO,
-    MESSAGEBOX_RESULT, MESSAGEBOX_STYLE,
+    IDOK, IDYES, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_OKCANCEL, MB_SETFOREGROUND,
+    MB_TOPMOST, MB_YESNO, MESSAGEBOX_RESULT, MESSAGEBOX_STYLE,
 };
 
 /// A message box.
@@ -37,12 +37,16 @@ impl Dialog {
         }
     }
 
+    /// Always in front of every other window. A dialog often follows a Windows permission prompt,
+    /// after which this process may not take the foreground, and one that opens behind another window
+    /// has no taskbar button to find it by.
     pub(super) fn style(&self) -> MESSAGEBOX_STYLE {
-        match self {
+        let kind = match self {
             Self::Error(_) => MB_OK | MB_ICONERROR,
             Self::Confirm { .. } => MB_OKCANCEL | MB_ICONWARNING,
             Self::Ask { .. } => MB_YESNO | MB_ICONINFORMATION,
-        }
+        };
+        kind | MB_SETFOREGROUND | MB_TOPMOST
     }
 
     /// What `answer` leads to: the follow-up for OK or Yes, nothing for any other answer. That
@@ -176,6 +180,26 @@ mod tests {
         assert_eq!(modals.next(), None);
         modals.closed();
         assert_eq!(modals.next(), Some(Modal::Dialog(error("from a worker"))));
+    }
+
+    #[test]
+    fn every_dialog_opens_in_front_of_other_windows() {
+        let dialogs = [
+            error("failed"),
+            Dialog::Confirm { text: "Uninstall?".into(), then: FollowUp::Uninstall },
+            // The one that follows a declined permission prompt, which was found under other windows.
+            Dialog::Ask { text: "Set it up now?".into(), then: FollowUp::SetupService },
+        ];
+        for dialog in dialogs {
+            let style = dialog.style();
+            assert!(style.contains(MB_SETFOREGROUND), "{dialog:?}");
+            assert!(style.contains(MB_TOPMOST), "{dialog:?}");
+        }
+        // The buttons and the icon are still each dialog's own.
+        assert!(error("failed").style().contains(MB_ICONERROR));
+        assert_eq!(error("failed").style().0 & 0xF, MB_OK.0);
+        let ask = Dialog::Ask { text: "Update now?".into(), then: FollowUp::InstallUpdate };
+        assert_eq!(ask.style().0 & 0xF, MB_YESNO.0);
     }
 
     #[test]
