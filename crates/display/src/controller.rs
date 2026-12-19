@@ -632,6 +632,28 @@ impl<D: RampDevice> GammaController<D> {
         failures
     }
 
+    /// [`release_all`](Self::release_all), and then [`release_if_ours`](Self::release_if_ours) on
+    /// each of `displays` this controller owes nothing: a correction of ours that an earlier run
+    /// left there comes off too, and any other ramp stays. Returns the displays where a correction
+    /// of ours may still show, or that could not be read to tell, each once. Those owed identity
+    /// stay releasing, so [`verify_and_restore`](Self::verify_and_restore) retries them.
+    pub fn release_all_and_leftovers<'a>(
+        &mut self,
+        displays: impl IntoIterator<Item = &'a Display>,
+    ) -> Vec<(DisplayId, RampError)> {
+        let mut failures = self.release_all();
+        for display in displays {
+            // Owed already, and reported above.
+            if self.releasing.contains_key(&display.id) {
+                continue;
+            }
+            if let Err(error) = self.release_if_ours(display) {
+                failures.push((display.id.clone(), error));
+            }
+        }
+        failures
+    }
+
     /// The ramp `id` is guarded with, once read-back has shown it there (or could not be read).
     /// `None` while a write of it that did not show is being retried: the display most likely
     /// still shows something else.
@@ -1503,6 +1525,43 @@ mod tests {
         assert!(ctl.is_releasing(&d1.id));
         assert!(ctl.release_all().is_empty());
         assert!(ctl.device.on(&d1.gdi_name).is_identity());
+    }
+
+    #[test]
+    fn releasing_everything_also_clears_a_correction_an_earlier_run_left() {
+        // A run that was killed left its correction on display 1, another program's ramp is on
+        // display 2, and display 3, not one of those given, shows a correction too. This controller
+        // has written nothing, so it owes nothing.
+        let (mut ctl, d1, d2, d3) = (controller(), display(1), display(2), display(3));
+        for (d, ramp) in [(&d1, correction()), (&d2, theirs()), (&d3, correction())] {
+            ctl.device.hardware.insert(d.gdi_name.clone(), ramp);
+        }
+        assert!(!ctl.owes_identity());
+        assert!(ctl.release_all_and_leftovers([&d1, &d2]).is_empty());
+        assert!(ctl.device.on(&d1.gdi_name).is_identity());
+        assert_eq!(ctl.device.on(&d2.gdi_name), &theirs());
+        assert_eq!(ctl.device.on(&d3.gdi_name), &correction());
+        assert!(!ctl.owes_identity());
+    }
+
+    #[test]
+    fn releasing_everything_reports_each_display_once_and_retries_what_did_not_take() {
+        // Display 1 has this run's correction, display 2 one an earlier run left. Both identity
+        // writes are ignored.
+        let (mut ctl, d1, d2) = (controller(), display(1), display(2));
+        ctl.set(&d1, Some(&correction())).unwrap();
+        ctl.device.hardware.insert(d2.gdi_name.clone(), correction());
+        ctl.device.ignore_writes = 2;
+        let mut failed: Vec<DisplayId> =
+            ctl.release_all_and_leftovers([&d1, &d2]).into_iter().map(|(id, _)| id).collect();
+        failed.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(failed, [d1.id.clone(), d2.id.clone()]);
+        assert!(ctl.is_releasing(&d1.id) && ctl.is_releasing(&d2.id));
+
+        ctl.verify_and_restore(at(0));
+        assert!(ctl.device.on(&d1.gdi_name).is_identity());
+        assert!(ctl.device.on(&d2.gdi_name).is_identity());
+        assert!(!ctl.owes_identity());
     }
 
     #[test]
