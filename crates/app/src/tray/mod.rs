@@ -622,7 +622,7 @@ impl App {
             auto_hdr: self.config.policy.auto_hdr,
             autostart: autostart::is_enabled(),
             service_installed: !matches!(self.status, LinkStatus::NotInstalled),
-            service_healthy: self.status.is_connected() || matches!(self.status, LinkStatus::Connecting),
+            service_healthy: !self.link_line().1,
             updates: self.update_view(),
         }
     }
