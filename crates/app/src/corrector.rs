@@ -110,7 +110,7 @@ impl<D: RampDevice> Corrector<D> {
             self.asked.insert(display.id.clone(), correction);
             return Ok(true);
         }
-        let level = if self.shows_correction(display) { 1.0 } else { 0.0 };
+        let level = if self.shows_correction(display, correction) { 1.0 } else { 0.0 };
         let fade =
             Fade { display: display.clone(), level, toward: correction, moved: now, started: now, steps: 0 };
         if fade.arrived() {
@@ -127,11 +127,19 @@ impl<D: RampDevice> Corrector<D> {
     /// what was last written would first be written back over the game. And an earlier run that
     /// was killed leaves its correction behind: that one is carried on from, not faded on again
     /// from nothing.
-    fn shows_correction(&mut self, display: &Display) -> bool {
-        self.gamma.holds(display).unwrap_or_else(|| {
-            let whole = self.correction(display);
-            self.gamma.shows(display, &whole)
-        })
+    ///
+    /// A display that cannot be read cannot be watched for a reset either. It is taken to be where
+    /// it is going (`toward`), so nothing is faded there and its correction is written at once, as
+    /// it always was.
+    fn shows_correction(&mut self, display: &Display, toward: Correction) -> bool {
+        match self.gamma.holds(display) {
+            Ok(Some(held)) => held,
+            Ok(None) => {
+                let whole = self.correction(display);
+                self.gamma.shows(display, &whole)
+            }
+            Err(_) => toward == Correction::On,
+        }
     }
 
     /// Carries every fade on to where it should be at `now`. Returns the displays whose fade could
@@ -172,16 +180,28 @@ impl<D: RampDevice> Corrector<D> {
         (failed, (!self.fades.is_empty()).then_some(FADE_STEP))
     }
 
-    /// Writes the ramp for where `fade` stands. Returns whether the fade goes on from there. It
-    /// does not once the write fails, nor once something else has replaced the correction it is
-    /// taking off: Windows resets the ramp under a game that takes the display, nothing of ours is
-    /// left there to take off, and another step would write it back over the game.
+    /// Writes the ramp for where `fade` stands. Returns whether the fade goes on from there.
+    ///
+    /// It does not once the write fails. Nor once something else has replaced the correction it is
+    /// taking off, or the display can no longer be read to tell: Windows resets the ramp under a
+    /// game that takes the display, nothing of ours is left there to take off, and another step
+    /// would write it back over the game. Nor once it is so near its end that the step is the last
+    /// ramp: that one is written whole and checked, not as a step.
     fn carry_on(&mut self, fade: &Fade) -> bool {
-        if fade.toward == Correction::Off && self.gamma.holds(&fade.display) == Some(false) {
+        if fade.toward == Correction::Off && !matches!(self.gamma.holds(&fade.display), Ok(Some(true) | None))
+        {
             tracing::debug!(display = %fade.display.id, "the correction fading off was replaced");
             return false;
         }
-        let ramp = GammaRamp::IDENTITY.blend(&self.correction(&fade.display), ease(fade.level));
+        let whole = self.correction(&fade.display);
+        let ramp = GammaRamp::IDENTITY.blend(&whole, ease(fade.level));
+        let last = match fade.toward {
+            Correction::On => ramp == whole,
+            Correction::Off => ramp.is_identity(),
+        };
+        if last {
+            return false;
+        }
         if let Err(error) = self.gamma.pass(&fade.display, &ramp) {
             tracing::debug!(display = %fade.display.id, %error, "a fade step failed");
             return false;
@@ -196,7 +216,7 @@ impl<D: RampDevice> Corrector<D> {
             fade.display = display.clone();
             return Ok(());
         }
-        self.write(display, Correction::On)
+        self.finish(display, Correction::On)
     }
 
     /// Re-asserts ramps something else overwrote (fullscreen games, driver resets, other tools),
@@ -284,8 +304,8 @@ impl<D: RampDevice> Corrector<D> {
 
     /// What `id` was last asked to show, by [`apply`](Self::apply) or [`fade_to`](Self::fade_to),
     /// whether or not it shows it yet: a fade may be on its way there, or a write that did not
-    /// show being retried. `None` once the display is handed back, and after a write that failed
-    /// outright: whoever asked is told, and asks again.
+    /// show being retried. `None` once the display is handed back, and after a correction could
+    /// not be written at all: whoever asked is told, and asks again.
     #[must_use]
     pub fn asked(&self, id: &DisplayId) -> Option<Correction> {
         self.asked.get(id).copied()
@@ -316,10 +336,13 @@ impl<D: RampDevice> Corrector<D> {
     /// Writes `correction` to `display`, whole and checked, as what it is asked to show.
     fn finish(&mut self, display: &Display, correction: Correction) -> Result<(), RampError> {
         let written = self.write(display, correction);
-        match written {
-            Ok(()) => self.asked.insert(display.id.clone(), correction),
-            Err(_) => self.asked.remove(&display.id),
-        };
+        // A correction that would not come off is the guard's to put right: it writes identity
+        // again at every check. Asking again would only start another fade over that.
+        if written.is_ok() || self.gamma.is_releasing(&display.id) {
+            self.asked.insert(display.id.clone(), correction);
+        } else {
+            self.asked.remove(&display.id);
+        }
         written
     }
 
@@ -358,7 +381,10 @@ mod tests {
         shown: HashMap<String, GammaRamp>,
         /// Every ramp written, in order.
         written: Vec<GammaRamp>,
+        reads: usize,
         reject_writes: bool,
+        /// Writes go through and change nothing, as on a display that is still waking up.
+        ignore_writes: bool,
         unreadable: bool,
     }
 
@@ -368,10 +394,11 @@ mod tests {
 
     impl RampDevice for Ramps {
         fn read(&mut self, gdi_name: &str) -> Result<GammaRamp, RampError> {
-            let state = self.0.borrow();
+            let mut state = self.0.borrow_mut();
             if state.unreadable {
                 return Err(RampError::Read(gdi_name.to_owned()));
             }
+            state.reads += 1;
             Ok(state.shown.get(gdi_name).cloned().unwrap_or(GammaRamp::IDENTITY))
         }
 
@@ -381,7 +408,9 @@ mod tests {
                 return Err(RampError::Write(gdi_name.to_owned()));
             }
             state.written.push(ramp.clone());
-            state.shown.insert(gdi_name.to_owned(), ramp.clone());
+            if !state.ignore_writes {
+                state.shown.insert(gdi_name.to_owned(), ramp.clone());
+            }
             Ok(())
         }
     }
@@ -677,15 +706,66 @@ mod tests {
     }
 
     #[test]
-    fn a_display_that_cannot_be_read_fades_from_what_was_last_written_there() {
+    fn a_display_that_cannot_be_read_has_its_correction_taken_off_at_once() {
         let mut b = bench(FADE);
         b.ramps.0.borrow_mut().unreadable = true;
-        assert!(b.corrector.fade_to(&b.screen, Correction::On, b.t0).unwrap(), "from nothing");
+        assert!(b.corrector.fade_to(&b.screen, Correction::On, b.t0).unwrap(), "on, from nothing");
         assert!(b.step(FADE));
         assert_eq!(b.shown(), full(200.0));
-        assert!(b.corrector.fade_to(&b.screen, Correction::Off, b.t0 + FADE).unwrap(), "from all of it");
-        assert!(!b.step(FADE * 3 / 2));
-        assert!(b.depth() > 0 && b.depth() < full_depth());
+        // Written again where it is on (another target curve, say): at once, not faded on again.
+        b.corrector.set_target(GammaTarget::Gamma24);
+        assert!(!b.corrector.fade_to(&b.screen, Correction::On, b.t0 + FADE).unwrap());
+        // Off cannot be watched for a reset there, so it is not faded. That identity shows cannot
+        // be read back either, which is reported as it always was.
+        assert!(b.corrector.fade_to(&b.screen, Correction::Off, b.t0 + FADE).is_err());
+        assert!(!b.corrector.is_fading());
+        assert!(b.shown().is_identity());
+
+        // The same once a fade is on its way: it ends there.
+        let mut b = bench(FADE);
+        b.corrector.apply(&b.screen, Correction::On).unwrap();
+        b.corrector.fade_to(&b.screen, Correction::Off, b.t0).unwrap();
+        assert!(!b.step(FADE / 4));
+        b.ramps.0.borrow_mut().unreadable = true;
+        let (_, wait) = b.corrector.step(b.t0 + FADE / 2);
+        assert_eq!(wait, None);
+        assert!(b.shown().is_identity());
+    }
+
+    #[test]
+    fn a_correction_that_will_not_come_off_is_left_to_the_guard() {
+        let mut b = bench(FADE);
+        b.corrector.apply(&b.screen, Correction::On).unwrap();
+        b.ramps.0.borrow_mut().ignore_writes = true;
+        b.corrector.fade_to(&b.screen, Correction::Off, b.t0).unwrap();
+        assert!(!b.step(FADE / 4));
+        // The steps do not show, so the fade ends, and identity does not show either.
+        let (failed, wait) = b.corrector.step(b.t0 + FADE / 2);
+        assert_eq!((failed.len(), wait), (1, None));
+        assert!(b.corrector.is_releasing(&b.screen.id));
+        assert_eq!(
+            b.corrector.asked(&b.screen.id),
+            Some(Correction::Off),
+            "still asked for: asking again would fade it off all over again"
+        );
+        // The guard takes it off once the display takes writes.
+        b.ramps.0.borrow_mut().ignore_writes = false;
+        b.corrector.verify_and_restore(|_| false);
+        assert!(b.shown().is_identity());
+        assert!(!b.corrector.owes_identity());
+    }
+
+    #[test]
+    fn a_step_that_would_be_the_last_ramp_is_written_whole_and_checked() {
+        let mut b = bench(FADE);
+        b.corrector.fade_to(&b.screen, Correction::On, b.t0).unwrap();
+        assert!(!b.step(FADE / 2));
+        let reads = b.ramps.0.borrow().reads;
+        assert_eq!(reads, 1, "one look at the display when the fade began, none for a step");
+        // So near the end that the blend is the whole correction already.
+        assert!(b.step(FADE * 199 / 200));
+        assert_eq!(b.shown(), full(200.0));
+        assert!(b.ramps.0.borrow().reads > reads, "read back, as any correction written at once is");
     }
 
     #[test]

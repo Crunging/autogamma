@@ -81,8 +81,9 @@ struct Slot {
     issued: Option<Correction>,
     /// Whether the stable native HDR mode is kept through a pre-session swapchain's Unknown verdicts.
     hold: Hold,
-    /// What the correction is about to become, while that is not what was issued, and since when.
-    wanting: Option<(Correction, MonoTime)>,
+    /// What the correction is about to become and under which owner, while that is not what was
+    /// issued, and since when.
+    wanting: Option<(Correction, Option<Owner>, MonoTime)>,
     /// When [`Assessment::early`] begins to say so, while it does not yet.
     early_due: Option<MonoTime>,
 }
@@ -108,12 +109,18 @@ impl Slot {
     ) -> Option<Correction> {
         self.wanting = match (pending, self.issued) {
             (Some(want), Some(issued)) if want != issued => {
-                Some(self.wanting.filter(|(wanted, _)| *wanted == want).unwrap_or((want, now)))
+                // Counted from when this owner began to want it: time another app spent in front
+                // is not time the app in front has looked like it needs the correction.
+                let since = self
+                    .wanting
+                    .filter(|(wanted, who, _)| *wanted == want && *who == owner)
+                    .map_or(now, |(_, _, since)| since);
+                Some((want, owner, since))
             }
             _ => None,
         };
         self.early_due = None;
-        let (want, since) = self.wanting?;
+        let (want, _, since) = self.wanting?;
         let same_app = self.stabilizer.stable().is_some_and(|(stable, _)| stable == owner);
         let due = if same_app && want == Correction::On { since + EARLY_ON_WAIT } else { since };
         self.early_due = (now < due).then_some(due);
@@ -624,6 +631,18 @@ mod tests {
         let left = rig.tick(at(8.0)).remove(LEFT).unwrap();
         assert_eq!((left.pending, left.early), (Some(Correction::Off), Some(Correction::Off)));
         assert_eq!(rig.ctl.next_deadline(), Some(at(8.5)), "only the decision is waited for");
+
+        // The second is counted from when the app in front began to look like SDR, not from a glance
+        // at another app just before: it comes back with its swapchain rebuilt, which reads as SDR.
+        let mut rig = hdr_game_on_left();
+        rig.env.focus(CHAT, LEFT);
+        assert_eq!(rig.tick(at(1.0))[LEFT].early, Some(Correction::On), "another app: at once");
+        rig.env.focus(GAME, LEFT);
+        set(&mut rig, ColorSpace::RGB_FULL_G22_NONE_P709, at(1.2));
+        assert_eq!(rig.tick(at(1.2))[LEFT].early, None, "back before the other app settled");
+        assert_eq!(rig.ctl.next_deadline(), Some(at(2.2)));
+        assert_eq!(rig.tick(at(2.1))[LEFT].early, None);
+        assert_eq!(rig.tick(at(2.2))[LEFT].early, Some(Correction::On));
     }
 
     #[test]

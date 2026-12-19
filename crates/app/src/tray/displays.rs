@@ -260,8 +260,8 @@ impl App {
                 && self.corrector.asked(&known.id) == Some(Correction::On)
                 && let Err(e) = self.corrector.follow_white_level(known)
             {
+                // Asked for again at the next evaluation (see `lean`), with no decision issued again.
                 tracing::warn!(display = known.friendly_name, "applying {}: {e}", Correction::On);
-                self.controller.reissue(&known.id);
             }
         }
     }
