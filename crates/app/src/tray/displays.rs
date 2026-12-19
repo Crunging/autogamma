@@ -4,8 +4,7 @@ use std::time::{Duration, Instant};
 
 use autogamma_core::arbiter::Owner;
 use autogamma_core::policy::Correction;
-use autogamma_core::resolve::Desktop;
-use autogamma_display::{Display, DisplayId, Rect, active_displays};
+use autogamma_display::{Display, DisplayId, active_displays};
 use windows::Win32::UI::WindowsAndMessaging::SetTimer;
 
 use super::settle::{self, DisplayEvent};
@@ -21,14 +20,11 @@ pub(super) struct FadeExperiment {
     early: bool,
     /// The displays whose correction is fading toward a decision not yet made.
     leaning: Vec<DisplayId>,
-    /// The displays that the window their decision rests on filled when it was last in front: a
-    /// fullscreen game or video.
-    filled: Vec<DisplayId>,
 }
 
 impl FadeExperiment {
     pub(super) const fn new(early: bool) -> Self {
-        Self { early, leaning: Vec::new(), filled: Vec::new() }
+        Self { early, leaning: Vec::new() }
     }
 }
 
@@ -71,7 +67,6 @@ impl App {
                 }
             }
         }
-        self.note_filled(&assessments);
         self.assessments = assessments;
 
         match self.controller.next_deadline() {
@@ -132,7 +127,7 @@ impl App {
         if (want != issued) == leaning {
             return;
         }
-        // Nothing leans toward a change a fullscreen window brings: that one shows at once.
+        // Nothing leans toward a change another app brings: that one shows at once.
         if !leaning && !self.may_fade(&a.display, a.owner) {
             return;
         }
@@ -154,42 +149,21 @@ impl App {
         }
     }
 
-    /// Whether a change of `display`'s correction may be faded: the experiment is on, and neither
-    /// `owner` (the window in front there now) nor the window the decision in force rests on fills
-    /// the display. A fullscreen game or video coming or going changes the whole screen at once,
-    /// and the correction changes with it.
+    /// Whether a change of `display`'s correction may be faded: the experiment is on, and `owner`
+    /// (the app in front there now) is the app the decision in force rests on. An app coming to the
+    /// front, or starting, changes what the display shows at once, and the correction changes with
+    /// it. A change under the app that stays in front (a browser starting an HDR video, windowed or
+    /// fullscreen) is the one that shows as a jump.
+    ///
+    /// `self.assessments` is what the last evaluation left: the decision in force until this one.
     fn may_fade(&self, display: &DisplayId, owner: Option<Owner>) -> bool {
-        self.fade.as_ref().is_some_and(|fade| !fade.filled.contains(display)) && !self.fills(owner, display)
-    }
-
-    /// Whether `owner`'s window covers all of `display`.
-    fn fills(&self, owner: Option<Owner>, display: &DisplayId) -> bool {
-        let (Some(owner), Some(screen)) = (owner, self.displays.iter().find(|d| d.id == *display)) else {
-            return false;
-        };
-        self.desktop.client_size(owner.window).is_some_and(|client| covers(client, screen.rect))
-    }
-
-    /// Notes, for the fade experiment, which displays are filled by the window their decision rests
-    /// on. Only while that window is the one in front: once another takes over, what was noted
-    /// stands until the decision follows, so leaving a fullscreen game counts as a fullscreen change.
-    fn note_filled(&mut self, assessments: &[Assessment<DisplayId>]) {
-        if self.fade.is_none() {
-            return;
-        }
-        let seen: Vec<(&DisplayId, bool)> = assessments
+        let before = self
+            .assessments
             .iter()
-            .filter(|a| a.stable.as_ref().is_some_and(|stable| stable.owner == a.owner))
-            .map(|a| (&a.display, self.fills(a.owner, &a.display)))
-            .collect();
-        if let Some(fade) = &mut self.fade {
-            for (display, fills) in seen {
-                fade.filled.retain(|id| id != display);
-                if fills {
-                    fade.filled.push(display.clone());
-                }
-            }
-        }
+            .find(|a| a.display == *display)
+            .and_then(|a| a.stable.as_ref())
+            .and_then(|stable| stable.owner);
+        self.fade.is_some() && same_app(before, owner)
     }
 
     /// The next step of every correction that is fading on or off.
@@ -449,14 +423,9 @@ impl App {
     }
 }
 
-/// Whether a window with a client area of `client` (width and height in pixels) covers a display of
-/// `screen`'s size: fullscreen, borderless or exclusive. A maximized window does not: its title bar
-/// and the taskbar take some of the display.
-fn covers(client: (u32, u32), screen: Rect) -> bool {
-    screen.width() > 0
-        && screen.height() > 0
-        && i64::from(client.0) >= i64::from(screen.width())
-        && i64::from(client.1) >= i64::from(screen.height())
+/// Whether the app in front is the one that was: the same process, whichever of its windows.
+fn same_app(before: Option<Owner>, now: Option<Owner>) -> bool {
+    matches!((before, now), (Some(before), Some(now)) if before.pid == now.pid)
 }
 
 /// Whether `fresh` is `known` but for SDR white levels (or no different at all): the same displays
@@ -476,6 +445,9 @@ fn left_hdr<'a>(managed: &[DisplayId], fresh: &'a [Display]) -> impl Iterator<It
 
 #[cfg(test)]
 mod tests {
+    use autogamma_core::{Hwnd, Pid};
+    use autogamma_display::Rect;
+
     use super::*;
 
     fn display(name: &str, hdr: bool) -> Display {
@@ -491,13 +463,14 @@ mod tests {
     }
 
     #[test]
-    fn only_a_window_as_large_as_the_display_covers_it() {
-        let screen = Rect { left: 3440, top: 0, right: 6880, bottom: 1440 };
-        assert!(covers((3440, 1440), screen), "fullscreen");
-        assert!(covers((3840, 2160), screen), "a game rendering larger than the display");
-        assert!(!covers((3440, 1392), screen), "maximized: the taskbar and title bar are not its own");
-        assert!(!covers((1720, 1440), screen), "snapped to half the display");
-        assert!(!covers((3440, 1440), Rect::default()), "a display not placed yet");
+    fn the_app_in_front_is_the_same_only_when_its_process_is() {
+        let owner = |window, pid| Some(Owner { window: Hwnd(window), pid: Pid(pid) });
+        assert!(same_app(owner(1, 100), owner(1, 100)), "a browser starting an HDR video");
+        assert!(same_app(owner(1, 100), owner(2, 100)), "another window of the same app");
+        assert!(!same_app(owner(1, 100), owner(3, 200)), "a game coming to the front");
+        assert!(!same_app(None, owner(1, 100)), "the first app to own the display");
+        assert!(!same_app(owner(1, 100), None));
+        assert!(!same_app(None, None));
     }
 
     #[test]

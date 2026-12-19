@@ -111,8 +111,9 @@ const TIMER_SETTINGS: usize = 5;
 const TIMER_FADE: usize = 6;
 
 /// An experiment, off unless this is set: the time in milliseconds a correction takes to fade on or
-/// off when a decision changes it, instead of switching at once. Only where no fullscreen window
-/// comes or goes with the change: that changes the whole screen at once anyway.
+/// off when a decision changes it, instead of switching at once. Only under an app that stays in
+/// front (a browser starting an HDR video): another app coming to the front, or starting, changes
+/// what the display shows at once anyway.
 const FADE_ENV: &str = "AUTOGAMMA_FADE_MS";
 /// With [`FADE_ENV`]: set to `1` to start fading at the first sign that a decision will change, and
 /// back if it does not, instead of once the decision is made.
