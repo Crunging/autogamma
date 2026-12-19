@@ -67,6 +67,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{HSTRING, Owned, PCWSTR, w};
 
 use self::dispatch::{Dispatch, Handler};
+use self::displays::Recount;
 use self::event::Event;
 use self::icon::IconSpec;
 use self::link::{LinkStatus, Notify, Shared};
@@ -307,6 +308,8 @@ struct App {
     desktop: Win32Desktop,
     displays: Vec<Display>,
     managed: Vec<DisplayId>,
+    /// Whether `managed` must be worked out again at the next display scan that succeeds.
+    recount: Recount,
     controller: Controller<DisplayId>,
     /// The replica's snapshot count the controller last ticked on. Compared rather than watching the
     /// link go down: the UI thread reads the link's status when it gets to it, and a whole reconnect
@@ -383,6 +386,7 @@ impl App {
             corrector,
             displays,
             managed,
+            recount: Recount::default(),
             controller: Controller::default(),
             snapshots: 0,
             config_file,
