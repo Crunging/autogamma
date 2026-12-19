@@ -654,6 +654,49 @@ impl<D: RampDevice> GammaController<D> {
         failures
     }
 
+    /// Whether `display` shows `ramp` right now, within [`RAMP_MATCH_TOLERANCE`], whoever wrote
+    /// it. A display that cannot be read does not.
+    pub fn shows(&mut self, display: &Display, ramp: &GammaRamp) -> bool {
+        self.device.read(&display.gdi_name).is_ok_and(|shown| shown.matches(ramp, RAMP_MATCH_TOLERANCE))
+    }
+
+    /// Whether `display` still shows the ramp it is guarded with, within [`RAMP_MATCH_TOLERANCE`]:
+    /// `Ok(Some(false))` once something else has replaced it (Windows resets the ramp under a game
+    /// that takes the display), or while a write of it has yet to show. `Ok(None)` where nothing
+    /// is guarded, and an error where the display cannot be read.
+    ///
+    /// A driver that changes ramps on the way in never reads back what was written. There the
+    /// display holds its ramp unless it reads back as identity: that is what a reset leaves, and
+    /// never what such a driver makes of a ramp.
+    pub fn holds(&mut self, display: &Display) -> Result<Option<bool>, RampError> {
+        let Some(guard) = self.guarded.get(&display.id) else { return Ok(None) };
+        let shown = self.device.read(&display.gdi_name)?;
+        Ok(Some(if guard.verifiable {
+            shown.matches(&guard.ramp, RAMP_MATCH_TOLERANCE)
+        } else {
+            !shown.matches(&GammaRamp::IDENTITY, RAMP_MATCH_TOLERANCE)
+        }))
+    }
+
+    /// Puts `ramp` on `display` as one step on the way to another ramp, and guards it. Unlike
+    /// [`set`](Self::set), nothing is read before or after: the next step, or the `set` that ends
+    /// a fade, follows within moments, and a fade is some forty of these.
+    ///
+    /// If the write fails, the display is left unguarded and unsettled, as after `set`.
+    pub fn pass(&mut self, display: &Display, ramp: &GammaRamp) -> Result<(), RampError> {
+        let Display { id, gdi_name, .. } = display;
+        let verifiable =
+            self.guarded.get(id).is_none_or(|guard| guard.verifiable || guard.gdi_name != *gdi_name);
+        let earlier = self.take_owed(id, gdi_name);
+        if let Err(error) = self.device.write(gdi_name, ramp) {
+            self.unsettled.insert(id.clone(), earlier);
+            return Err(error);
+        }
+        let guard = Guard { gdi_name: gdi_name.clone(), ramp: ramp.clone(), verifiable, retry: None };
+        self.guarded.insert(id.clone(), guard);
+        Ok(())
+    }
+
     /// The ramp `id` is guarded with, once read-back has shown it there (or could not be read).
     /// `None` while a write of it that did not show is being retried: the display most likely
     /// still shows something else.
@@ -1110,6 +1153,63 @@ mod tests {
             assert!(ctl.device.on(&d1.gdi_name).is_identity());
             assert!(!ctl.owes_identity());
         }
+    }
+
+    #[test]
+    fn says_whether_a_display_still_holds_its_ramp() {
+        let (mut ctl, d1) = (controller(), display(1));
+        assert_eq!(ctl.holds(&d1).unwrap(), None, "nothing is guarded there");
+        ctl.set(&d1, Some(&correction())).unwrap();
+        assert_eq!(ctl.holds(&d1).unwrap(), Some(true));
+        // Windows resets the ramp under a game that takes the display.
+        ctl.device.hardware.insert(d1.gdi_name.clone(), GammaRamp::IDENTITY);
+        assert_eq!(ctl.holds(&d1).unwrap(), Some(false));
+        // A driver that changes ramps on the way in: a reset shows there too, and nothing else.
+        ctl.guarded.get_mut(&d1.id).unwrap().verifiable = false;
+        assert_eq!(ctl.holds(&d1).unwrap(), Some(false));
+        ctl.device.hardware.insert(d1.gdi_name.clone(), theirs());
+        assert_eq!(ctl.holds(&d1).unwrap(), Some(true));
+        ctl.device.unreadable = true;
+        assert!(ctl.holds(&d1).is_err(), "a display that cannot be read");
+        assert_eq!(ctl.device.writes.len(), 1, "asking writes nothing");
+    }
+
+    #[test]
+    fn a_step_is_written_and_guarded_without_reading_the_display() {
+        let (mut ctl, d1) = (controller(), display(1));
+        let halfway = GammaRamp::IDENTITY.blend(&correction(), 0.5);
+        ctl.device.unreadable = true;
+        ctl.pass(&d1, &halfway).unwrap();
+        ctl.device.unreadable = false;
+        assert_eq!(ctl.device.on(&d1.gdi_name), &halfway);
+        assert_eq!(ctl.applied(&d1.id), Some(&halfway));
+        // It is ours to take off again, like any ramp written here.
+        assert!(ctl.owes_identity());
+        ctl.set(&d1, None).unwrap();
+        assert!(ctl.device.on(&d1.gdi_name).is_identity());
+        assert!(!ctl.owes_identity());
+
+        // A step that fails leaves the display to be put right, as a failed `set` does.
+        ctl.set(&d1, Some(&correction())).unwrap();
+        ctl.device.reject_writes = true;
+        assert!(ctl.pass(&d1, &halfway).is_err());
+        assert_eq!(ctl.applied(&d1.id), None);
+        assert!(ctl.owes_identity());
+        ctl.device.reject_writes = false;
+        assert!(ctl.release_all().is_empty());
+        assert!(ctl.device.on(&d1.gdi_name).is_identity());
+    }
+
+    #[test]
+    fn says_whether_a_display_shows_a_ramp_whoever_wrote_it() {
+        let (mut ctl, d1) = (controller(), display(1));
+        assert!(!ctl.shows(&d1, &correction()), "identity");
+        ctl.device.hardware.insert(d1.gdi_name.clone(), correction());
+        assert!(ctl.shows(&d1, &correction()), "written by an earlier run");
+        assert!(!ctl.shows(&d1, &theirs()));
+        ctl.device.unreadable = true;
+        assert!(!ctl.shows(&d1, &correction()), "a display that cannot be read");
+        assert_eq!(ctl.device.writes.len(), 0);
     }
 
     #[test]

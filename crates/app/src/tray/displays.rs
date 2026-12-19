@@ -7,8 +7,9 @@ use autogamma_display::{Display, DisplayId, active_displays};
 use windows::Win32::UI::WindowsAndMessaging::SetTimer;
 
 use super::settle::{self, DisplayEvent};
-use super::{App, TIMER_DEADLINE, TIMER_DISPLAYS, TIMER_WATCH, outage};
+use super::{App, TIMER_DEADLINE, TIMER_DISPLAYS, TIMER_FADE, TIMER_WATCH, outage};
 use crate::controller::Assessment;
+use crate::corrector::FADE_STEP;
 use crate::live::LiveEnvironment;
 
 impl App {
@@ -19,6 +20,8 @@ impl App {
             drop(replica);
             if self.outage.should_release(Instant::now()) {
                 self.release_for_outage();
+            } else {
+                self.stand_by_decisions();
             }
             self.assessments.clear();
             self.refresh_shell_icon();
@@ -44,6 +47,9 @@ impl App {
             for a in assessments.iter().filter(|a| a.changed) {
                 self.apply(a);
             }
+            for a in &assessments {
+                self.lean(a);
+            }
         }
         self.assessments = assessments;
 
@@ -64,20 +70,88 @@ impl App {
             return;
         };
         let correction = stable.decision.correction;
-        match self.corrector.apply(screen, correction) {
-            Ok(()) => tracing::info!(
-                display = screen.friendly_name,
-                app = stable.exe.as_deref().unwrap_or("-"),
-                mode = %stable.mode,
-                %correction,
-                reason = stable.decision.reason.label(),
-                "applied",
-            ),
+        // Faded there, from wherever the display is. Most often it is there already, or on its
+        // way: it started when the verdict behind this decision first showed (see `lean`).
+        match self.corrector.fade_to(screen, correction, Instant::now()) {
+            Ok(fading) => {
+                tracing::info!(
+                    display = screen.friendly_name,
+                    app = stable.exe.as_deref().unwrap_or("-"),
+                    mode = %stable.mode,
+                    %correction,
+                    reason = stable.decision.reason.label(),
+                    "applied",
+                );
+                if fading {
+                    self.set_timer(TIMER_FADE, Some(FADE_STEP));
+                }
+            }
             Err(e) => {
                 tracing::warn!(display = screen.friendly_name, "applying {correction}: {e}");
                 self.controller.reissue(&a.display);
             }
         }
+    }
+
+    /// Starts a display's correction on its way before its decision is made. While a verdict that
+    /// would change the decision waits out its hold, the correction fades toward what it becomes if
+    /// the verdict holds, and fades back from wherever it got to if the verdict does not. When it
+    /// may start is the controller's call ([`Assessment::early`]).
+    ///
+    /// The holds still make every decision, when they always did. Most of them no longer delay
+    /// what shows: a correction that used to jump a quarter or half a second after the change in
+    /// front of it now moves with that change.
+    ///
+    /// This is also what asks again for a correction whose write failed, on its way or at the end
+    /// of a fade: the corrector no longer counts that one as asked for.
+    fn lean(&mut self, a: &Assessment<DisplayId>) {
+        let Some(issued) = self.controller.issued(&a.display) else { return };
+        self.head_for(&a.display, a.early.unwrap_or(issued));
+    }
+
+    /// The service is not answering, so nothing is known of what is in front: a correction that had
+    /// started toward a decision not yet made goes back to the last one that was. A display handed
+    /// back (paused, or the service gone too long) is asked for nothing and stays as it is.
+    fn stand_by_decisions(&mut self) {
+        for id in self.managed.clone() {
+            if let Some(issued) = self.controller.issued(&id)
+                && self.corrector.asked(&id).is_some_and(|asked| asked != issued)
+            {
+                self.head_for(&id, issued);
+            }
+        }
+    }
+
+    /// Sends `display`'s correction on its way to `want`, unless that is what it was last asked for.
+    fn head_for(&mut self, display: &DisplayId, want: Correction) {
+        if self.corrector.asked(display) == Some(want) {
+            return;
+        }
+        let Some(screen) = self.displays.iter().find(|d| d.id == *display) else { return };
+        match self.corrector.fade_to(screen, want, Instant::now()) {
+            Ok(fading) => {
+                tracing::debug!(display = screen.friendly_name, toward = %want, "heading");
+                if fading {
+                    self.set_timer(TIMER_FADE, Some(FADE_STEP));
+                }
+            }
+            Err(e) => tracing::warn!(display = screen.friendly_name, "applying {want}: {e}"),
+        }
+    }
+
+    /// The next step of every correction that is fading on or off.
+    pub(super) fn fade_step(&mut self) {
+        self.kill_timer(TIMER_FADE);
+        let (failed, wait) = self.corrector.step(Instant::now());
+        // Asked for again at the next evaluation (see `lean`). The decision stands, so it is not
+        // issued again: that would log a decision nobody made.
+        for (id, e) in failed {
+            tracing::warn!(display = %id, "finishing a fade: {e}");
+        }
+        if wait.is_none() {
+            self.refresh_shell_icon();
+        }
+        self.set_timer(TIMER_FADE, wait);
     }
 
     /// Notes a display event and (re)starts the wait for the displays to settle.
@@ -179,14 +253,15 @@ impl App {
             );
             *known = fresh;
             self.watch.level_followed();
-            // By the decision, not by what the display shows: a correction still being retried
-            // there is retried for the new level.
+            // By what the display was last asked for, not by what it shows: a correction still
+            // being retried there is retried for the new level, one fading on fades to it, and one
+            // fading off ahead of its decision is left to go.
             if !self.config.paused
-                && self.controller.issued(&known.id) == Some(Correction::On)
-                && let Err(e) = self.corrector.apply(known, Correction::On)
+                && self.corrector.asked(&known.id) == Some(Correction::On)
+                && let Err(e) = self.corrector.follow_white_level(known)
             {
+                // Asked for again at the next evaluation (see `lean`), with no decision issued again.
                 tracing::warn!(display = known.friendly_name, "applying {}: {e}", Correction::On);
-                self.controller.reissue(&known.id);
             }
         }
     }
@@ -220,14 +295,14 @@ impl App {
     /// a moment (see [`super::watch`]).
     pub(super) fn watch_closely(&mut self) {
         let wait = self.watch.start(Instant::now());
-        self.set_watch_timer(wait);
+        self.set_timer(TIMER_WATCH, wait);
     }
 
     /// A monitor's stored settings changed: its SDR white level may be new, and a ramp reset may
     /// follow. Check the displays closely for a moment.
     pub(super) fn monitor_settings_changed(&mut self) {
         let wait = self.watch.follow(Instant::now());
-        self.set_watch_timer(wait);
+        self.set_timer(TIMER_WATCH, wait);
     }
 
     /// A close check: a new SDR white level is followed, and a correction something replaced is put
@@ -264,14 +339,15 @@ impl App {
         }
         let restored = self.restore_ramps();
         let wait = self.watch.checked(Instant::now(), restored);
-        self.set_watch_timer(wait);
+        self.set_timer(TIMER_WATCH, wait);
     }
 
-    fn set_watch_timer(&self, wait: Option<Duration>) {
+    /// Starts timer `id` to fire after `wait`, if there is one.
+    fn set_timer(&self, id: usize, wait: Option<Duration>) {
         if let Some(wait) = wait {
             let wait = u32::try_from(wait.as_millis()).unwrap_or(u32::MAX);
             // SAFETY: our window.
-            unsafe { SetTimer(Some(self.hwnd), TIMER_WATCH, wait, None) };
+            unsafe { SetTimer(Some(self.hwnd), id, wait, None) };
         }
     }
 
