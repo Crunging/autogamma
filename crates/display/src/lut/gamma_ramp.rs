@@ -140,6 +140,32 @@ impl GammaRamp {
     pub fn matches(&self, other: &Self, tolerance: u16) -> bool {
         self.max_abs_diff(other) <= tolerance
     }
+
+    /// The ramp `weight` of the way from this one to `other`, entry by entry: this ramp at 0,
+    /// `other` at 1. A weight outside that range is taken as the nearer end, and one that is not a
+    /// number as 0. Every entry lies between the two ramps' entries, so a blend of two ramps
+    /// Windows accepts is one it accepts.
+    #[must_use]
+    pub fn blend(&self, other: &Self, weight: f64) -> Self {
+        let weight = clamp_finite(weight, 0.0, 1.0, 0.0);
+        Self {
+            red: blend_channel(&self.red, &other.red, weight),
+            green: blend_channel(&self.green, &other.green, weight),
+            blue: blend_channel(&self.blue, &other.blue, weight),
+        }
+    }
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "rounded, and between two u16 values"
+)]
+fn blend_channel(from: &[u16; RAMP_SIZE], to: &[u16; RAMP_SIZE], weight: f64) -> [u16; RAMP_SIZE] {
+    std::array::from_fn(|index| {
+        let (from, to) = (f64::from(from[index]), f64::from(to[index]));
+        (from + (to - from) * weight).round() as u16
+    })
 }
 
 impl Default for GammaRamp {
@@ -253,6 +279,25 @@ mod tests {
 
     fn linear_lut(len: u16) -> Vec<f64> {
         (0..len).map(|i| f64::from(i) / f64::from(len - 1)).collect()
+    }
+
+    #[test]
+    fn a_blend_runs_from_one_ramp_to_the_other_and_stays_between_them() {
+        let (identity, correction) =
+            (GammaRamp::IDENTITY, GammaRamp::hdr_correction(GammaTarget::Gamma22, 200.0, true));
+        assert_eq!(identity.blend(&correction, 0.0), identity);
+        assert_eq!(identity.blend(&correction, 1.0), correction);
+        assert_eq!(identity.blend(&correction, -3.0), identity);
+        assert_eq!(identity.blend(&correction, 7.0), correction);
+        assert_eq!(identity.blend(&correction, f64::NAN), identity);
+
+        let half = identity.blend(&correction, 0.5);
+        for ((from, to), mixed) in identity.green.iter().zip(&correction.green).zip(&half.green) {
+            assert!((*from.min(to)..=*from.max(to)).contains(mixed));
+            assert!(mixed.abs_diff(*from).abs_diff(mixed.abs_diff(*to)) <= 1, "half way, to rounding");
+        }
+        assert!(half.fits_gdi_envelope(), "a blend of two ramps Windows accepts is one it accepts");
+        assert!(half.max_abs_diff(&identity) < correction.max_abs_diff(&identity));
     }
 
     #[test]

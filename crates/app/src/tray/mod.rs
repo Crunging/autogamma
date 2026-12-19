@@ -78,7 +78,7 @@ use self::updates::{UpdateDone, Updates};
 use self::watch::Watch;
 use crate::config::{self, Config, ConfigError, ConfigFile};
 use crate::controller::{Assessment, Controller};
-use crate::corrector::Corrector;
+use crate::corrector::{Corrector, FADE};
 use crate::desktop::Win32Desktop;
 use crate::install::autostart;
 use crate::replica;
@@ -106,6 +106,8 @@ const TIMER_DISPLAYS: usize = 3;
 const TIMER_WATCH: usize = 4;
 /// The settings folder has been quiet for [`SETTINGS_QUIET`].
 const TIMER_SETTINGS: usize = 5;
+/// The next step of a correction fading on or off.
+const TIMER_FADE: usize = 6;
 
 /// How long the settings folder must stay unchanged before the file is read: a program saving it may
 /// empty it first and write it a moment later, and what is there in between is not what was saved.
@@ -359,6 +361,8 @@ impl App {
             Vec::new()
         });
         let managed = config.managed_ids(&displays);
+        let mut corrector = Corrector::new(config.gamma.into());
+        corrector.set_fade(FADE);
         Self {
             hwnd,
             instance_mutex: Some(instance),
@@ -369,7 +373,7 @@ impl App {
             display_power_notify: None,
             status: LinkStatus::Connecting,
             desktop: Win32Desktop::new(),
-            corrector: Corrector::new(config.gamma.into()),
+            corrector,
             displays,
             managed,
             controller: Controller::default(),
@@ -513,6 +517,11 @@ impl App {
         // failed is retried until it is gone.
         if !checked_elsewhere {
             self.restore_ramps();
+        }
+        // A fade's own timer carries it on. Should that timer ever fail to come, this does, so no
+        // display is left part of the way.
+        if self.corrector.is_fading() {
+            self.fade_step();
         }
         self.update_tick();
         self.evaluate();
@@ -858,6 +867,7 @@ impl Handler for App {
                 self.read_settings();
             }
             Event::CloseCheck => self.close_check(),
+            Event::FadeStep => self.fade_step(),
             Event::LinkChanged => self.on_link_status(),
             Event::WorkDone => self.drain_work(),
             Event::AnotherInstance => {
