@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use autogamma_core::arbiter::{Arbiter, Focus, Owner};
 use autogamma_core::policy::{Correction, Decision, Policy};
-use autogamma_core::resolve::{Desktop, Evidence, ResolveConfig, Source, Target, Verdict, resolve};
-use autogamma_core::stabilizer::{Stabilizer, StabilizerConfig};
+use autogamma_core::resolve::{Desktop, Evidence, Source, Target, Verdict, resolve};
+use autogamma_core::stabilizer::Stabilizer;
 use autogamma_core::state::SwapChain;
 use autogamma_core::video::VideoActivity;
 use autogamma_core::{MonoTime, Pid, PresentationMode, PresentationState, SwapChainKey};
@@ -90,7 +90,7 @@ struct Slot {
 impl Slot {
     fn new() -> Self {
         Self {
-            stabilizer: Stabilizer::new(StabilizerConfig::default()),
+            stabilizer: Stabilizer::new(),
             issued: None,
             hold: Hold::Ready,
             wanting: None,
@@ -224,14 +224,13 @@ impl<D: Clone + Eq + Hash + fmt::Debug> Controller<D> {
         self.arbiter.update(env.focus(), |owner| env.shown_on(owner));
         self.slots.retain(|display, _| managed.contains(display));
 
-        let cfg = ResolveConfig::default();
         managed
             .iter()
             .map(|display| {
                 let slot = self.slots.entry(display.clone()).or_insert_with(Slot::new);
                 let owner = self.arbiter.owner(display);
                 let verdict = owner.map_or_else(Verdict::unknown, |o| {
-                    resolve(state, video, Target { window: o.window, pid: o.pid }, now, env, &cfg)
+                    resolve(state, video, Target { window: o.window, pid: o.pid }, now, env)
                 });
                 let mode = slot.mode_for(owner, &verdict);
                 if slot.stabilizer.update(owner, mode, now).is_some() {

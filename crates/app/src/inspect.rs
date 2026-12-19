@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, bail};
 use autogamma_core::protocol::write_message;
-use autogamma_core::resolve::{Desktop as _, Evidence, ResolveConfig, Target, resolve};
+use autogamma_core::resolve::{Desktop as _, Evidence, Target, resolve};
 use autogamma_core::state::{History, SwapChain};
 use autogamma_core::video::{ProcessVideo, VideoActivity, VideoDepth};
 use autogamma_core::{MonoTime, Pid, PresentationState};
@@ -62,7 +62,6 @@ pub fn run(opts: &InspectOptions) -> anyhow::Result<()> {
     })?;
 
     let desktop = Win32Desktop::new();
-    let cfg = ResolveConfig::default();
     let mut replica = Replica::new();
     let mut shown: Option<String> = None;
     let started = Instant::now();
@@ -89,7 +88,6 @@ pub fn run(opts: &InspectOptions) -> anyhow::Result<()> {
             &desktop,
             opts.exe.as_deref(),
             autogamma_etw::now(),
-            &cfg,
         )?;
         if shown.as_ref() != Some(&report.key) {
             println!("\n[{}]\n{}", local_time(), report.text);
@@ -112,7 +110,6 @@ impl Report {
         desktop: &Win32Desktop,
         exe: Option<&str>,
         now: MonoTime,
-        cfg: &ResolveConfig,
     ) -> anyhow::Result<Self> {
         let owned = |window| Some(Target { window, pid: window_owner(window)? });
         let (targets, roots): (Vec<Target>, Vec<Pid>) = if let Some(exe) = exe {
@@ -137,7 +134,7 @@ impl Report {
             report.line("no visible window", "none");
         }
         for target in &targets {
-            let verdict = resolve(state, video, *target, now, desktop, cfg);
+            let verdict = resolve(state, video, *target, now, desktop);
             let name = desktop.exe_name(target.pid).unwrap_or_else(|| format!("pid {}", target.pid));
             let class = window_class(target.window).unwrap_or_default();
             let mut key = format!("{}|{}|{}", target.window, verdict.mode, verdict.source);

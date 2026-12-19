@@ -384,7 +384,7 @@ mod tests {
     use std::sync::{Arc, Mutex, PoisonError};
 
     use autogamma_core::protocol::ServerMessage;
-    use autogamma_core::resolve::{Evidence, MatchedBy, ResolveConfig, Target, Verdict, resolve};
+    use autogamma_core::resolve::{Evidence, MatchedBy, Target, Verdict, resolve};
     use autogamma_core::{
         ColorSpace, Format, MonoTime, Observation, PresentationMode, Stamped, SwapChainDesc, SwapChainKey,
     };
@@ -520,7 +520,7 @@ mod tests {
         desktop.front_window(window, pid);
         let target = Target { window, pid };
         let view = InFront { desktop, window, pid };
-        let verdict = resolve(replica.state(), replica.video(), target, T, &view, &ResolveConfig::default());
+        let verdict = resolve(replica.state(), replica.video(), target, T, &view);
         (verdict, desktop.exe_name(pid).unwrap_or_default())
     }
 
