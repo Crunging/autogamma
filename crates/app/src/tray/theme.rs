@@ -11,8 +11,9 @@ use windows::Wdk::System::SystemServices::RtlGetVersion;
 use windows::Win32::Foundation::LPARAM;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
 use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
-use windows::core::{PCSTR, PCWSTR, w};
+use windows::core::{PCSTR, w};
 
+use super::event::setting_area;
 use crate::win::size_u32;
 
 /// Windows 10 1903, the first build whose uxtheme has all three exports at these ordinals.
@@ -98,10 +99,7 @@ pub(super) fn on_setting_change(lparam: LPARAM) {
 
 /// Whether a `WM_SETTINGCHANGE` `lParam` names the app theme's area.
 fn names_theme_area(lparam: LPARAM) -> bool {
-    let area = PCWSTR(std::ptr::with_exposed_provenance(lparam.0.cast_unsigned()));
-    // SAFETY: the lParam of WM_SETTINGCHANGE is null or a NUL-terminated string, valid while the message
-    // is handled.
-    !area.is_null() && unsafe { area.to_string() }.is_ok_and(|area| area.eq_ignore_ascii_case(THEME_AREA))
+    setting_area(lparam).is_some_and(|area| area.eq_ignore_ascii_case(THEME_AREA))
 }
 
 /// The Windows build number, as `RtlGetVersion` reports it whatever the process's manifest declares

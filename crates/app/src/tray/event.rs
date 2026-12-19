@@ -10,6 +10,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WTS_REMOTE_CONNECT, WTS_SESSION_UNLOCK,
 };
 
+use windows::core::PCWSTR;
+
 use super::menu::{Activation, Command};
 use super::modal::FollowUp;
 use super::{
@@ -105,7 +107,8 @@ impl Event {
                 TIMER_FADE => Self::FadeStep,
                 _ => return None,
             },
-            WM_DISPLAYCHANGE | WM_SETTINGCHANGE => Self::DisplaysChanged,
+            WM_DISPLAYCHANGE => Self::DisplaysChanged,
+            WM_SETTINGCHANGE if !names_unrelated_area(lparam) => Self::DisplaysChanged,
             WM_POWERBROADCAST => match u32::try_from(wparam.0).unwrap_or(0) {
                 PBT_APMRESUMEAUTOMATIC => Self::Resumed,
                 PBT_POWERSETTINGCHANGE => Self::DisplayPower(session_display_state(lparam)?),
@@ -171,6 +174,32 @@ fn activation(event: u32, wparam: WPARAM) -> Option<Activation> {
 fn anchor(wparam: WPARAM) -> POINT {
     let word = |shift: u32| i32::from(u16::try_from((wparam.0 >> shift) & 0xFFFF).unwrap_or(0).cast_signed());
     POINT { x: word(0), y: word(16) }
+}
+
+/// Areas a `WM_SETTINGCHANGE` names (its `lParam`) that are known to be about something other than
+/// the displays: the environment, regional formats, group policy, and the app and window themes.
+/// Windows and programs broadcast these often, and each would otherwise rescan the displays and hold
+/// the heartbeat's checks off while they settle. Any other area, or none, still counts as a display
+/// change: nothing a display change might come with is lost. The menu's theme follows its own area
+/// whatever this says (see [`super::theme`]).
+const UNRELATED_AREAS: &[&str] =
+    &["Environment", "intl", "Policy", "ImmersiveColorSet", "WindowsThemeElement"];
+
+/// The area a `WM_SETTINGCHANGE` names in its `lParam`, if it names one. Only while the message is
+/// dispatched.
+pub(super) fn setting_area(lparam: LPARAM) -> Option<String> {
+    let area = PCWSTR(std::ptr::with_exposed_provenance(lparam.0.cast_unsigned()));
+    if area.is_null() {
+        return None;
+    }
+    // SAFETY: the lParam of WM_SETTINGCHANGE is null or a NUL-terminated string, valid while the message
+    // is handled.
+    unsafe { area.to_string() }.ok()
+}
+
+/// Whether a `WM_SETTINGCHANGE` names an area known to have nothing to do with the displays.
+fn names_unrelated_area(lparam: LPARAM) -> bool {
+    setting_area(lparam).is_some_and(|area| UNRELATED_AREAS.iter().any(|a| a.eq_ignore_ascii_case(&area)))
 }
 
 /// The new state of the session's display, if `lparam` of a `PBT_POWERSETTINGCHANGE` reports
@@ -272,10 +301,27 @@ mod tests {
 
     #[test]
     fn display_changes_keep_nothing_of_lparam() {
-        let area = windows::core::HSTRING::from("ImmersiveColorSet");
+        let area = windows::core::HSTRING::from("UserInteractionMode");
         let lparam = area.as_ptr().expose_provenance().cast_signed();
         assert_eq!(event(WM_SETTINGCHANGE, 0, lparam), Some(Event::DisplaysChanged));
         assert_eq!(event(WM_DISPLAYCHANGE, 32, 0x0438_0780), Some(Event::DisplaysChanged));
+    }
+
+    #[test]
+    fn settings_broadcasts_about_something_else_are_no_display_change() {
+        let setting = |area: &str| {
+            let area = windows::core::HSTRING::from(area);
+            event(WM_SETTINGCHANGE, 0, area.as_ptr().expose_provenance().cast_signed())
+        };
+        for unrelated in ["Environment", "intl", "Policy", "ImmersiveColorSet", "WindowsThemeElement", "INTL"]
+        {
+            assert_eq!(setting(unrelated), None, "{unrelated}");
+        }
+        // Anything else counts, as does a broadcast that names no area (SystemParametersInfo's).
+        for other in ["", "TraySettings", "Something new"] {
+            assert_eq!(setting(other), Some(Event::DisplaysChanged), "{other:?}");
+        }
+        assert_eq!(event(WM_SETTINGCHANGE, 0x2F, 0), Some(Event::DisplaysChanged), "SPI_SETWORKAREA");
     }
 
     #[test]
