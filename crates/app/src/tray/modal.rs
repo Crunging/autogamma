@@ -2,14 +2,24 @@
 //!
 //! One is open at a time. Dialogs wait their turn in the order they were asked for, and a follow-up
 //! to an answer runs against the app as it is once the dialog closes, however long it stayed open.
-//! A click on the icon while anything is open or about to open opens no menu.
+//! A click on the icon while anything is open or about to open opens no menu, and nor does the click
+//! on the icon that closed the menu.
 
 use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 
 use windows::Win32::UI::WindowsAndMessaging::{
     IDOK, IDYES, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_OKCANCEL, MB_SETFOREGROUND,
     MB_TOPMOST, MB_YESNO, MESSAGEBOX_RESULT, MESSAGEBOX_STYLE,
 };
+
+use super::menu::Activation;
+
+/// For how long after the menu closes a click on the icon is the click that closed it. A click outside
+/// the menu closes it as the button goes down and is then passed on, and the shell reports a click on
+/// the icon once the button is back up: by then the menu is gone, and would open again. Windows'
+/// default double-click time, far longer than a click takes.
+const CLOSING_CLICK: Duration = Duration::from_millis(500);
 
 /// A message box.
 #[derive(Debug, PartialEq, Eq)]
@@ -63,8 +73,9 @@ impl Dialog {
 /// A menu or dialog the app asked for.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Modal {
-    /// Built from the app's state when it opens, not when it was asked for.
-    Menu,
+    /// Built from the app's state when it opens, not when it was asked for; where it opens follows
+    /// from how the icon was activated.
+    Menu(Activation),
     Dialog(Dialog),
 }
 
@@ -79,14 +90,19 @@ enum Kind {
 pub(super) struct Modals {
     waiting: VecDeque<Modal>,
     open: Option<Kind>,
+    /// When the menu last closed.
+    menu_closed: Option<Instant>,
 }
 
 impl Modals {
-    /// The icon was clicked: the menu opens next, unless something is open or about to open. A click
-    /// while the menu is open is the click that closes it.
-    pub(super) fn menu(&mut self) {
-        if self.open.is_none() && self.waiting.is_empty() {
-            self.waiting.push_back(Modal::Menu);
+    /// The icon was activated at `now`: the menu opens next, unless something is open or about to
+    /// open. A click while the menu is open, or as it has just closed (see [`CLOSING_CLICK`]), is the
+    /// click that closes it. Not a key: keys go to the menu while it is open.
+    pub(super) fn menu(&mut self, activation: Activation, now: Instant) {
+        let closing = !matches!(activation, Activation::Keyboard(_))
+            && self.menu_closed.is_some_and(|closed| now.saturating_duration_since(closed) < CLOSING_CLICK);
+        if self.open.is_none() && self.waiting.is_empty() && !closing {
+            self.waiting.push_back(Modal::Menu(activation));
         }
     }
 
@@ -107,23 +123,28 @@ impl Modals {
         }
         let next = self.waiting.pop_front()?;
         self.open = Some(match next {
-            Modal::Menu => Kind::Menu,
+            Modal::Menu(_) => Kind::Menu,
             Modal::Dialog(_) => Kind::Dialog,
         });
         Some(next)
     }
 
-    /// The menu or dialog that was open has closed.
-    pub(super) fn closed(&mut self) {
-        self.open = None;
+    /// The menu or dialog that was open has closed, at `now`.
+    pub(super) fn closed(&mut self, now: Instant) {
+        if self.open.take() == Some(Kind::Menu) {
+            self.menu_closed = Some(now);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use windows::Win32::Foundation::POINT;
     use windows::Win32::UI::WindowsAndMessaging::{IDCANCEL, IDNO};
 
     use super::*;
+
+    const CLICK: Activation = Activation::Pointer;
 
     fn error(text: &str) -> Dialog {
         Dialog::Error(text.into())
@@ -132,40 +153,72 @@ mod tests {
     #[test]
     fn one_menu_opens_however_often_the_icon_is_clicked() {
         let mut modals = Modals::default();
-        modals.menu();
-        modals.menu();
-        assert_eq!(modals.next(), Some(Modal::Menu));
-        modals.menu();
+        let t = Instant::now();
+        modals.menu(CLICK, t);
+        modals.menu(CLICK, t);
+        assert_eq!(modals.next(), Some(Modal::Menu(CLICK)));
+        modals.menu(CLICK, t);
         assert_eq!(modals.next(), None, "the menu is open");
-        modals.closed();
+        modals.closed(t);
         assert_eq!(modals.next(), None, "the clicks while it was open asked for nothing");
+    }
+
+    #[test]
+    fn the_click_on_the_icon_that_closes_the_menu_does_not_open_it_again() {
+        let ms = Duration::from_millis;
+        let mut modals = Modals::default();
+        let t = Instant::now();
+        modals.menu(CLICK, t);
+        assert_eq!(modals.next(), Some(Modal::Menu(CLICK)));
+        // The menu closes as the button goes down on the icon, and the shell reports the click on the
+        // icon once it is back up.
+        modals.closed(t);
+        modals.menu(CLICK, t + ms(150));
+        modals.menu(Activation::ContextMenu, t + ms(150));
+        assert_eq!(modals.next(), None, "a left or right click");
+        // A key is never that click, and a click once that one is over is a new one.
+        let key = Activation::Keyboard(POINT { x: 3300, y: 1400 });
+        modals.menu(key, t + ms(200));
+        assert_eq!(modals.next(), Some(Modal::Menu(key)));
+        modals.closed(t + ms(300));
+        modals.menu(CLICK, t + ms(300) + CLOSING_CLICK);
+        assert_eq!(modals.next(), Some(Modal::Menu(CLICK)));
+        // A dialog closing leaves a click alone.
+        modals.closed(t + ms(2000));
+        modals.dialog(error("failed"));
+        assert_eq!(modals.next(), Some(Modal::Dialog(error("failed"))));
+        modals.closed(t + ms(3000) + CLOSING_CLICK);
+        modals.menu(CLICK, t + ms(3000) + CLOSING_CLICK);
+        assert_eq!(modals.next(), Some(Modal::Menu(CLICK)));
     }
 
     #[test]
     fn dialogs_open_one_at_a_time_in_order() {
         let mut modals = Modals::default();
+        let t = Instant::now();
         modals.dialog(error("first"));
         modals.dialog(error("second"));
         assert_eq!(modals.next(), Some(Modal::Dialog(error("first"))));
         modals.dialog(error("third"));
         assert_eq!(modals.next(), None);
         for text in ["second", "third"] {
-            modals.closed();
+            modals.closed(t);
             assert_eq!(modals.next(), Some(Modal::Dialog(error(text))));
         }
-        modals.closed();
+        modals.closed(t);
         assert_eq!(modals.next(), None);
     }
 
     #[test]
     fn a_click_while_a_dialog_is_open_or_waiting_opens_no_menu() {
         let mut modals = Modals::default();
+        let t = Instant::now();
         modals.dialog(error("waiting"));
-        modals.menu();
+        modals.menu(CLICK, t);
         assert_eq!(modals.next(), Some(Modal::Dialog(error("waiting"))));
         assert!(modals.dialog_open());
-        modals.menu();
-        modals.closed();
+        modals.menu(CLICK, t);
+        modals.closed(t);
         assert!(!modals.dialog_open());
         assert_eq!(modals.next(), None);
     }
@@ -173,12 +226,13 @@ mod tests {
     #[test]
     fn a_dialog_asked_for_while_the_menu_is_open_opens_after_it() {
         let mut modals = Modals::default();
-        modals.menu();
-        assert_eq!(modals.next(), Some(Modal::Menu));
+        let t = Instant::now();
+        modals.menu(CLICK, t);
+        assert_eq!(modals.next(), Some(Modal::Menu(CLICK)));
         assert!(!modals.dialog_open());
         modals.dialog(error("from a worker"));
         assert_eq!(modals.next(), None);
-        modals.closed();
+        modals.closed(t);
         assert_eq!(modals.next(), Some(Modal::Dialog(error("from a worker"))));
     }
 

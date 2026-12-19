@@ -71,7 +71,7 @@ use self::displays::Recount;
 use self::event::Event;
 use self::icon::IconSpec;
 use self::link::{LinkStatus, Notify, Shared};
-use self::menu::{Command, Entry, MenuState};
+use self::menu::{Activation, Command, Entry, MenuState};
 use self::modal::{Dialog, FollowUp, Modal, Modals};
 use self::outage::Outage;
 use self::settle::{DisplayEvent, DisplayPower, Settle};
@@ -629,11 +629,11 @@ impl App {
 
     // ---- menu and dialogs ---------------------------------------------------------------------
 
-    fn icon_clicked(&mut self) {
+    fn icon_clicked(&mut self, activation: Activation) {
         // The menu would cover a question still waiting for an answer, which may be behind other
         // windows: bring the question forward instead.
         if !self.modals.dialog_open() {
-            self.modals.menu();
+            self.modals.menu(activation, Instant::now());
             return;
         }
         // SAFETY: our window. While a dialog is open, it is the enabled pop-up our window owns.
@@ -813,7 +813,7 @@ impl App {
 
 /// A menu or dialog, ready to open.
 enum Show {
-    Menu(Vec<Entry>),
+    Menu(Vec<Entry>, Activation),
     Dialog(Dialog),
 }
 
@@ -830,7 +830,7 @@ impl Handler for App {
         // something a notice should have brought.
         let _acting = tracing::info_span!("event", cause = %event.cause()).entered();
         match event {
-            Event::IconClicked => self.icon_clicked(),
+            Event::IconClicked(activation) => self.icon_clicked(activation),
             // Not a reason to watch closely, though a game that rebuilds its swapchain without
             // leaving the front gets its ramp reset too: on a busy desktop some app or other changes
             // how it presents many times a minute, and the close checks would hardly ever stop. The
@@ -919,13 +919,13 @@ impl Handler for App {
                 self.refresh_shell_icon();
             }
             Event::MenuClosed(command) => {
-                self.modals.closed();
+                self.modals.closed(Instant::now());
                 if let Some(command) = command {
                     self.run_command(command);
                 }
             }
             Event::DialogClosed(follow_up) => {
-                self.modals.closed();
+                self.modals.closed(Instant::now());
                 if let Some(follow_up) = follow_up {
                     self.follow_up(follow_up);
                 }
@@ -939,14 +939,14 @@ impl Handler for App {
         }
         Some(match self.modals.next()? {
             // Showing the app as it is now, when the menu opens.
-            Modal::Menu => Show::Menu(menu::build(&self.menu_state())),
+            Modal::Menu(activation) => Show::Menu(menu::build(&self.menu_state()), activation),
             Modal::Dialog(dialog) => Show::Dialog(dialog),
         })
     }
 
     fn open(show: Show) -> Event {
         match show {
-            Show::Menu(entries) => Event::MenuClosed(menu::show(window(), &entries)),
+            Show::Menu(entries, activation) => Event::MenuClosed(menu::show(window(), &entries, activation)),
             Show::Dialog(dialog) => {
                 let answer = message_box(Some(window()), dialog.text(), dialog.style());
                 Event::DialogClosed(dialog.follow_up(answer))

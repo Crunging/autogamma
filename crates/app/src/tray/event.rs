@@ -1,6 +1,6 @@
 //! What the window's messages mean to the app.
 
-use windows::Win32::Foundation::{LPARAM, WPARAM};
+use windows::Win32::Foundation::{LPARAM, POINT, WPARAM};
 use windows::Win32::System::Power::POWERBROADCAST_SETTING;
 use windows::Win32::System::SystemServices::GUID_SESSION_DISPLAY_STATUS;
 use windows::Win32::UI::Shell::{NIN_BALLOONUSERCLICK, NIN_SELECT};
@@ -10,7 +10,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WTS_REMOTE_CONNECT, WTS_SESSION_UNLOCK,
 };
 
-use super::menu::Command;
+use super::menu::{Activation, Command};
 use super::modal::FollowUp;
 use super::{
     TIMER_DEADLINE, TIMER_DISPLAYS, TIMER_FADE, TIMER_HEARTBEAT, TIMER_SETTINGS, TIMER_WATCH,
@@ -27,7 +27,7 @@ const NIN_KEYSELECT: u32 = NIN_SELECT | 0x1;
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Event {
     /// The icon was clicked, activated from the keyboard, or its notification clicked.
-    IconClicked,
+    IconClicked(Activation),
     /// The service's state changed.
     StateChanged,
     /// Focus or a window's placement changed.
@@ -87,10 +87,7 @@ impl Event {
             WM_APP_TRAY => {
                 // NOTIFYICON_VERSION_4: the event is in the low word of lParam.
                 let event = u32::try_from(lparam.0 & 0xFFFF).unwrap_or(0);
-                if ![WM_CONTEXTMENU, NIN_SELECT, NIN_KEYSELECT, NIN_BALLOONUSERCLICK].contains(&event) {
-                    return None;
-                }
-                Self::IconClicked
+                Self::IconClicked(activation(event, wparam)?)
             }
             WM_APP_STATE => Self::StateChanged,
             WM_APP_FOCUS => Self::FocusChanged,
@@ -133,7 +130,7 @@ impl Event {
     /// above all whether the heartbeat was the first to find something a notice should have brought.
     pub(super) const fn cause(&self) -> &'static str {
         match self {
-            Self::IconClicked => "icon",
+            Self::IconClicked(_) => "icon",
             Self::StateChanged => "state",
             Self::FocusChanged => "focus",
             Self::LinkChanged => "link",
@@ -155,6 +152,25 @@ impl Event {
             Self::DialogClosed(_) => "dialog",
         }
     }
+}
+
+/// How the tray icon's notification `event` activated it, if it did. With `NOTIFYICON_VERSION_4`,
+/// `wparam` holds where a selection was made, and for one made from the keyboard that is the icon's
+/// top-left corner. A shortcut menu asked for (`WM_CONTEXTMENU`) has no such point documented.
+fn activation(event: u32, wparam: WPARAM) -> Option<Activation> {
+    match event {
+        NIN_SELECT | NIN_BALLOONUSERCLICK => Some(Activation::Pointer),
+        NIN_KEYSELECT => Some(Activation::Keyboard(anchor(wparam))),
+        WM_CONTEXTMENU => Some(Activation::ContextMenu),
+        _ => None,
+    }
+}
+
+/// The point in `wparam`, as `GET_X_LPARAM` and `GET_Y_LPARAM` read it: signed words, since a display
+/// left of or above the primary one has negative coordinates.
+fn anchor(wparam: WPARAM) -> POINT {
+    let word = |shift: u32| i32::from(u16::try_from((wparam.0 >> shift) & 0xFFFF).unwrap_or(0).cast_signed());
+    POINT { x: word(0), y: word(16) }
 }
 
 /// The new state of the session's display, if `lparam` of a `PBT_POWERSETTINGCHANGE` reports
@@ -210,11 +226,15 @@ mod tests {
 
     #[test]
     fn the_icon_opens_the_menu_on_a_click_or_from_the_keyboard() {
-        // NOTIFYICON_VERSION_4 puts the icon's id in the high word.
-        let tray = |what: u32| event(WM_APP_TRAY, 0, (1 << 16) | isize::try_from(what).unwrap());
-        for opens in [WM_CONTEXTMENU, NIN_SELECT, NIN_KEYSELECT, NIN_BALLOONUSERCLICK] {
-            assert_eq!(tray(opens), Some(Event::IconClicked), "{opens:#x}");
-        }
+        // NOTIFYICON_VERSION_4 puts the icon's id in the high word of lParam, and where it was
+        // selected in wParam: here the top-left corner of an icon on a display left of the primary.
+        let at = (0x0578 << 16) | 0xFA24; // (-1500, 1400)
+        let tray = |what: u32| event(WM_APP_TRAY, at, (1 << 16) | isize::try_from(what).unwrap());
+        assert_eq!(tray(NIN_SELECT), Some(Event::IconClicked(Activation::Pointer)));
+        assert_eq!(tray(NIN_BALLOONUSERCLICK), Some(Event::IconClicked(Activation::Pointer)));
+        let corner = POINT { x: -1500, y: 1400 };
+        assert_eq!(tray(NIN_KEYSELECT), Some(Event::IconClicked(Activation::Keyboard(corner))));
+        assert_eq!(tray(WM_CONTEXTMENU), Some(Event::IconClicked(Activation::ContextMenu)));
         assert_eq!(tray(WM_MOUSEMOVE), None);
     }
 

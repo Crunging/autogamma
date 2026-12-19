@@ -1,7 +1,8 @@
 //! The tray menu: a plain model built from app state, rendered to a Win32 popup on demand.
 
 use autogamma_core::policy::Correction;
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::UI::Shell::{NOTIFYICONIDENTIFIER, Shell_NotifyIconGetRect};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, GetCursorPos, GetSystemMetrics, HMENU, MENU_ITEM_FLAGS, MENUITEMINFOW,
     MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MFT_RADIOCHECK, MIIM_FTYPE, PostMessageW,
@@ -10,8 +11,24 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{HSTRING, Owned};
 
+use super::TRAY_ID;
 use crate::config::Gamma;
 use crate::win::size_u32;
+
+/// How the icon was activated, which says where its menu opens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Activation {
+    /// The icon or its notification was clicked: at the mouse pointer.
+    Pointer,
+    /// The icon was chosen from the keyboard (Win+B, the arrow keys, then Enter or Space): at the
+    /// icon, whose top-left corner the shell gave. The pointer may be anywhere, on another display
+    /// even.
+    Keyboard(POINT),
+    /// The icon's shortcut menu was asked for, with a right click or from the keyboard (Shift+F10 or
+    /// the menu key), which the shell does not tell apart: at the pointer if it is on the icon, else
+    /// at the icon.
+    ContextMenu,
+}
 
 /// What a menu item does. Settings carry the value the item showed it would set, not a toggle: the
 /// command runs once the menu has closed, and the setting may have changed while it was open.
@@ -174,9 +191,9 @@ pub(super) fn build(state: &MenuState) -> Vec<Entry> {
     entries
 }
 
-/// Shows `entries` at the cursor and returns the chosen command. Blocks in a modal menu loop, so only
-/// with the app released (see [`super::dispatch`]).
-pub(super) fn show(hwnd: HWND, entries: &[Entry]) -> Option<Command> {
+/// Shows `entries` where `activation` says (see [`menu_point`]) and returns the chosen command. Blocks
+/// in a modal menu loop, so only with the app released (see [`super::dispatch`]).
+pub(super) fn show(hwnd: HWND, entries: &[Entry], activation: Activation) -> Option<Command> {
     let mut commands = Vec::new();
     let menu = match render(entries, &mut commands) {
         Ok(menu) => menu,
@@ -185,9 +202,11 @@ pub(super) fn show(hwnd: HWND, entries: &[Entry]) -> Option<Command> {
             return None;
         }
     };
-    let mut at = POINT::default();
+    let mut pointer = POINT::default();
     // SAFETY: valid out pointer.
-    let _ = unsafe { GetCursorPos(&raw mut at) };
+    let _ = unsafe { GetCursorPos(&raw mut pointer) };
+    let icon = if activation == Activation::ContextMenu { icon_rect(hwnd) } else { None };
+    let at = menu_point(activation, pointer, icon);
     // SAFETY: no preconditions.
     let align =
         if unsafe { GetSystemMetrics(SM_MENUDROPALIGNMENT) } != 0 { TPM_RIGHTALIGN } else { TPM_LEFTALIGN };
@@ -201,6 +220,34 @@ pub(super) fn show(hwnd: HWND, entries: &[Entry]) -> Option<Command> {
     // SAFETY: posting to our own window.
     let _ = unsafe { PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0)) };
     usize::try_from(chosen).ok().and_then(|id| id.checked_sub(1)).and_then(|i| commands.get(i).cloned())
+}
+
+/// Where the menu opens (the point its bottom corner goes to) for an icon activated as `activation`,
+/// with the mouse pointer at `pointer` and the icon at `icon`, if the shell said where that is.
+fn menu_point(activation: Activation, pointer: POINT, icon: Option<RECT>) -> POINT {
+    let on = |r: &RECT| (r.left..r.right).contains(&pointer.x) && (r.top..r.bottom).contains(&pointer.y);
+    match activation {
+        Activation::Pointer => pointer,
+        Activation::Keyboard(corner) => corner,
+        Activation::ContextMenu => match icon {
+            Some(icon) if !on(&icon) => POINT { x: icon.left, y: icon.top },
+            _ => pointer,
+        },
+    }
+}
+
+/// Where the icon is on screen, if the shell says.
+fn icon_rect(hwnd: HWND) -> Option<RECT> {
+    let icon = NOTIFYICONIDENTIFIER {
+        cbSize: size_u32::<NOTIFYICONIDENTIFIER>(),
+        hWnd: hwnd,
+        uID: TRAY_ID,
+        ..Default::default()
+    };
+    // SAFETY: `icon` is fully initialized and names our icon.
+    unsafe { Shell_NotifyIconGetRect(&raw const icon) }
+        .inspect_err(|e| tracing::debug!("finding the tray icon: {e}"))
+        .ok()
 }
 
 fn render(entries: &[Entry], commands: &mut Vec<Command>) -> windows::core::Result<Owned<HMENU>> {
@@ -420,6 +467,28 @@ mod tests {
             }
         }
         texts
+    }
+
+    #[test]
+    fn a_menu_asked_for_from_the_keyboard_opens_at_the_icon() {
+        // The icon at the right end of a taskbar along the bottom of the primary display, and the
+        // pointer far from it, on a display to the left of the primary one.
+        let icon = RECT { left: 3300, top: 1400, right: 3332, bottom: 1440 };
+        let corner = POINT { x: 3300, y: 1400 };
+        let away = POINT { x: -1500, y: 600 };
+        assert_eq!(menu_point(Activation::Keyboard(corner), away, None), corner, "Enter or Space");
+        assert_eq!(menu_point(Activation::ContextMenu, away, Some(icon)), corner, "Shift+F10");
+        // A click opens the menu where it always did: at the pointer, which a click puts on the icon.
+        let on = POINT { x: 3310, y: 1420 };
+        assert_eq!(menu_point(Activation::Pointer, on, Some(icon)), on, "left click");
+        assert_eq!(menu_point(Activation::ContextMenu, on, Some(icon)), on, "right click");
+        // A notification is clicked away from the icon, and the menu opens there all the same.
+        assert_eq!(menu_point(Activation::Pointer, away, Some(icon)), away, "a notification");
+        // With nowhere for the icon, as before.
+        assert_eq!(menu_point(Activation::ContextMenu, away, None), away);
+        // The rectangle's right and bottom edges are outside it.
+        let edge = POINT { x: 3332, y: 1420 };
+        assert_eq!(menu_point(Activation::ContextMenu, edge, Some(icon)), corner);
     }
 
     #[test]
