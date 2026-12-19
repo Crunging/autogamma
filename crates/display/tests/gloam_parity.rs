@@ -58,15 +58,12 @@ fn flag(field: &str) -> bool {
     }
 }
 
-/// Asserts that a ramp built here matches Gloam's words on every channel, and that Gloam's
-/// "the envelope clamped something" flag agrees with this port's envelope check.
-fn assert_ramp(label: &str, lut: &[f64], envelope: bool, gloam_clamped: bool, gloam: &[u16]) {
-    let ours = GammaRamp::from_lut(lut, envelope);
+/// Asserts that a ramp built here matches Gloam's words on every channel.
+fn assert_ramp(label: &str, lut: &[f64], gloam: &[u16]) {
+    let ours = GammaRamp::from_lut(lut);
     for (name, channel) in ["red", "green", "blue"].into_iter().zip(ours.channels()) {
         assert_eq!(channel.as_slice(), gloam, "{label}: {name} channel differs from Gloam");
     }
-    let clamped = envelope && !GammaRamp::from_lut(lut, false).fits_gdi_envelope();
-    assert_eq!(clamped, gloam_clamped, "{label}: envelope clamping disagrees with Gloam");
 }
 
 #[test]
@@ -80,9 +77,9 @@ fn transfer_functions_match_bit_for_bit() {
             ("pq_eotf", &[x]) => transfer::pq_eotf(x),
             ("pq_inverse_eotf", &[x]) => transfer::pq_inverse_eotf(x),
             ("srgb_oetf", &[x]) => transfer::srgb_oetf(x),
-            ("srgb_eotf", &[x]) => transfer::srgb_eotf(x),
-            ("srgb_inverse_eotf", &[nits, white, black]) => transfer::srgb_inverse_eotf(nits, white, black),
             ("sanitize_sdr_white", &[x]) => sanitize_sdr_white(x),
+            // Gloam functions this port does without: the `lut` records check what they fed into.
+            ("srgb_eotf" | "srgb_inverse_eotf", _) => continue,
             _ => panic!("unknown transfer function record {fields:?}"),
         };
         if actual.to_bits() != expected.to_bits() {
@@ -90,7 +87,7 @@ fn transfer_functions_match_bit_for_bit() {
         }
         checked += 1;
     }
-    assert!(checked > 2000, "only {checked} transfer-function records");
+    assert!(checked > 800, "only {checked} transfer-function records");
     assert!(failures.is_empty(), "transfer functions differ from Gloam:\n{failures}");
 }
 
@@ -123,13 +120,15 @@ fn hdr_ramps_match_exactly() {
     let mut checked = 0;
     for fields in records("ramp") {
         let (target, white) = (target(fields[0]), fields[1].parse::<f64>().unwrap());
-        let (envelope, clamped, gloam) = (envelope(fields[2]), flag(fields[3]), words(&fields[4..]));
+        // Gloam's envelope never clamps an HDR correction, so both of its ramps are the raw one.
+        let (clamped, gloam) = (flag(fields[3]), words(&fields[4..]));
+        assert!(!clamped);
         assert_eq!(gloam.len(), RAMP_SIZE);
 
         // End to end: this port's LUT through this port's ramp builder.
         let label = format!("{target} @ {white} nits ({})", fields[2]);
-        assert_ramp(&label, &hdr_correction_lut(target, white), envelope, clamped, &gloam);
-        assert_eq!(GammaRamp::hdr_correction(target, white, envelope).red.as_slice(), gloam, "{label}");
+        assert_ramp(&label, &hdr_correction_lut(target, white), &gloam);
+        assert_eq!(GammaRamp::hdr_correction(target, white).red.as_slice(), gloam, "{label}");
         checked += 1;
     }
     assert_eq!(checked, 48);
@@ -142,22 +141,12 @@ fn synthetic_curves_build_identical_ramps() {
         .collect();
 
     let mut checked = 0;
-    let mut any_clamped = false;
-    for fields in records("curve_ramp") {
+    for fields in records("curve_ramp").filter(|fields| !envelope(fields[1])) {
         let lut = curves.get(fields[0]).unwrap_or_else(|| panic!("no curve {:?}", fields[0]));
-        let (envelope, clamped) = (envelope(fields[1]), flag(fields[2]));
-        assert_ramp(
-            &format!("curve {} ({})", fields[0], fields[1]),
-            lut,
-            envelope,
-            clamped,
-            &words(&fields[3..]),
-        );
-        any_clamped |= clamped;
+        assert_ramp(&format!("curve {}", fields[0]), lut, &words(&fields[3..]));
         checked += 1;
     }
-    assert_eq!(checked, 2 * curves.len());
-    assert!(any_clamped, "the synthetic curves must exercise the envelope clamp");
+    assert_eq!(checked, curves.len());
 }
 
 #[test]

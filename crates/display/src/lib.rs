@@ -30,4 +30,4 @@ mod win;
 pub use controller::{GammaController, RampDevice};
 pub use displays::{Display, DisplayId, EnumerateError, Rect, active_displays, display_for_monitor};
 pub use lut::{GammaRamp, GammaTarget, hdr_correction_lut, sanitize_sdr_white};
-pub use ramp::{GdiRamps, RampError, gamma_range_unlocked, read_ramp, write_ramp};
+pub use ramp::{GdiRamps, RampError, read_ramp, write_ramp};

@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, bail, ensure};
 use autogamma_release::{
-    MANIFEST_NAME, Manifest, OPTIONAL_FILES, RELEASE_PUBLIC_KEY, REQUIRED_FILES, SIGNATURE_NAME, Version,
+    FILES, MANIFEST_NAME, Manifest, RELEASE_PUBLIC_KEY, REQUIRED_FILE, SIGNATURE_NAME, Version,
 };
 use clap::{Parser, Subcommand};
 
@@ -150,11 +150,11 @@ fn sign_release(dir: &Path, tag: Option<&str>, secret_key: Option<&Path>) -> any
     }
 
     let mut files = Vec::new();
-    for &name in REQUIRED_FILES.iter().chain(OPTIONAL_FILES) {
+    for &name in FILES {
         let path = dir.join(name);
         match fs::read(&path) {
             Ok(bytes) => files.push((name, bytes)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && OPTIONAL_FILES.contains(&name) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && name != REQUIRED_FILE => {}
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         }
     }
@@ -170,13 +170,7 @@ fn sign_release(dir: &Path, tag: Option<&str>, secret_key: Option<&Path>) -> any
     .into_string();
 
     // Check the published pair exactly as the updater will before anything is uploaded.
-    let verified = Manifest::verify(
-        manifest.as_bytes(),
-        &signature,
-        RELEASE_PUBLIC_KEY,
-        REQUIRED_FILES,
-        OPTIONAL_FILES,
-    )?;
+    let verified = Manifest::verify(manifest.as_bytes(), &signature, RELEASE_PUBLIC_KEY)?;
     for (name, bytes) in &files {
         verified.check_file(name, bytes)?;
     }

@@ -1,7 +1,6 @@
 //! The 256-entry, 16-bit hardware gamma ramp, and Gloam's way of building one from a LUT.
 
 use std::fmt;
-use std::ops::RangeInclusive;
 
 use super::transfer::{clamp_finite, pq_eotf, pq_inverse_eotf};
 use super::{GammaTarget, MAX_SDR_WHITE_NITS, MIN_SDR_WHITE_NITS, hdr_correction_lut};
@@ -14,10 +13,6 @@ pub const RAMP_SIZE: usize = 256;
 /// Drivers quantize ramps (10-bit hardware, for instance). An external overwrite such as an
 /// identity reset or another app's night mode deviates far more than this.
 pub const RAMP_MATCH_TOLERANCE: u16 = 512;
-
-/// Without the `GdiIcmGammaRange` registry unlock, Windows rejects any `SetDeviceGammaRamp`
-/// call in which some entry's high byte is more than this far from the entry's index.
-pub const GDI_ENVELOPE_HALF_RANGE: u8 = 128;
 
 /// How many SDR white levels [`GammaRamp::is_hdr_correction`] tries, evenly spaced in PQ signal
 /// from [`MIN_SDR_WHITE_NITS`] to [`MAX_SDR_WHITE_NITS`] (about 0.004 apart). Corrections change
@@ -67,42 +62,36 @@ impl GammaRamp {
     /// 1. Interpolates linearly between the two nearest LUT entries.
     /// 2. Clamps to `[0, 1]` and maps non-finite values to 0.
     /// 3. Scales to `0..=65535`, rounding half to even like .NET's `Math.Round`.
-    /// 4. If `envelope` is set, clamps each entry into [`gdi_envelope`]. Windows would
-    ///    otherwise reject the whole ramp, and applying the closest accepted ramp beats
-    ///    applying nothing. Pass `!gamma_range_unlocked()` (from the `ramp` module).
     ///
     /// # Panics
     ///
     /// If `lut` has fewer than 2 entries.
     #[must_use]
-    pub fn from_lut(lut: &[f64], envelope: bool) -> Self {
-        Self::uniform(ramp_channel(lut, envelope))
+    pub fn from_lut(lut: &[f64]) -> Self {
+        Self::uniform(ramp_channel(lut))
     }
 
     /// The ramp for [`hdr_correction_lut`]`(target, sdr_white_nits)`, built with
     /// [`GammaRamp::from_lut`].
     #[must_use]
-    pub fn hdr_correction(target: GammaTarget, sdr_white_nits: f64, envelope: bool) -> Self {
-        Self::from_lut(&hdr_correction_lut(target, sdr_white_nits), envelope)
+    pub fn hdr_correction(target: GammaTarget, sdr_white_nits: f64) -> Self {
+        Self::from_lut(&hdr_correction_lut(target, sdr_white_nits))
     }
 
     /// Whether this is, within `tolerance` counts, a ramp [`GammaRamp::hdr_correction`] builds for
-    /// either target at any SDR white level Windows allows, with or without the envelope: a
-    /// correction of ours, even one an earlier run wrote at a white level since changed. Pass
-    /// [`RAMP_MATCH_TOLERANCE`]: white levels are tried on a grid, which uses up to 70 counts of
-    /// it, and a correction is thousands of counts from identity or a calibration curve.
+    /// either target at any SDR white level Windows allows: a correction of ours, even one an
+    /// earlier run wrote at a white level since changed. Pass [`RAMP_MATCH_TOLERANCE`]: white
+    /// levels are tried on a grid, which uses up to 70 counts of it, and a correction is thousands
+    /// of counts from identity or a calibration curve.
     ///
-    /// This builds up to 170 corrections (about 20 ms), so it is for a one-off check, not for
+    /// This builds up to 85 corrections (about 10 ms), so it is for a one-off check, not for
     /// every read-back.
     #[must_use]
     pub fn is_hdr_correction(&self, tolerance: u16) -> bool {
         white_grid().any(|white| {
-            [GammaTarget::Gamma22, GammaTarget::Gamma24].into_iter().any(|target| {
-                let lut = hdr_correction_lut(target, white);
-                [false, true]
-                    .into_iter()
-                    .any(|envelope| Self::from_lut(&lut, envelope).matches(self, tolerance))
-            })
+            [GammaTarget::Gamma22, GammaTarget::Gamma24]
+                .into_iter()
+                .any(|target| Self::hdr_correction(target, white).matches(self, tolerance))
         })
     }
 
@@ -151,15 +140,6 @@ impl GammaRamp {
     #[must_use]
     pub fn is_identity(&self) -> bool {
         *self == Self::IDENTITY
-    }
-
-    /// Whether Windows would accept this ramp without the `GdiIcmGammaRange` unlock: every
-    /// entry lies within [`gdi_envelope`] of its index.
-    #[must_use]
-    pub fn fits_gdi_envelope(&self) -> bool {
-        self.channels().iter().all(|channel| {
-            channel.iter().zip(0..=u8::MAX).all(|(word, index)| gdi_envelope(index).contains(word))
-        })
     }
 
     /// The largest difference between corresponding entries of two ramps, over all channels.
@@ -240,20 +220,6 @@ impl fmt::Debug for GammaRamp {
     }
 }
 
-/// The values Windows accepts at ramp entry `index` unless `GdiIcmGammaRange` is unlocked: the
-/// entry's high byte must be within [`GDI_ENVELOPE_HALF_RANGE`] of `index`. Monotonicity is not
-/// required. One entry outside its range makes Windows reject the whole ramp.
-#[must_use]
-pub fn gdi_envelope(index: u8) -> RangeInclusive<u16> {
-    let lowest_high_byte = index.saturating_sub(GDI_ENVELOPE_HALF_RANGE);
-    let lower = u16::from(lowest_high_byte) * 256;
-    // One past the highest accepted high byte, times 256, minus one: the end of that byte's run.
-    // It overflows to "no limit" once the highest accepted high byte is 0xFF.
-    let past_highest = u16::from(index) + u16::from(GDI_ENVELOPE_HALF_RANGE) + 1;
-    let upper = past_highest.checked_mul(256).map_or(u16::MAX, |end| end - 1);
-    lower..=upper
-}
-
 /// The SDR white levels [`GammaRamp::is_hdr_correction`] tries, in nits, lowest first.
 fn white_grid() -> impl Iterator<Item = f64> {
     let (lowest, highest) = (pq_inverse_eotf(MIN_SDR_WHITE_NITS), pq_inverse_eotf(MAX_SDR_WHITE_NITS));
@@ -279,7 +245,7 @@ const fn identity_channel() -> [u16; RAMP_SIZE] {
     reason = "Gloam's (int) and (double) casts: `pos` lies in [0, lut.len() - 1], so truncating it \
               is a floor that fits usize, and LUT lengths are far below 2^52"
 )]
-fn ramp_channel(lut: &[f64], envelope: bool) -> [u16; RAMP_SIZE] {
+fn ramp_channel(lut: &[f64]) -> [u16; RAMP_SIZE] {
     assert!(lut.len() >= 2, "a LUT needs at least 2 entries to be resampled, got {}", lut.len());
     let last = lut.len() - 1;
 
@@ -291,13 +257,7 @@ fn ramp_channel(lut: &[f64], envelope: bool) -> [u16; RAMP_SIZE] {
         let frac = pos - lo as f64;
         let value = lut[lo] + (lut[hi] - lut[lo]) * frac;
 
-        let quantized = quantize(clamp_finite(value, 0.0, 1.0, 0.0));
-        *word = if envelope {
-            let accepted = gdi_envelope(index);
-            quantized.clamp(*accepted.start(), *accepted.end())
-        } else {
-            quantized
-        };
+        *word = quantize(clamp_finite(value, 0.0, 1.0, 0.0));
     }
     channel
 }
@@ -321,10 +281,19 @@ mod tests {
         (0..len).map(|i| f64::from(i) / f64::from(len - 1)).collect()
     }
 
+    /// Whether Windows accepts `ramp` without the `GdiIcmGammaRange` registry unlock, which
+    /// autogamma does not set: every entry's high byte within 128 of the entry's index. One entry
+    /// outside makes Windows reject the whole ramp.
+    fn fits_gdi_band(ramp: &GammaRamp) -> bool {
+        ramp.channels().iter().all(|channel| {
+            channel.iter().zip(0_u16..).all(|(&word, index)| (word >> 8).abs_diff(index) <= 128)
+        })
+    }
+
     #[test]
     fn a_blend_runs_from_one_ramp_to_the_other_and_stays_between_them() {
         let (identity, correction) =
-            (GammaRamp::IDENTITY, GammaRamp::hdr_correction(GammaTarget::Gamma22, 200.0, true));
+            (GammaRamp::IDENTITY, GammaRamp::hdr_correction(GammaTarget::Gamma22, 200.0));
         assert_eq!(identity.blend(&correction, 0.0), identity);
         assert_eq!(identity.blend(&correction, 1.0), correction);
         assert_eq!(identity.blend(&correction, -3.0), identity);
@@ -336,7 +305,7 @@ mod tests {
             assert!((*from.min(to)..=*from.max(to)).contains(mixed));
             assert!(mixed.abs_diff(*from).abs_diff(mixed.abs_diff(*to)) <= 1, "half way, to rounding");
         }
-        assert!(half.fits_gdi_envelope(), "a blend of two ramps Windows accepts is one it accepts");
+        assert!(fits_gdi_band(&half), "a blend of two ramps Windows accepts is one it accepts");
         assert!(half.max_abs_diff(&identity) < correction.max_abs_diff(&identity));
     }
 
@@ -349,13 +318,12 @@ mod tests {
         assert_eq!(identity.red[255], u16::MAX);
         assert!(identity.is_identity());
         assert_eq!(GammaRamp::default(), identity);
-        assert!(identity.fits_gdi_envelope());
     }
 
     #[test]
     fn linear_luts_resample_to_identity() {
         for len in [2, 17, 256, 1024, 4096] {
-            assert!(GammaRamp::from_lut(&linear_lut(len), true).is_identity(), "length {len}");
+            assert!(GammaRamp::from_lut(&linear_lut(len)).is_identity(), "length {len}");
         }
     }
 
@@ -370,44 +338,25 @@ mod tests {
     }
 
     #[test]
-    fn envelope_bounds() {
-        assert_eq!(gdi_envelope(0), 0..=33023);
-        assert_eq!(gdi_envelope(126), 0..=65279);
-        assert_eq!(gdi_envelope(127), 0..=u16::MAX);
-        assert_eq!(gdi_envelope(128), 0..=u16::MAX);
-        assert_eq!(gdi_envelope(129), 256..=u16::MAX);
-        assert_eq!(gdi_envelope(255), 32512..=u16::MAX);
-    }
-
-    #[test]
-    fn envelope_clamps_only_when_asked() {
-        let black = [0.0; 1024];
-        let raw = GammaRamp::from_lut(&black, false);
-        assert!(raw.red.iter().all(|&w| w == 0));
-        assert!(!raw.fits_gdi_envelope());
-
-        let bounded = GammaRamp::from_lut(&black, true);
-        assert!(bounded.fits_gdi_envelope());
-        assert_eq!(bounded.red[128], 0);
-        assert_eq!(bounded.red[129], 256);
-        assert_eq!(bounded.red[255], 32512);
-    }
-
-    #[test]
     fn non_finite_and_out_of_range_entries() {
         let lut = [f64::NAN, f64::INFINITY, -1.0, 2.0];
-        let ramp = GammaRamp::from_lut(&lut, false);
+        let ramp = GammaRamp::from_lut(&lut);
         assert_eq!(ramp.red[0], 0, "NaN maps to 0");
         assert_eq!(ramp.red[255], u16::MAX, "2.0 clamps to full scale");
     }
 
     #[test]
-    fn hdr_corrections_need_no_envelope() {
+    fn every_correction_fits_the_band_windows_accepts() {
+        assert!(fits_gdi_band(&GammaRamp::IDENTITY));
+        assert!(!fits_gdi_band(&GammaRamp::from_lut(&[0.0, 0.0])), "black is outside the band");
+        // Every whole nit of the white levels Windows allows. The nearest any of them comes to an
+        // edge of the band is about half of full scale, and a correction changes by far less than
+        // that from one nit to the next.
         for target in [GammaTarget::Gamma22, GammaTarget::Gamma24] {
-            for white in [40.0, 80.0, 203.0, 480.0, 1000.0] {
-                let raw = GammaRamp::hdr_correction(target, white, false);
-                assert!(raw.fits_gdi_envelope(), "{target} @ {white}");
-                assert_eq!(raw, GammaRamp::hdr_correction(target, white, true));
+            let mut white = MIN_SDR_WHITE_NITS;
+            while white <= MAX_SDR_WHITE_NITS {
+                assert!(fits_gdi_band(&GammaRamp::hdr_correction(target, white)), "{target} @ {white}");
+                white += 1.0;
             }
         }
     }
@@ -427,10 +376,10 @@ mod tests {
             let mut worst = 0;
             for pair in whites.windows(2) {
                 let between = pq_eotf(f64::midpoint(pq_inverse_eotf(pair[0]), pq_inverse_eotf(pair[1])));
-                let ramp = GammaRamp::hdr_correction(target, between, false);
+                let ramp = GammaRamp::hdr_correction(target, between);
                 let nearest = pair
                     .iter()
-                    .map(|&white| ramp.max_abs_diff(&GammaRamp::hdr_correction(target, white, false)))
+                    .map(|&white| ramp.max_abs_diff(&GammaRamp::hdr_correction(target, white)))
                     .min()
                     .unwrap_or(u16::MAX);
                 worst = worst.max(nearest);
@@ -443,14 +392,12 @@ mod tests {
     fn recognizes_our_corrections_at_any_white_level() {
         for target in [GammaTarget::Gamma22, GammaTarget::Gamma24] {
             for white in [MIN_SDR_WHITE_NITS, 97.3, 203.0, 311.7, 642.9, MAX_SDR_WHITE_NITS] {
-                for envelope in [false, true] {
-                    let ramp = GammaRamp::hdr_correction(target, white, envelope);
-                    assert!(ramp.is_hdr_correction(RAMP_MATCH_TOLERANCE), "{target} @ {white}, {envelope}");
-                }
+                let ramp = GammaRamp::hdr_correction(target, white);
+                assert!(ramp.is_hdr_correction(RAMP_MATCH_TOLERANCE), "{target} @ {white}");
             }
         }
         // Read back through a driver that keeps 10 bits per entry.
-        let mut quantized = GammaRamp::hdr_correction(GammaTarget::Gamma24, 158.4, true);
+        let mut quantized = GammaRamp::hdr_correction(GammaTarget::Gamma24, 158.4);
         for word in quantized.red.iter_mut().chain(&mut quantized.green).chain(&mut quantized.blue) {
             *word &= !0x3f;
         }
@@ -459,10 +406,10 @@ mod tests {
 
     #[test]
     fn does_not_take_other_ramps_for_ours() {
-        let calibration = GammaRamp::from_lut(&[0.02, 0.95], false);
+        let calibration = GammaRamp::from_lut(&[0.02, 0.95]);
         let night_light = GammaRamp {
-            blue: GammaRamp::from_lut(&[0.0, 0.6], false).blue,
-            ..GammaRamp::hdr_correction(GammaTarget::Gamma22, 203.0, false)
+            blue: GammaRamp::from_lut(&[0.0, 0.6]).blue,
+            ..GammaRamp::hdr_correction(GammaTarget::Gamma22, 203.0)
         };
         for ramp in [GammaRamp::IDENTITY, calibration, night_light] {
             assert!(!ramp.is_hdr_correction(RAMP_MATCH_TOLERANCE), "{ramp:?}");
@@ -490,7 +437,7 @@ mod tests {
         [GammaTarget::Gamma22, GammaTarget::Gamma24].into_iter().flat_map(|target| {
             [MIN_SDR_WHITE_NITS, 97.3, 200.0, 311.7, MAX_SDR_WHITE_NITS]
                 .into_iter()
-                .map(move |white| GammaRamp::hdr_correction(target, white, true))
+                .map(move |white| GammaRamp::hdr_correction(target, white))
         })
     }
 
@@ -538,12 +485,12 @@ mod tests {
         // One curve on every channel, as a correction is, but not its shape: a gamma adjustment, a
         // dimmer, and shadows lifted where a correction lowers them. And a night light, which
         // lowers green and blue only.
-        let gamma = GammaRamp::from_lut(&unit_lut(|x| x.powf(1.1)), false);
-        let dimmer = GammaRamp::from_lut(&[0.0, 0.9], false);
-        let lifted = GammaRamp::from_lut(&unit_lut(|x| x + 0.02 * (1.0 - x)), false);
+        let gamma = GammaRamp::from_lut(&unit_lut(|x| x.powf(1.1)));
+        let dimmer = GammaRamp::from_lut(&[0.0, 0.9]);
+        let lifted = GammaRamp::from_lut(&unit_lut(|x| x + 0.02 * (1.0 - x)));
         let night_light = GammaRamp {
-            green: GammaRamp::from_lut(&[0.0, 0.8], false).green,
-            blue: GammaRamp::from_lut(&[0.0, 0.6], false).blue,
+            green: GammaRamp::from_lut(&[0.0, 0.8]).green,
+            blue: GammaRamp::from_lut(&[0.0, 0.6]).blue,
             ..GammaRamp::IDENTITY
         };
         for whole in corrections() {
@@ -568,13 +515,13 @@ mod tests {
     #[test]
     #[should_panic(expected = "at least 2 entries")]
     fn rejects_single_entry_luts() {
-        let _ = GammaRamp::from_lut(&[0.5], false);
+        let _ = GammaRamp::from_lut(&[0.5]);
     }
 
     #[test]
     fn debug_is_compact() {
         assert_eq!(format!("{:?}", GammaRamp::IDENTITY), "GammaRamp::IDENTITY");
-        let dark = GammaRamp::from_lut(&[0.0, 0.5], false);
+        let dark = GammaRamp::from_lut(&[0.0, 0.5]);
         let shown = format!("{dark:?}");
         assert!(shown.starts_with("GammaRamp::uniform([0, "), "{shown}");
         assert!(shown.len() < 120, "{shown}");

@@ -8,8 +8,9 @@
 //! [`hdr_correction_lut`] is for that ramp. It is pure `f64` arithmetic, ported operation for
 //! operation from Gloam's `LutGenerator.cs` (the HDR branch of `GenerateLutInternal` with default
 //! calibration), `TransferFunctions.cs` and `NativeGammaRamp.cs`. Each expression keeps Gloam's
-//! operand order, so every intermediate rounds the same way. The `gloam_parity` integration test
-//! checks the results bit for bit against values dumped from Gloam itself.
+//! operand order, less the terms that are exactly zero for this correction (Gloam's black level),
+//! so every intermediate rounds the same way. The `gloam_parity` integration test checks the
+//! results bit for bit against values dumped from Gloam itself.
 
 #![forbid(unsafe_code)]
 
@@ -18,9 +19,9 @@ pub mod transfer;
 
 use std::fmt;
 
-pub use gamma_ramp::{GDI_ENVELOPE_HALF_RANGE, GammaRamp, RAMP_MATCH_TOLERANCE, RAMP_SIZE, gdi_envelope};
+pub use gamma_ramp::{GammaRamp, RAMP_MATCH_TOLERANCE, RAMP_SIZE};
 
-use transfer::{clamp_finite, dotnet_max, pq_eotf, pq_inverse_eotf, srgb_inverse_eotf};
+use transfer::{clamp_finite, pq_eotf, pq_inverse_eotf, srgb_oetf};
 
 /// Number of points in a correction LUT (Gloam's resolution; resampled to [`RAMP_SIZE`]).
 pub const LUT_SIZE: usize = 1024;
@@ -89,36 +90,30 @@ pub fn sanitize_sdr_white(nits: f64) -> f64 {
 /// true).R` bit for bit.
 #[must_use]
 pub fn hdr_correction_lut(target: GammaTarget, sdr_white_nits: f64) -> [f64; LUT_SIZE] {
-    // Gloam carries a black level through the formulas. It is zero for the plain correction,
-    // and the term is kept anyway so the expression trees (and their roundings) match.
-    const BLACK_NITS: f64 = 0.0;
     // `LUT_SIZE - 1`, the denominator Gloam normalizes indices with.
     const LAST_INDEX: f64 = 1023.0;
 
     let white = sanitize_sdr_white(sdr_white_nits);
     let gamma = target.exponent();
     let pq_sdr_white = pq_inverse_eotf(white);
-    // Gloam's `ComputeHeadroomTarget` without dimming or boost is a plain PQ re-encode.
-    let headroom_target = pq_inverse_eotf;
-    let headroom_white_signal = headroom_target(white);
 
     let mut lut = [0.0; LUT_SIZE];
     for (entry, index) in lut.iter_mut().zip(0_u16..) {
         let normalized = f64::from(index) / LAST_INDEX;
         let nits = pq_eotf(normalized);
 
-        let srgb_signal = srgb_inverse_eotf(nits, white, BLACK_NITS);
-        let corrected_nits = BLACK_NITS + (white - BLACK_NITS) * srgb_signal.powf(gamma);
+        let srgb_signal = srgb_oetf(nits / white);
+        let corrected_nits = white * srgb_signal.powf(gamma);
         let corrected = pq_inverse_eotf(corrected_nits);
 
         *entry = if nits <= white {
             corrected
         } else {
-            let headroom_signal = headroom_target(nits);
-            let t = (normalized - pq_sdr_white) / dotnet_max(1.0 - pq_sdr_white, 1e-9);
+            let headroom_signal = pq_inverse_eotf(nits);
+            let t = (normalized - pq_sdr_white) / (1.0 - pq_sdr_white).max(1e-9);
             let t = clamp_finite(t, 0.0, 1.0, 0.0);
             let blend = t * t * (3.0 - 2.0 * t);
-            headroom_signal + (corrected - headroom_white_signal) * (1.0 - blend)
+            headroom_signal + (corrected - pq_sdr_white) * (1.0 - blend)
         };
     }
     lut
@@ -163,7 +158,7 @@ mod tests {
                     let nits = pq_eotf(input);
                     if nits <= white {
                         // What Windows encoded, displayed through the target power law instead.
-                        let signal = transfer::srgb_oetf(nits / white);
+                        let signal = srgb_oetf(nits / white);
                         let expected = white * signal.powf(target.exponent());
                         let actual = pq_eotf(out);
                         assert!(

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use autogamma::inspect::{self, InspectOptions};
 use autogamma_display::lut::RAMP_MATCH_TOLERANCE;
-use autogamma_display::{GammaRamp, GammaTarget, active_displays, gamma_range_unlocked, read_ramp};
+use autogamma_display::{GammaRamp, GammaTarget, active_displays, read_ramp};
 use clap::{Parser, Subcommand};
 
 #[derive(Parser, Debug)]
@@ -54,12 +54,11 @@ fn main() -> ExitCode {
 }
 
 fn list_displays() -> anyhow::Result<()> {
-    let envelope = !gamma_range_unlocked();
     for d in active_displays()? {
         let hdr =
             if d.hdr { format!("HDR on, SDR white {:.0} nits", d.sdr_white_nits) } else { "SDR".into() };
         let ramp = match read_ramp(&d.gdi_name) {
-            Ok(ramp) => describe_ramp(&ramp, d.sdr_white_nits, envelope),
+            Ok(ramp) => describe_ramp(&ramp, d.sdr_white_nits),
             Err(e) => format!("unreadable ({e})"),
         };
         println!(
@@ -80,12 +79,12 @@ fn list_displays() -> anyhow::Result<()> {
 }
 
 /// Names a ramp read back from hardware: identity, one of our corrections, or something else.
-fn describe_ramp(ramp: &GammaRamp, white: f64, envelope: bool) -> String {
+fn describe_ramp(ramp: &GammaRamp, white: f64) -> String {
     if ramp.matches(&GammaRamp::IDENTITY, 0) {
         return "identity".into();
     }
     for target in [GammaTarget::Gamma22, GammaTarget::Gamma24] {
-        let ours = GammaRamp::hdr_correction(target, white, envelope);
+        let ours = GammaRamp::hdr_correction(target, white);
         if ramp.matches(&ours, RAMP_MATCH_TOLERANCE) {
             return format!(
                 "SDR {target} correction at {white:.0} nits (max deviation {})",

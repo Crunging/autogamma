@@ -15,22 +15,30 @@
 //! can drop the ramp while still reporting it. [`reassert`](GammaController::reassert) writes
 //! every guarded ramp again for those moments.
 //!
-//! Taking a correction off is guarded too, and this is the invariant: once identity is asked for
-//! on a display, the controller writes identity there at every check until read-back shows that
-//! no correction of ours is left on it. Identity ends a release, and so does any other ramp that
-//! is not ours (another program's, or what a driver that transforms ramps makes of identity): a
-//! release only has to take our correction off. A write that fails, or that leaves a correction
-//! of ours showing (the ramp the display was guarded with, an older one whose replacement was
-//! dropped, or one an earlier run left), is retried, so a correction never outlives the decision
-//! to drop it. That holds part of the way through a fade as well: each step is written with the
-//! correction it is a step of ([`GammaController::pass`]), so a step left showing by a fade that
-//! was cut short is known for ours ([`GammaRamp::shows_in_part`]). A step so late that it is as
-//! near identity as a driver's rounding of identity is kept at for `TRANSFORM_SPAN` (ten seconds)
-//! and no longer: a display that drops writes takes them again well within that, and what still
-//! shows then is how this display shows identity. A read-back that fails is retried as well where
-//! a ramp of ours may be showing, until no check has been able to read the display for
-//! `TRANSFORM_SPAN`: such a display will never confirm anything, and identity has been written at
-//! every check by then.
+//! Taking a correction off is guarded too. Once identity is asked for on a display, the display is
+//! *releasing*: identity is written there again at every check
+//! ([`verify_and_restore`](GammaController::verify_and_restore)) and at shutdown
+//! ([`release_all`](GammaController::release_all)) until read-back shows that no ramp of ours is
+//! left. Identity ends a release, and so does any other ramp that is not ours (another program's,
+//! or what a driver that transforms ramps makes of identity): a release only has to take our
+//! correction off. Ours are the ramp the display was guarded with, a correction read-back has
+//! shown there since (an older one whose replacement was dropped, or one an earlier run left:
+//! [`GammaRamp::is_hdr_correction`]), and part of the correction a fade was passing through (each
+//! step is written with it: [`GammaController::pass`]) or, without a fade, of the ramp it was
+//! guarded with. So a step left showing by a fade that was cut short is known for ours
+//! ([`GammaRamp::shows_in_part`]). A write that fails, or that leaves a ramp of ours showing, is
+//! written again, so a correction never outlives the decision to drop it.
+//!
+//! Two things read-back cannot settle end a release when they last through `TRANSFORM_SPAN` (ten
+//! seconds) of checks, well past when a display that drops writes takes them again:
+//!
+//! - A step so late that it is within tolerance of identity, where a driver's rounding of identity
+//!   may be too. What still shows after that long of identity writes is how this display shows
+//!   identity, or another program's ramp, and neither is ours to keep writing over.
+//! - A read-back that fails where a ramp of ours may show: such a display will never confirm
+//!   anything, and identity has been written at every check by then. Where no ramp of ours is
+//!   known, a write that went through ends the release at once.
+//!
 //! Otherwise only a new ramp or the display going away ends a release. A display whose new ramp
 //! could not be written may still hold an older one of ours, so shutdown owes it identity as well.
 
@@ -68,11 +76,10 @@ impl RampDevice for GdiRamps {
 /// A display is *guarded* from the moment a ramp is [`set`](Self::set) on it until it is set
 /// back to `None`, its display goes away or it is [released](Self::release_all). While guarded,
 /// [`verify_and_restore`](Self::verify_and_restore) re-asserts the ramp whenever the hardware
-/// no longer holds it. A display set back to `None` that may still show a correction of ours is
-/// *releasing* until it no longer does (as the module docs describe), a new ramp supersedes it,
-/// or its display goes away. A display whose ramp write failed is *unsettled*: nothing
-/// re-asserts it (the caller retries what it wants), but [`release_all`](Self::release_all)
-/// restores identity on it.
+/// no longer holds it. A display set back to `None` is *releasing* until its release ends, as the
+/// [module docs](crate::controller) describe. A display whose ramp write failed is *unsettled*:
+/// nothing re-asserts it (the caller retries what it wants), but
+/// [`release_all`](Self::release_all) restores identity on it.
 ///
 /// Nothing is restored on drop, because writing hardware during unwinding is the wrong time
 /// for side effects. Call [`release_all`](Self::release_all) on shutdown.
@@ -116,9 +123,8 @@ const RETRY_MAX: Duration = Duration::from_secs(30);
 /// just after a write lands and then ignore writes for a moment, which looks the same for that
 /// long. A driver that transforms ramps keeps doing so, so the verdict can wait.
 ///
-/// It is also how long every check must fail to read a releasing display back before its
-/// identity writes are taken on trust: a display caught mid mode change reads again well within
-/// it.
+/// It is also how long a release goes on where read-back cannot end it (see the
+/// [module docs](crate::controller)): a display caught mid mode change reads again well within it.
 const TRANSFORM_SPAN: Duration = Duration::from_secs(10);
 
 /// What the controller wrote to a display and still has to keep there.
@@ -270,14 +276,11 @@ impl Owed {
         Self { gdi_name, ours, whole: None, faint_since: None, unread_since: None }
     }
 
-    /// Writes identity and reads it back. `Ok` once no correction of ours shows: read-back shows
-    /// identity, or some other ramp that is not ours. Otherwise the release is still owed, and
-    /// the error says why: the write failed, read-back shows a correction of ours or a step of
-    /// the one that was fading (the write was dropped: [`RampError::Ignored`]), or read-back
-    /// failed while a ramp of ours may be showing ([`RampError::Read`]). A check passes `now`, and
-    /// once no check has read the display for [`TRANSFORM_SPAN`], a failed read-back no longer
-    /// keeps the release owed. Nor does a step within tolerance of identity once checks have
-    /// found one for that long.
+    /// Writes identity and reads it back. `Ok` if that ends the release, by the rule in the
+    /// [module docs](crate::controller). Otherwise the error says why not: the write failed,
+    /// read-back shows a ramp of ours (the write was dropped: [`RampError::Ignored`]), or read-back
+    /// failed while one may show ([`RampError::Read`]). A check passes `now`. Without it, no time
+    /// counts toward [`TRANSFORM_SPAN`].
     fn restore<D: RampDevice>(
         &mut self,
         device: &mut D,
@@ -314,10 +317,8 @@ impl Owed {
     }
 
     /// Whether a step within tolerance of identity still keeps the release owed: until checks
-    /// have found one for [`TRANSFORM_SPAN`]. A display that drops writes takes them again well
-    /// within that. What reads back the same after that long of identity writes is how this
-    /// display shows identity, or another program's ramp, and neither is ours to keep writing
-    /// over. Without `now` there is no telling how long it has been, so it is owed.
+    /// have found one for [`TRANSFORM_SPAN`]. Without `now` there is no telling how long it has
+    /// been, so it is owed.
     fn faint_step_is_owed(&mut self, now: Option<Instant>) -> bool {
         let Some(now) = now else { return true };
         let since = *self.faint_since.get_or_insert(now);
@@ -384,12 +385,10 @@ impl<D: RampDevice> GammaController<D> {
     /// and re-asserting a ramp the caller has moved on from would be wrong, but it may still hold
     /// an earlier ramp of ours, so [`release_all`](Self::release_all) restores identity on it.
     ///
-    /// Identity is read back too. Until read-back shows that no correction of ours is left (see
-    /// the module docs), the display is releasing, the error says why
-    /// ([`RampError::Ignored`] while a correction of ours shows), and
-    /// [`verify_and_restore`](Self::verify_and_restore) and [`release_all`](Self::release_all)
-    /// write identity again. Asking for identity again meanwhile writes it again as well, and
-    /// carries on the same release rather than starting another.
+    /// Identity is read back too. Until that ends the release (see the
+    /// [module docs](crate::controller)), the display is releasing and the error says why
+    /// ([`RampError::Ignored`] while a ramp of ours shows). Asking for identity again meanwhile
+    /// writes it again, and carries on the same release rather than starting another.
     pub fn set(&mut self, display: &Display, ramp: Option<&GammaRamp>) -> Result<(), RampError> {
         // (Bound up front: tracing's macros import a `display` function that would shadow it.)
         let Display { id, gdi_name, .. } = display;
@@ -495,8 +494,8 @@ impl<D: RampDevice> GammaController<D> {
     ///   enough, nor a few in a row: a mode or HDR switch can reset the ramp just after a write
     ///   lands and ignore the retries for a moment.
     ///
-    /// It also writes identity again on every releasing display, at every check, until no
-    /// correction of ours is left there (see the module docs).
+    /// It also writes identity again on every releasing display (see the
+    /// [module docs](crate::controller)).
     pub fn verify_and_restore(&mut self, now: Instant) -> usize {
         self.verify_and_restore_unless(now, |_| false)
     }
@@ -554,14 +553,13 @@ impl<D: RampDevice> GammaController<D> {
     /// powering back on: a driver can reset the hardware ramp then while read-back still reports
     /// the one written before, so [`verify_and_restore`](Self::verify_and_restore) would never
     /// notice. A rewrite that does not show is retried like one from `verify_and_restore`, paced
-    /// from `now`, and a retry pending from before starts its pacing over: these are the moments
-    /// writes start to take again. Returns how many rewrites showed on read-back.
+    /// from `now`. Returns how many rewrites showed on read-back.
+    ///
+    /// The caller starts the retry pacing over first ([`restart_retries`](Self::restart_retries)):
+    /// these are the moments writes start to take again.
     pub fn reassert(&mut self, now: Instant) -> usize {
         let mut shown = 0;
         for (id, guard) in &mut self.guarded {
-            if let Some(retry) = &mut guard.retry {
-                retry.restart();
-            }
             let written = if guard.verifiable {
                 let before = self.device.read(&guard.gdi_name).ok();
                 write_checked(&mut self.device, &guard.gdi_name, &guard.ramp, before.as_ref())
@@ -593,10 +591,9 @@ impl<D: RampDevice> GammaController<D> {
         }
     }
 
-    /// Writes identity again on every releasing display, and stops where that settles the release
-    /// ([`Owed::restore`]). Unlike a guard's rewrite, this is not paced: a correction left over
-    /// HDR content is the worst this controller can do, and an identity write never makes a
-    /// display show anything worse.
+    /// Writes identity again on every releasing display, and stops where that ends the release.
+    /// Unlike a guard's rewrite, this is not paced: a correction left over HDR content is the worst
+    /// this controller can do, and an identity write never makes a display show anything worse.
     fn retry_releases(&mut self, now: Instant) {
         self.releasing.retain(|id, owed| match owed.restore(&mut self.device, id, Some(now)) {
             Ok(()) => {
@@ -652,9 +649,9 @@ impl<D: RampDevice> GammaController<D> {
     }
 
     /// Restores identity on every guarded, releasing or unsettled display and stops guarding all
-    /// of them. Call this on shutdown. Returns the displays where a correction of ours may still
-    /// show; those stay releasing, so [`verify_and_restore`](Self::verify_and_restore) and calling
-    /// this again retry them.
+    /// of them. Call this on shutdown. Returns the displays whose release has not ended, each with
+    /// why. They stay releasing, so [`verify_and_restore`](Self::verify_and_restore) and calling
+    /// this again write identity there again.
     pub fn release_all(&mut self) -> Vec<(DisplayId, RampError)> {
         let owed: Vec<(DisplayId, Owed)> = self
             .guarded
@@ -679,9 +676,9 @@ impl<D: RampDevice> GammaController<D> {
 
     /// [`release_all`](Self::release_all), and then [`release_if_ours`](Self::release_if_ours) on
     /// each of `displays` this controller owes nothing: a correction of ours that an earlier run
-    /// left there comes off too, and any other ramp stays. Returns the displays where a correction
-    /// of ours may still show, or that could not be read to tell, each once. Those owed identity
-    /// stay releasing, so [`verify_and_restore`](Self::verify_and_restore) retries them.
+    /// left there comes off too, and any other ramp stays. Returns the displays whose release has
+    /// not ended, or that could not be read to tell whether they show a correction, each once.
+    /// Those owed identity stay releasing.
     pub fn release_all_and_leftovers<'a>(
         &mut self,
         displays: impl IntoIterator<Item = &'a Display>,
@@ -861,7 +858,7 @@ mod tests {
     }
 
     fn correction() -> GammaRamp {
-        GammaRamp::hdr_correction(GammaTarget::Gamma22, 203.0, true)
+        GammaRamp::hdr_correction(GammaTarget::Gamma22, 203.0)
     }
 
     fn controller() -> GammaController<FakeRamps> {
@@ -891,7 +888,7 @@ mod tests {
         ctl.set(&d1, Some(&correction())).unwrap();
         assert_eq!(ctl.device.writes.len(), 1);
 
-        let other = GammaRamp::hdr_correction(GammaTarget::Gamma24, 203.0, true);
+        let other = GammaRamp::hdr_correction(GammaTarget::Gamma24, 203.0);
         ctl.set(&d1, Some(&other)).unwrap();
         assert_eq!(ctl.device.writes.len(), 2);
         assert_eq!(ctl.applied(&d1.id), Some(&other));
@@ -1003,7 +1000,7 @@ mod tests {
         assert_eq!(written_at, [0, 2, 6, 14]);
 
         // The verdict survives a new ramp on the same display.
-        let other = GammaRamp::hdr_correction(GammaTarget::Gamma24, 203.0, true);
+        let other = GammaRamp::hdr_correction(GammaTarget::Gamma24, 203.0);
         ctl.set(&d1, Some(&other)).unwrap();
         assert_eq!(ctl.is_verifiable(&d1.id), Some(false));
     }
@@ -1132,10 +1129,12 @@ mod tests {
     }
 
     #[test]
-    fn a_reassert_starts_the_retry_pacing_over() {
+    fn a_reassert_after_the_retry_pacing_starts_over_is_retried_a_second_later() {
         let (mut ctl, d1) = (controller(), display(1));
         ignored_for_half_a_minute(&mut ctl, &d1);
-        // The wake's rewrite is ignored too, but the display takes the retry a second later.
+        // After a wake the pacing starts over before the rewrite. The wake's rewrite is ignored
+        // too, but the display takes the retry a second later.
+        ctl.restart_retries();
         ctl.device.ignore_writes = 1;
         assert_eq!(ctl.reassert(at(33)), 0);
         assert_eq!(ctl.verify_and_restore(at(34)), 1);
@@ -1161,6 +1160,7 @@ mod tests {
         assert_eq!(ctl.verify_and_restore(at(0)), 0);
         // After the wake, the display ignores the first rewrite and still shows identity: the same
         // read-back, long after, but no sign of a transform.
+        ctl.restart_retries();
         ctl.device.ignore_writes = 1;
         assert_eq!(ctl.reassert(at(100)), 0);
         assert_eq!(ctl.is_verifiable(&d1.id), Some(true));
@@ -1170,7 +1170,7 @@ mod tests {
 
     /// Another program's ramp: a calibration curve, nothing like ours.
     fn theirs() -> GammaRamp {
-        GammaRamp::from_lut(&[0.02, 0.95], false)
+        GammaRamp::from_lut(&[0.02, 0.95])
     }
 
     /// Runs the guard once a second from `from` to `to` (inclusive) while another program writes
@@ -1202,7 +1202,7 @@ mod tests {
     fn clears_a_correction_an_earlier_run_left_at_any_white_level() {
         for (target, white) in [(GammaTarget::Gamma22, 203.0), (GammaTarget::Gamma24, 417.5)] {
             let (mut ctl, d1) = (controller(), display(1));
-            let leftover = GammaRamp::hdr_correction(target, white, true);
+            let leftover = GammaRamp::hdr_correction(target, white);
             ctl.device.hardware.insert(d1.gdi_name.clone(), leftover);
             assert!(ctl.release_if_ours(&d1).unwrap(), "{target} @ {white}");
             assert!(ctl.device.on(&d1.gdi_name).is_identity());
@@ -1215,8 +1215,7 @@ mod tests {
         // Another program's fix for a display that shows near-black too bright looks much like a
         // late step of a fade. With nothing to say it is a step of ours, it stays.
         let (mut ctl, d1) = (controller(), display(1));
-        let theirs =
-            GammaRamp::IDENTITY.blend(&GammaRamp::hdr_correction(GammaTarget::Gamma24, 80.0, true), 0.1);
+        let theirs = GammaRamp::IDENTITY.blend(&GammaRamp::hdr_correction(GammaTarget::Gamma24, 80.0), 0.1);
         assert!(!theirs.matches(&GammaRamp::IDENTITY, 64));
         ctl.device.hardware.insert(d1.gdi_name.clone(), theirs.clone());
         assert!(!ctl.release_if_ours(&d1).unwrap());
@@ -1361,7 +1360,7 @@ mod tests {
         // Something else replaced the step while the identity write was dropped: a slight gamma
         // adjustment, within tolerance of identity as a late step is. It is not ours to fight.
         let (mut ctl, d1) = (controller(), display(1));
-        let theirs = GammaRamp::from_lut(&[0.0, 0.25, 0.5, 0.75, 1.0].map(|x: f64| x.powf(1.01)), false);
+        let theirs = GammaRamp::from_lut(&[0.0, 0.25, 0.5, 0.75, 1.0].map(|x: f64| x.powf(1.01)));
         assert!(!theirs.is_identity() && theirs.matches(&GammaRamp::IDENTITY, RAMP_MATCH_TOLERANCE));
         ctl.set(&d1, Some(&correction())).unwrap();
         ctl.pass(&d1, &step(0.1), &correction()).unwrap();
@@ -1459,7 +1458,7 @@ mod tests {
     #[test]
     fn clearing_leftovers_releases_our_own_ramp_whatever_its_shape() {
         let (mut ctl, d1) = (controller(), display(1));
-        let ours = GammaRamp::from_lut(&[0.0, 0.8], false);
+        let ours = GammaRamp::from_lut(&[0.0, 0.8]);
         ctl.set(&d1, Some(&ours)).unwrap();
         assert!(ctl.release_if_ours(&d1).unwrap(), "known to be ours, whatever its shape");
         assert!(ctl.device.on(&d1.gdi_name).is_identity());
@@ -1498,7 +1497,7 @@ mod tests {
         let (mut ctl, d1) = (controller(), display(1));
         ctl.set(&d1, Some(&correction())).unwrap();
         ctl.device.reject_writes = true;
-        let other = GammaRamp::hdr_correction(GammaTarget::Gamma24, 203.0, true);
+        let other = GammaRamp::hdr_correction(GammaTarget::Gamma24, 203.0);
         assert!(matches!(ctl.set(&d1, Some(&other)), Err(RampError::Write(_))));
         assert_eq!(ctl.applied(&d1.id), None);
     }
@@ -1601,7 +1600,7 @@ mod tests {
     fn a_reset_after_an_ignored_ramp_change_clears_the_older_ramp() {
         let (mut ctl, d1) = (controller(), display(1));
         let first = correction();
-        let second = GammaRamp::hdr_correction(GammaTarget::Gamma24, 203.0, true);
+        let second = GammaRamp::hdr_correction(GammaTarget::Gamma24, 203.0);
         assert!(!first.matches(&second, RAMP_MATCH_TOLERANCE));
         ctl.set(&d1, Some(&first)).unwrap();
         // The change to 2.4 and the identity write after it are both ignored: 2.2 is still on.
@@ -1797,7 +1796,7 @@ mod tests {
     fn a_stuck_release_remembers_the_correction_it_found() {
         let (mut ctl, d1) = (controller(), display(1));
         let first = correction();
-        let second = GammaRamp::hdr_correction(GammaTarget::Gamma24, 203.0, true);
+        let second = GammaRamp::hdr_correction(GammaTarget::Gamma24, 203.0);
         ctl.set(&d1, Some(&first)).unwrap();
         // The change to 2.4 is ignored, and so is every identity write after it, for a minute.
         ctl.device.ignore_writes = usize::MAX;
@@ -1935,7 +1934,7 @@ mod tests {
         let (mut ctl, d) = (controller(), display(1));
         ctl.set(&d, Some(&correction())).unwrap();
         ctl.device.reject_writes = true;
-        let other = GammaRamp::hdr_correction(GammaTarget::Gamma24, 203.0, true);
+        let other = GammaRamp::hdr_correction(GammaTarget::Gamma24, 203.0);
         assert!(ctl.set(&d, Some(&other)).is_err());
         ctl.device.reject_writes = false;
         assert!(ctl.release_all().is_empty());
@@ -1950,7 +1949,7 @@ mod tests {
         assert!(!ctl.owes_identity());
         ctl.set(&d, Some(&correction())).unwrap();
         ctl.device.reject_writes = true;
-        let other = GammaRamp::hdr_correction(GammaTarget::Gamma24, 203.0, true);
+        let other = GammaRamp::hdr_correction(GammaTarget::Gamma24, 203.0);
         assert!(ctl.set(&d, Some(&other)).is_err());
         assert!(ctl.owes_identity(), "unsettled, though no longer guarded");
         assert_eq!(ctl.release_all().len(), 1, "the release is rejected too");
@@ -1966,7 +1965,7 @@ mod tests {
         let (mut ctl, d) = (controller(), display(1));
         ctl.set(&d, Some(&correction())).unwrap();
         ctl.device.reject_writes = true;
-        let other = GammaRamp::hdr_correction(GammaTarget::Gamma24, 203.0, true);
+        let other = GammaRamp::hdr_correction(GammaTarget::Gamma24, 203.0);
         assert!(ctl.set(&d, Some(&other)).is_err());
         ctl.device.reject_writes = false;
         let writes = ctl.device.writes.len();

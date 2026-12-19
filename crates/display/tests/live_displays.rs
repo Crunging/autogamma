@@ -8,14 +8,13 @@
 //! Nothing here writes a gamma ramp.
 
 use autogamma_display::lut::{GammaTarget, RAMP_MATCH_TOLERANCE};
-use autogamma_display::{GammaRamp, active_displays, display_for_monitor, gamma_range_unlocked, read_ramp};
+use autogamma_display::{GammaRamp, active_displays, display_for_monitor, read_ramp};
 
 #[test]
 #[ignore = "reads this machine's display configuration; run with --ignored --nocapture"]
 fn enumerate_and_read_back() {
     let displays = active_displays().expect("enumerate displays");
     assert!(!displays.is_empty(), "no active displays");
-    println!("GdiIcmGammaRange unlocked: {}", gamma_range_unlocked());
 
     for display in &displays {
         println!(
@@ -38,8 +37,7 @@ fn enumerate_and_read_back() {
 
         match read_ramp(&display.gdi_name) {
             Ok(ramp) => {
-                let correction =
-                    GammaRamp::hdr_correction(GammaTarget::Gamma22, display.sdr_white_nits, true);
+                let correction = GammaRamp::hdr_correction(GammaTarget::Gamma22, display.sdr_white_nits);
                 println!(
                     "  ramp: {ramp:?}\n  identity: {}, matches gamma 2.2 correction: {} (max deviation {})",
                     ramp.is_identity(),

@@ -5,17 +5,14 @@
 //! immediately. [`GammaController`](crate::GammaController) decides when to write.
 
 use std::ptr;
-use std::sync::OnceLock;
 
-use tracing::{debug, warn};
-use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+use tracing::warn;
 use windows::Win32::Graphics::Gdi::{CreateDCW, DeleteDC, HDC};
-use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::UI::ColorSystem::{GetDeviceGammaRamp, SetDeviceGammaRamp};
-use windows::core::{PCWSTR, w};
+use windows::core::PCWSTR;
 
 use crate::lut::GammaRamp;
-use crate::win::{size_of_u32, to_wide_nul};
+use crate::win::to_wide_nul;
 
 /// Why a ramp could not be read or written. GDI reports no further detail.
 #[derive(Debug, thiserror::Error)]
@@ -29,8 +26,7 @@ pub enum RampError {
     /// `GetDeviceGammaRamp` failed: the driver does not expose a ramp.
     #[error("{0} did not report its gamma ramp")]
     Read(String),
-    /// `SetDeviceGammaRamp` failed. Most often an entry lies outside Windows' gamma-range
-    /// envelope ([`gdi_envelope`](crate::lut::gdi_envelope)) and the range is not unlocked.
+    /// `SetDeviceGammaRamp` failed.
     #[error("{0} rejected the gamma ramp")]
     Write(String),
     /// `SetDeviceGammaRamp` succeeded, but read-back still shows the ramp that was there: a busy
@@ -55,58 +51,12 @@ pub fn read_ramp(gdi_name: &str) -> Result<GammaRamp, RampError> {
 
 /// Writes `ramp` to the hardware of the display with GDI name `gdi_name`. The screen changes
 /// immediately.
-///
-/// Unless [`gamma_range_unlocked`], Windows rejects a ramp that does not
-/// [fit the GDI envelope](GammaRamp::fits_gdi_envelope). Build ramps with
-/// `envelope = !gamma_range_unlocked()` to get the closest accepted one instead.
 pub fn write_ramp(gdi_name: &str, ramp: &GammaRamp) -> Result<(), RampError> {
     let dc = DisplayDc::open(gdi_name)?;
     // SAFETY: `dc` is a live display DC. `GammaRamp` is `#[repr(C)]` `[[u16; 256]; 3]`, exactly
     // the buffer SetDeviceGammaRamp reads, and the pointer covers the whole struct.
     let ok = unsafe { SetDeviceGammaRamp(dc.0, ptr::from_ref(ramp).cast()) };
     if ok.as_bool() { Ok(()) } else { Err(RampError::Write(gdi_name.to_owned())) }
-}
-
-/// Whether Windows' gamma-range validation is disabled: the well-known
-/// `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ICM\GdiIcmGammaRange` DWORD is `0x100`
-/// (the unlock f.lux and Argyll document). Gloam does the same check.
-///
-/// Read once and cached for the life of the process, because the setting only takes effect
-/// after the user signs out anyway.
-pub fn gamma_range_unlocked() -> bool {
-    static UNLOCKED: OnceLock<bool> = OnceLock::new();
-    *UNLOCKED.get_or_init(|| {
-        let unlocked = read_gamma_range_unlock();
-        debug!(unlocked, "GdiIcmGammaRange probed");
-        unlocked
-    })
-}
-
-fn read_gamma_range_unlock() -> bool {
-    const UNLOCKED: u32 = 0x100;
-    let mut value = 0_u32;
-    let mut size = size_of_u32::<u32>();
-    // SAFETY: the key and value names are NUL-terminated literals. RRF_RT_REG_DWORD restricts the
-    // read to a REG_DWORD, which fits the 4-byte `value` whose size `size` reports.
-    let status = unsafe {
-        RegGetValueW(
-            HKEY_LOCAL_MACHINE,
-            w!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ICM"),
-            w!("GdiIcmGammaRange"),
-            RRF_RT_REG_DWORD,
-            None,
-            Some(ptr::from_mut(&mut value).cast()),
-            Some(&raw mut size),
-        )
-    };
-    match status {
-        ERROR_SUCCESS => value == UNLOCKED,
-        ERROR_FILE_NOT_FOUND => false,
-        error => {
-            warn!(code = error.0, "could not read GdiIcmGammaRange; assuming the gamma range is locked");
-            false
-        }
-    }
 }
 
 /// A device context for one display, deleted on drop.

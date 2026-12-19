@@ -6,7 +6,6 @@ use std::time::{Duration, Instant};
 use autogamma_core::policy::Correction;
 use autogamma_display::{
     Display, DisplayId, GammaController, GammaRamp, GammaTarget, GdiRamps, RampDevice, RampError,
-    gamma_range_unlocked,
 };
 
 /// How long a correction takes to fade on or off a display: long enough to read as the picture
@@ -21,11 +20,6 @@ pub const FADE_STEP: Duration = Duration::from_millis(10);
 pub struct Corrector<D = GdiRamps> {
     gamma: GammaController<D>,
     target: GammaTarget,
-    /// GDI rejects ramps outside a band around identity unless `GdiIcmGammaRange` unlocks it.
-    envelope: bool,
-    /// How long a correction takes to come on or go off where it is faded
-    /// ([`fade_to`](Self::fade_to)). Zero: it is not faded.
-    fade: Duration,
     fades: Vec<Fade>,
     /// What each display was last asked to show, whether or not it shows it yet. A display that
     /// was handed back, or never asked for anything, has no entry.
@@ -61,16 +55,8 @@ impl Fade {
 impl Corrector {
     #[must_use]
     pub fn new(target: GammaTarget) -> Self {
-        let envelope = !gamma_range_unlocked();
-        tracing::debug!(%target, envelope, "gamma corrector ready");
-        Self {
-            gamma: GammaController::new(),
-            target,
-            envelope,
-            fade: Duration::ZERO,
-            fades: Vec::new(),
-            asked: HashMap::new(),
-        }
+        tracing::debug!(%target, "gamma corrector ready");
+        Self { gamma: GammaController::new(), target, fades: Vec::new(), asked: HashMap::new() }
     }
 }
 
@@ -80,19 +66,14 @@ impl<D: RampDevice> Corrector<D> {
         self.target = target;
     }
 
-    /// Sets how long a faded correction takes to come on or go off. Zero: nothing is faded.
-    pub fn set_fade(&mut self, fade: Duration) {
-        self.fade = fade;
-    }
-
     /// Makes `display` show `correction` at once, ending any fade there.
     pub fn apply(&mut self, display: &Display, correction: Correction) -> Result<(), RampError> {
         self.fades.retain(|fade| fade.display.id != display.id);
         self.finish(display, correction)
     }
 
-    /// Makes `display` show `correction` gradually, if a fade time is set and the display does not
-    /// show it already: [`step`](Self::step) then carries it there, and this returns `true`.
+    /// Makes `display` show `correction` gradually over [`FADE`], if the display does not show it
+    /// already: [`step`](Self::step) then carries it there, and this returns `true`.
     /// Otherwise this is [`apply`](Self::apply). A fade already running there carries on from
     /// where it is, turned round if need be.
     pub fn fade_to(
@@ -101,9 +82,6 @@ impl<D: RampDevice> Corrector<D> {
         correction: Correction,
         now: Instant,
     ) -> Result<bool, RampError> {
-        if self.fade.is_zero() {
-            return self.apply(display, correction).map(|()| false);
-        }
         if let Some(fade) = self.fades.iter_mut().find(|fade| fade.display.id == display.id) {
             fade.display = display.clone();
             fade.toward = correction;
@@ -151,11 +129,7 @@ impl<D: RampDevice> Corrector<D> {
     pub fn step(&mut self, now: Instant) -> (Vec<(DisplayId, RampError)>, Option<Duration>) {
         let mut failed = Vec::new();
         for mut fade in std::mem::take(&mut self.fades) {
-            let part = if self.fade.is_zero() {
-                1.0
-            } else {
-                now.saturating_duration_since(fade.moved).as_secs_f64() / self.fade.as_secs_f64()
-            };
+            let part = now.saturating_duration_since(fade.moved).as_secs_f64() / FADE.as_secs_f64();
             fade.moved = now;
             fade.steps += 1;
             fade.level = match fade.toward {
@@ -330,7 +304,7 @@ impl<D: RampDevice> Corrector<D> {
 
     /// The whole correction for `display`.
     fn correction(&self, display: &Display) -> GammaRamp {
-        GammaRamp::hdr_correction(self.target, display.sdr_white_nits, self.envelope)
+        GammaRamp::hdr_correction(self.target, display.sdr_white_nits)
     }
 
     /// Writes `correction` to `display`, whole and checked, as what it is asked to show.
@@ -373,8 +347,6 @@ mod tests {
     use autogamma_display::Rect;
 
     use super::*;
-
-    const FADE: Duration = Duration::from_millis(200);
 
     #[derive(Debug, Default)]
     struct State {
@@ -423,13 +395,11 @@ mod tests {
         t0: Instant,
     }
 
-    fn bench(fade: Duration) -> Bench {
+    fn bench() -> Bench {
         let ramps = Ramps::default();
         let corrector = Corrector {
             gamma: GammaController::with_device(ramps.clone()),
             target: GammaTarget::Gamma22,
-            envelope: true,
-            fade,
             fades: Vec::new(),
             asked: HashMap::new(),
         };
@@ -489,7 +459,7 @@ mod tests {
     }
 
     fn full(white: f64) -> GammaRamp {
-        GammaRamp::hdr_correction(GammaTarget::Gamma22, white, true)
+        GammaRamp::hdr_correction(GammaTarget::Gamma22, white)
     }
 
     fn full_depth() -> u16 {
@@ -497,16 +467,8 @@ mod tests {
     }
 
     #[test]
-    fn with_no_fade_time_a_correction_shows_at_once() {
-        let mut b = bench(Duration::ZERO);
-        assert!(!b.corrector.fade_to(&b.screen, Correction::On, b.t0).unwrap());
-        assert_eq!(b.shown(), full(200.0));
-        assert!(b.step(Duration::ZERO));
-    }
-
-    #[test]
     fn a_correction_fades_on_over_the_fade_time_and_ends_exact() {
-        let mut b = bench(FADE);
+        let mut b = bench();
         assert!(b.corrector.fade_to(&b.screen, Correction::On, b.t0).unwrap());
         assert_eq!(b.depth(), 0, "nothing shows before the first step");
         assert!(b.corrector.is_correcting(&b.screen.id), "it counts as on from the start");
@@ -525,7 +487,7 @@ mod tests {
 
     #[test]
     fn a_correction_fades_off_and_ends_on_identity_with_nothing_owed() {
-        let mut b = bench(FADE);
+        let mut b = bench();
         b.corrector.apply(&b.screen, Correction::On).unwrap();
         assert!(b.corrector.fade_to(&b.screen, Correction::Off, b.t0).unwrap());
         assert!(!b.corrector.is_correcting(&b.screen.id), "it counts as off from the start");
@@ -538,7 +500,7 @@ mod tests {
 
     #[test]
     fn a_fade_turned_round_goes_back_from_where_it_is() {
-        let mut b = bench(FADE);
+        let mut b = bench();
         b.corrector.apply(&b.screen, Correction::On).unwrap();
         b.corrector.fade_to(&b.screen, Correction::Off, b.t0).unwrap();
         b.step(FADE / 4);
@@ -556,7 +518,7 @@ mod tests {
 
     #[test]
     fn asking_again_for_what_a_fade_is_heading_to_does_not_start_it_over() {
-        let mut b = bench(FADE);
+        let mut b = bench();
         b.corrector.fade_to(&b.screen, Correction::On, b.t0).unwrap();
         b.step(FADE / 2);
         assert!(b.corrector.fade_to(&b.screen, Correction::On, b.t0 + FADE * 3 / 4).unwrap());
@@ -566,26 +528,26 @@ mod tests {
 
     #[test]
     fn what_a_display_already_shows_is_not_faded_to() {
-        let mut b = bench(FADE);
+        let mut b = bench();
         assert!(!b.corrector.fade_to(&b.screen, Correction::Off, b.t0).unwrap());
         b.corrector.apply(&b.screen, Correction::On).unwrap();
         // Another target curve for a correction that is on is written at once.
         b.corrector.set_target(GammaTarget::Gamma24);
         assert!(!b.corrector.fade_to(&b.screen, Correction::On, b.t0).unwrap());
-        assert_eq!(b.shown(), GammaRamp::hdr_correction(GammaTarget::Gamma24, 200.0, true));
+        assert_eq!(b.shown(), GammaRamp::hdr_correction(GammaTarget::Gamma24, 200.0));
     }
 
     #[test]
     fn a_correction_an_earlier_run_left_is_carried_on_from() {
         // Kept on: nothing is faded on again from nothing.
-        let mut b = bench(FADE);
+        let mut b = bench();
         b.leave(full(200.0));
         assert!(!b.corrector.fade_to(&b.screen, Correction::On, b.t0).unwrap());
         assert_eq!(b.shown(), full(200.0));
         assert!(b.corrector.is_correcting(&b.screen.id));
 
         // Taken off: faded off from all of it.
-        let mut b = bench(FADE);
+        let mut b = bench();
         b.leave(full(200.0));
         assert!(b.corrector.fade_to(&b.screen, Correction::Off, b.t0).unwrap());
         assert_eq!(b.shown(), full(200.0), "nothing changes before the first step");
@@ -598,7 +560,7 @@ mod tests {
 
     #[test]
     fn a_display_is_asked_for_what_it_was_last_sent_toward_until_it_is_handed_back() {
-        let mut b = bench(FADE);
+        let mut b = bench();
         assert_eq!(b.corrector.asked(&b.screen.id), None);
         b.corrector.fade_to(&b.screen, Correction::On, b.t0).unwrap();
         assert_eq!(b.corrector.asked(&b.screen.id), Some(Correction::On), "before any of it shows");
@@ -622,7 +584,7 @@ mod tests {
 
     #[test]
     fn taking_a_display_back_ends_its_fade() {
-        let mut b = bench(FADE);
+        let mut b = bench();
         b.corrector.fade_to(&b.screen, Correction::On, b.t0).unwrap();
         b.step(FADE / 2);
         b.corrector.release(&b.screen).unwrap();
@@ -635,7 +597,7 @@ mod tests {
     #[test]
     fn a_correction_windows_reset_is_not_written_back_to_be_faded_off() {
         // Before the fade starts: a game took the display, and Windows put identity there.
-        let mut b = bench(FADE);
+        let mut b = bench();
         b.corrector.apply(&b.screen, Correction::On).unwrap();
         b.leave(GammaRamp::IDENTITY);
         let written = b.written();
@@ -645,7 +607,7 @@ mod tests {
         assert!(!b.corrector.owes_identity());
 
         // In the middle of the fade: it ends there.
-        let mut b = bench(FADE);
+        let mut b = bench();
         b.corrector.apply(&b.screen, Correction::On).unwrap();
         b.corrector.fade_to(&b.screen, Correction::Off, b.t0).unwrap();
         assert!(!b.step(FADE / 4));
@@ -659,7 +621,7 @@ mod tests {
 
     #[test]
     fn a_correction_fading_on_carries_on_over_a_reset() {
-        let mut b = bench(FADE);
+        let mut b = bench();
         b.corrector.fade_to(&b.screen, Correction::On, b.t0).unwrap();
         assert!(!b.step(FADE / 4));
         b.leave(GammaRamp::IDENTITY);
@@ -671,7 +633,7 @@ mod tests {
 
     #[test]
     fn a_fading_display_is_left_to_its_fade_by_the_guard() {
-        let mut b = bench(FADE);
+        let mut b = bench();
         b.corrector.apply(&b.screen, Correction::On).unwrap();
         b.corrector.fade_to(&b.screen, Correction::Off, b.t0).unwrap();
         assert!(!b.step(FADE / 4));
@@ -683,7 +645,7 @@ mod tests {
 
     #[test]
     fn a_write_that_fails_ends_the_fade_and_leaves_the_display_to_be_asked_for_again() {
-        let mut b = bench(FADE);
+        let mut b = bench();
         b.corrector.fade_to(&b.screen, Correction::On, b.t0).unwrap();
         assert!(!b.step(FADE / 4));
         b.ramps.0.borrow_mut().reject_writes = true;
@@ -707,7 +669,7 @@ mod tests {
 
     #[test]
     fn a_display_that_cannot_be_read_has_its_correction_taken_off_at_once() {
-        let mut b = bench(FADE);
+        let mut b = bench();
         b.ramps.0.borrow_mut().unreadable = true;
         assert!(b.corrector.fade_to(&b.screen, Correction::On, b.t0).unwrap(), "on, from nothing");
         assert!(b.step(FADE));
@@ -722,7 +684,7 @@ mod tests {
         assert!(b.shown().is_identity());
 
         // The same once a fade is on its way: it ends there.
-        let mut b = bench(FADE);
+        let mut b = bench();
         b.corrector.apply(&b.screen, Correction::On).unwrap();
         b.corrector.fade_to(&b.screen, Correction::Off, b.t0).unwrap();
         assert!(!b.step(FADE / 4));
@@ -734,7 +696,7 @@ mod tests {
 
     #[test]
     fn a_correction_that_will_not_come_off_is_left_to_the_guard() {
-        let mut b = bench(FADE);
+        let mut b = bench();
         b.corrector.apply(&b.screen, Correction::On).unwrap();
         b.ramps.0.borrow_mut().ignore_writes = true;
         b.corrector.fade_to(&b.screen, Correction::Off, b.t0).unwrap();
@@ -760,7 +722,7 @@ mod tests {
         // The display takes the first half of the fade and then drops writes for a moment: the
         // steps after, and the identity the fade ends with once it finds its steps do not show.
         let ms = Duration::from_millis;
-        let mut b = bench(super::FADE);
+        let mut b = bench();
         b.corrector.apply(&b.screen, Correction::On).unwrap();
         b.corrector.fade_to(&b.screen, Correction::Off, b.t0).unwrap();
         for at in (10..=200).step_by(10) {
@@ -788,7 +750,7 @@ mod tests {
         let mut worst = 0;
         for last_shown in (10..400).step_by(30) {
             for dropped in [10, 50, 100, 400] {
-                let mut b = bench(super::FADE);
+                let mut b = bench();
                 b.corrector.apply(&b.screen, Correction::On).unwrap();
                 b.corrector.fade_to(&b.screen, Correction::Off, b.t0).unwrap();
                 for at in (10..=1000).step_by(10) {
@@ -811,7 +773,7 @@ mod tests {
 
     #[test]
     fn a_step_that_would_be_the_last_ramp_is_written_whole_and_checked() {
-        let mut b = bench(FADE);
+        let mut b = bench();
         b.corrector.fade_to(&b.screen, Correction::On, b.t0).unwrap();
         assert!(!b.step(FADE / 2));
         let reads = b.ramps.0.borrow().reads;
@@ -824,7 +786,7 @@ mod tests {
 
     #[test]
     fn displays_fade_independently() {
-        let mut b = bench(FADE);
+        let mut b = bench();
         let other = Display {
             id: DisplayId(r"\\?\DISPLAY#TEST2".to_owned()),
             gdi_name: r"\\.\DISPLAY2".to_owned(),
@@ -844,7 +806,7 @@ mod tests {
 
     #[test]
     fn a_fade_follows_its_display_to_a_new_name() {
-        let mut b = bench(FADE);
+        let mut b = bench();
         b.corrector.fade_to(&b.screen, Correction::On, b.t0).unwrap();
         assert!(!b.step(FADE / 4));
         let a_quarter = b.shown();
@@ -858,7 +820,7 @@ mod tests {
 
     #[test]
     fn a_new_white_level_reaches_a_fade_at_its_next_step() {
-        let mut b = bench(FADE);
+        let mut b = bench();
         b.corrector.fade_to(&b.screen, Correction::On, b.t0).unwrap();
         b.step(FADE / 2);
         let written = b.written();

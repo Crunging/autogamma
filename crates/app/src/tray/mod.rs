@@ -78,7 +78,7 @@ use self::updates::{UpdateDone, Updates};
 use self::watch::Watch;
 use crate::config::{self, Config, ConfigError, ConfigFile};
 use crate::controller::{Assessment, Controller};
-use crate::corrector::{Corrector, FADE};
+use crate::corrector::Corrector;
 use crate::desktop::Win32Desktop;
 use crate::install::{self, autostart};
 use crate::replica;
@@ -356,8 +356,7 @@ impl App {
             Vec::new()
         });
         let managed = config.managed_ids(&displays);
-        let mut corrector = Corrector::new(config.gamma.into());
-        corrector.set_fade(FADE);
+        let corrector = Corrector::new(config.gamma.into());
         Self {
             hwnd,
             instance_mutex: Some(instance),

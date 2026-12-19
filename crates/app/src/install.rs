@@ -42,8 +42,8 @@ use crate::config::APP_DIR;
 use crate::service::{DESCRIPTION, DISPLAY_NAME, SERVICE_NAME};
 use crate::win::{file_version, is_elevated, known_folder, size_u32, wide};
 
-/// The executables an installation consists of.
-pub const BINARIES: &[&str] = &["autogamma.exe", "autogamma-cli.exe"];
+/// The executables an installation consists of: the files a release ships.
+pub const BINARIES: &[&str] = autogamma_release::FILES;
 /// Everything the service needs: no debug, impersonation, backup or TCB privileges, even as SYSTEM.
 const REQUIRED_PRIVILEGES: &[&str] = &["SeChangeNotifyPrivilege", "SeCreateGlobalPrivilege"];
 const ERROR_SERVICE_DOES_NOT_EXIST: i32 = 1060;

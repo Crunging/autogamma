@@ -4,7 +4,7 @@
 //! and [`SIGNATURE_NAME`], a minisign (Ed25519) signature of the manifest's exact bytes by the release
 //! key. The updater checks the signature against [`RELEASE_PUBLIC_KEY`], compiled into every build,
 //! and then each file against the manifest, so neither GitHub nor the network is trusted for integrity.
-//! The manifest holds no URLs or paths: file names come from a fixed allowlist the caller supplies.
+//! The manifest holds no URLs or paths: file names come from a fixed allowlist, [`FILES`].
 
 use std::fmt;
 use std::str::FromStr;
@@ -15,10 +15,10 @@ use sha2::Digest as _;
 /// The public half of the release signing key (minisign format).
 pub const RELEASE_PUBLIC_KEY: &str = "RWRhTACh+YAaPu2AkAbzmpsSkTTb5m1M9BCxUmi3H1bvXIku5NjFi/IL";
 
-/// Files every release ships, and the updater installs.
-pub const REQUIRED_FILES: &[&str] = &["autogamma.exe"];
-/// Files a release may ship besides those.
-pub const OPTIONAL_FILES: &[&str] = &["autogamma-cli.exe"];
+/// The files a release may ship, which are the files an installation consists of.
+pub const FILES: &[&str] = &[REQUIRED_FILE, "autogamma-cli.exe"];
+/// The one of [`FILES`] every release ships.
+pub const REQUIRED_FILE: &str = "autogamma.exe";
 
 /// The manifest's asset name in a release.
 pub const MANIFEST_NAME: &str = "autogamma-release.toml";
@@ -197,14 +197,8 @@ impl Manifest {
     }
 
     /// Checks that `signature` is the release key's signature of `manifest`, then parses it and checks
-    /// that it lists exactly `required` plus any of `optional`, each once.
-    pub fn verify(
-        manifest: &[u8],
-        signature: &str,
-        public_key: &str,
-        required: &[&str],
-        optional: &[&str],
-    ) -> Result<Self, Error> {
+    /// that it lists [`REQUIRED_FILE`] and nothing but [`FILES`], each once.
+    pub fn verify(manifest: &[u8], signature: &str, public_key: &str) -> Result<Self, Error> {
         let key = minisign_verify::PublicKey::from_base64(public_key).map_err(Error::PublicKey)?;
         let signature = minisign_verify::Signature::decode(signature).map_err(Error::SignatureFormat)?;
         // Legacy (non-prehashed) signatures are refused: minisign has made prehashed ones since 0.8.
@@ -212,13 +206,13 @@ impl Manifest {
 
         let text = std::str::from_utf8(manifest).map_err(|e| Error::Manifest(e.to_string()))?;
         let parsed: Self = toml::from_str(text).map_err(|e| Error::Manifest(e.message().to_owned()))?;
-        parsed.check_names(required, optional)?;
+        parsed.check_names()?;
         Ok(parsed)
     }
 
-    fn check_names(&self, required: &[&str], optional: &[&str]) -> Result<(), Error> {
+    fn check_names(&self) -> Result<(), Error> {
         for (i, file) in self.files.iter().enumerate() {
-            if !required.iter().chain(optional).any(|n| *n == file.name) {
+            if !FILES.iter().any(|n| *n == file.name) {
                 return Err(Error::UnexpectedFile(file.name.clone()));
             }
             if self.files[..i].iter().any(|f| f.name == file.name) {
@@ -228,9 +222,9 @@ impl Manifest {
                 return Err(Error::TooLarge { name: file.name.clone(), size: file.size });
             }
         }
-        match required.iter().find(|n| !self.files.iter().any(|f| f.name == **n)) {
-            Some(missing) => Err(Error::MissingFile((*missing).to_owned())),
-            None => Ok(()),
+        match self.file(REQUIRED_FILE) {
+            Some(_) => Ok(()),
+            None => Err(Error::MissingFile(REQUIRED_FILE.to_owned())),
         }
     }
 
@@ -258,9 +252,6 @@ impl Manifest {
 mod tests {
     use super::*;
 
-    const REQUIRED: &[&str] = &["app.exe"];
-    const OPTIONAL: &[&str] = &["cli.exe"];
-
     struct Signer {
         public: String,
         secret: minisign::SecretKey,
@@ -279,7 +270,7 @@ mod tests {
 
     fn manifest() -> Manifest {
         let version = "1.2.3".parse().unwrap();
-        Manifest::describe(version, [("app.exe", &b"app"[..]), ("cli.exe", &b"cli"[..])])
+        Manifest::describe(version, [("autogamma.exe", &b"app"[..]), ("autogamma-cli.exe", &b"cli"[..])])
     }
 
     #[test]
@@ -306,18 +297,12 @@ mod tests {
     fn a_signed_manifest_verifies_and_checks_files() {
         let signer = Signer::new();
         let text = manifest().to_toml();
-        let verified = Manifest::verify(
-            text.as_bytes(),
-            &signer.sign(text.as_bytes()),
-            &signer.public,
-            REQUIRED,
-            OPTIONAL,
-        )
-        .unwrap();
+        let verified =
+            Manifest::verify(text.as_bytes(), &signer.sign(text.as_bytes()), &signer.public).unwrap();
         assert_eq!(verified, manifest());
-        verified.check_file("app.exe", b"app").unwrap();
-        assert!(matches!(verified.check_file("app.exe", b"apq"), Err(Error::Digest(_))));
-        assert!(matches!(verified.check_file("app.exe", b"apps"), Err(Error::Size { .. })));
+        verified.check_file("autogamma.exe", b"app").unwrap();
+        assert!(matches!(verified.check_file("autogamma.exe", b"apq"), Err(Error::Digest(_))));
+        assert!(matches!(verified.check_file("autogamma.exe", b"apps"), Err(Error::Size { .. })));
         assert!(matches!(verified.check_file("evil.exe", b"app"), Err(Error::UnexpectedFile(_))));
     }
 
@@ -328,13 +313,13 @@ mod tests {
         let signature = signer.sign(text.as_bytes());
         let tampered = text.replace("1.2.3", "9.2.3");
         assert!(matches!(
-            Manifest::verify(tampered.as_bytes(), &signature, &signer.public, REQUIRED, OPTIONAL),
+            Manifest::verify(tampered.as_bytes(), &signature, &signer.public),
             Err(Error::Signature(_))
         ));
         let other = Signer::new();
-        assert!(Manifest::verify(text.as_bytes(), &signature, &other.public, REQUIRED, OPTIONAL).is_err());
+        assert!(Manifest::verify(text.as_bytes(), &signature, &other.public).is_err());
         assert!(matches!(
-            Manifest::verify(text.as_bytes(), "garbage", &signer.public, REQUIRED, OPTIONAL),
+            Manifest::verify(text.as_bytes(), "garbage", &signer.public),
             Err(Error::SignatureFormat(_))
         ));
     }
@@ -344,35 +329,26 @@ mod tests {
         let signer = Signer::new();
         let check = |m: &Manifest| {
             let text = m.to_toml();
-            Manifest::verify(
-                text.as_bytes(),
-                &signer.sign(text.as_bytes()),
-                &signer.public,
-                REQUIRED,
-                OPTIONAL,
-            )
+            Manifest::verify(text.as_bytes(), &signer.sign(text.as_bytes()), &signer.public)
         };
         let v = "1.0.0".parse().unwrap();
-        let unexpected = Manifest::describe(v, [("app.exe", &b"a"[..]), (r"..\evil.dll", &b"x"[..])]);
+        let unexpected = Manifest::describe(v, [("autogamma.exe", &b"a"[..]), (r"..\evil.dll", &b"x"[..])]);
         assert!(matches!(check(&unexpected), Err(Error::UnexpectedFile(_))));
-        let twice = Manifest::describe(v, [("app.exe", &b"a"[..]), ("app.exe", &b"b"[..])]);
+        let twice = Manifest::describe(v, [("autogamma.exe", &b"a"[..]), ("autogamma.exe", &b"b"[..])]);
         assert!(matches!(check(&twice), Err(Error::DuplicateFile(_))));
-        let missing = Manifest::describe(v, [("cli.exe", &b"c"[..])]);
+        let missing = Manifest::describe(v, [("autogamma-cli.exe", &b"c"[..])]);
         assert!(matches!(check(&missing), Err(Error::MissingFile(_))));
-        assert!(check(&Manifest::describe(v, [("app.exe", &b"a"[..])])).is_ok(), "optional may be absent");
+        assert!(
+            check(&Manifest::describe(v, [("autogamma.exe", &b"a"[..])])).is_ok(),
+            "optional may be absent"
+        );
     }
 
     #[test]
     fn unknown_fields_are_rejected() {
         let signer = Signer::new();
         let text = format!("{}\nurl = \"https://example.com\"\n", manifest().to_toml());
-        let result = Manifest::verify(
-            text.as_bytes(),
-            &signer.sign(text.as_bytes()),
-            &signer.public,
-            REQUIRED,
-            OPTIONAL,
-        );
+        let result = Manifest::verify(text.as_bytes(), &signer.sign(text.as_bytes()), &signer.public);
         assert!(matches!(result, Err(Error::Manifest(_))));
     }
 
