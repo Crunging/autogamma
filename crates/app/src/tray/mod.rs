@@ -65,6 +65,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{HSTRING, Owned, PCWSTR, w};
 
 use self::dispatch::{Dispatch, Handler};
+use self::displays::FadeExperiment;
 use self::event::Event;
 use self::icon::IconSpec;
 use self::link::{LinkStatus, Notify, Shared};
@@ -110,7 +111,8 @@ const TIMER_SETTINGS: usize = 5;
 const TIMER_FADE: usize = 6;
 
 /// An experiment, off unless this is set: the time in milliseconds a correction takes to fade on or
-/// off when a decision changes it, instead of switching at once.
+/// off when a decision changes it, instead of switching at once. Only where no fullscreen window
+/// comes or goes with the change: that changes the whole screen at once anyway.
 const FADE_ENV: &str = "AUTOGAMMA_FADE_MS";
 /// With [`FADE_ENV`]: set to `1` to start fading at the first sign that a decision will change, and
 /// back if it does not, instead of once the decision is made.
@@ -339,9 +341,8 @@ struct App {
     /// installed copy: from then on nothing is handled or opened, so no event still waiting can
     /// correct a display again.
     leaving: bool,
-    /// With the fade experiment's early start on (see [`FADE_EARLY_ENV`]): the displays whose
-    /// correction is fading toward a decision not yet made.
-    leaning: Option<Vec<DisplayId>>,
+    /// The fade experiment, when [`FADE_ENV`] turns it on.
+    fade: Option<FadeExperiment>,
     /// The close checks of the displays that follow anything a ramp reset may follow.
     watch: Watch,
     /// When the settings file is read after a notice that its folder changed: [`SETTINGS_QUIET`]
@@ -424,7 +425,7 @@ impl App {
             outage: Outage::default(),
             modals: Modals::default(),
             leaving: false,
-            leaning: fade_early.then(Vec::new),
+            fade: (!fade.is_zero()).then(|| FadeExperiment::new(fade_early)),
             watch: Watch::default(),
             settings_due: None,
             settings_since: None,

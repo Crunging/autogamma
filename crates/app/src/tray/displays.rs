@@ -2,8 +2,10 @@
 
 use std::time::{Duration, Instant};
 
+use autogamma_core::arbiter::Owner;
 use autogamma_core::policy::Correction;
-use autogamma_display::{Display, DisplayId, active_displays};
+use autogamma_core::resolve::Desktop;
+use autogamma_display::{Display, DisplayId, Rect, active_displays};
 use windows::Win32::UI::WindowsAndMessaging::SetTimer;
 
 use super::settle::{self, DisplayEvent};
@@ -11,6 +13,24 @@ use super::{App, TIMER_DEADLINE, TIMER_DISPLAYS, TIMER_FADE, TIMER_WATCH, outage
 use crate::controller::Assessment;
 use crate::corrector::FADE_STEP;
 use crate::live::LiveEnvironment;
+
+/// What the fade experiment keeps between events (see [`super::FADE_ENV`]).
+#[derive(Debug)]
+pub(super) struct FadeExperiment {
+    /// Start fading at the first sign that a decision will change, not once it is made.
+    early: bool,
+    /// The displays whose correction is fading toward a decision not yet made.
+    leaning: Vec<DisplayId>,
+    /// The displays that the window their decision rests on filled when it was last in front: a
+    /// fullscreen game or video.
+    filled: Vec<DisplayId>,
+}
+
+impl FadeExperiment {
+    pub(super) const fn new(early: bool) -> Self {
+        Self { early, leaning: Vec::new(), filled: Vec::new() }
+    }
+}
 
 impl App {
     pub(super) fn evaluate(&mut self) {
@@ -45,12 +65,13 @@ impl App {
             for a in assessments.iter().filter(|a| a.changed) {
                 self.apply(a);
             }
-            if self.leaning.is_some() {
+            if self.fade.as_ref().is_some_and(|fade| fade.early) {
                 for a in &assessments {
                     self.lean(a);
                 }
             }
         }
+        self.note_filled(&assessments);
         self.assessments = assessments;
 
         match self.controller.next_deadline() {
@@ -70,11 +91,17 @@ impl App {
             return;
         };
         let correction = stable.decision.correction;
+        let gradual = self.may_fade(&a.display, stable.owner);
         // The decision has caught up with whatever the display was leaning toward.
-        if let Some(leaning) = &mut self.leaning {
-            leaning.retain(|id| *id != a.display);
+        if let Some(fade) = &mut self.fade {
+            fade.leaning.retain(|id| *id != a.display);
         }
-        match self.corrector.fade_to(screen, correction, Instant::now()) {
+        let applied = if gradual {
+            self.corrector.fade_to(screen, correction, Instant::now())
+        } else {
+            self.corrector.apply(screen, correction).map(|()| false)
+        };
+        match applied {
             Ok(fading) => {
                 tracing::info!(
                     display = screen.friendly_name,
@@ -101,24 +128,67 @@ impl App {
     fn lean(&mut self, a: &Assessment<DisplayId>) {
         let Some(issued) = self.controller.issued(&a.display) else { return };
         let want = a.pending.unwrap_or(issued);
-        let Some(displays) = &mut self.leaning else { return };
-        let leaning = displays.contains(&a.display);
+        let leaning = self.fade.as_ref().is_some_and(|fade| fade.leaning.contains(&a.display));
         if (want != issued) == leaning {
             return;
         }
-        displays.retain(|id| *id != a.display);
+        // Nothing leans toward a change a fullscreen window brings: that one shows at once.
+        if !leaning && !self.may_fade(&a.display, a.owner) {
+            return;
+        }
+        if let Some(fade) = &mut self.fade {
+            fade.leaning.retain(|id| *id != a.display);
+        }
         let Some(screen) = self.displays.iter().find(|d| d.id == a.display) else { return };
         match self.corrector.fade_to(screen, want, Instant::now()) {
             Ok(fading) => {
                 tracing::debug!(display = screen.friendly_name, toward = %want, back = leaning, "leaning");
-                if !leaning && let Some(displays) = &mut self.leaning {
-                    displays.push(a.display.clone());
+                if !leaning && let Some(fade) = &mut self.fade {
+                    fade.leaning.push(a.display.clone());
                 }
                 if fading {
                     self.set_timer(TIMER_FADE, Some(FADE_STEP));
                 }
             }
             Err(e) => tracing::debug!(display = screen.friendly_name, "leaning toward {want}: {e}"),
+        }
+    }
+
+    /// Whether a change of `display`'s correction may be faded: the experiment is on, and neither
+    /// `owner` (the window in front there now) nor the window the decision in force rests on fills
+    /// the display. A fullscreen game or video coming or going changes the whole screen at once,
+    /// and the correction changes with it.
+    fn may_fade(&self, display: &DisplayId, owner: Option<Owner>) -> bool {
+        self.fade.as_ref().is_some_and(|fade| !fade.filled.contains(display)) && !self.fills(owner, display)
+    }
+
+    /// Whether `owner`'s window covers all of `display`.
+    fn fills(&self, owner: Option<Owner>, display: &DisplayId) -> bool {
+        let (Some(owner), Some(screen)) = (owner, self.displays.iter().find(|d| d.id == *display)) else {
+            return false;
+        };
+        self.desktop.client_size(owner.window).is_some_and(|client| covers(client, screen.rect))
+    }
+
+    /// Notes, for the fade experiment, which displays are filled by the window their decision rests
+    /// on. Only while that window is the one in front: once another takes over, what was noted
+    /// stands until the decision follows, so leaving a fullscreen game counts as a fullscreen change.
+    fn note_filled(&mut self, assessments: &[Assessment<DisplayId>]) {
+        if self.fade.is_none() {
+            return;
+        }
+        let seen: Vec<(&DisplayId, bool)> = assessments
+            .iter()
+            .filter(|a| a.stable.as_ref().is_some_and(|stable| stable.owner == a.owner))
+            .map(|a| (&a.display, self.fills(a.owner, &a.display)))
+            .collect();
+        if let Some(fade) = &mut self.fade {
+            for (display, fills) in seen {
+                fade.filled.retain(|id| id != display);
+                if fills {
+                    fade.filled.push(display.clone());
+                }
+            }
         }
     }
 
@@ -376,6 +446,16 @@ impl App {
     }
 }
 
+/// Whether a window with a client area of `client` (width and height in pixels) covers a display of
+/// `screen`'s size: fullscreen, borderless or exclusive. A maximized window does not: its title bar
+/// and the taskbar take some of the display.
+fn covers(client: (u32, u32), screen: Rect) -> bool {
+    screen.width() > 0
+        && screen.height() > 0
+        && i64::from(client.0) >= i64::from(screen.width())
+        && i64::from(client.1) >= i64::from(screen.height())
+}
+
 /// Whether `fresh` is `known` but for SDR white levels (or no different at all): the same displays
 /// in the same places and modes.
 fn white_levels_apart(known: &[Display], fresh: &[Display]) -> bool {
@@ -393,8 +473,6 @@ fn left_hdr<'a>(managed: &[DisplayId], fresh: &'a [Display]) -> impl Iterator<It
 
 #[cfg(test)]
 mod tests {
-    use autogamma_display::Rect;
-
     use super::*;
 
     fn display(name: &str, hdr: bool) -> Display {
@@ -407,6 +485,16 @@ mod tests {
             hdr,
             sdr_white_nits: 203.0,
         }
+    }
+
+    #[test]
+    fn only_a_window_as_large_as_the_display_covers_it() {
+        let screen = Rect { left: 3440, top: 0, right: 6880, bottom: 1440 };
+        assert!(covers((3440, 1440), screen), "fullscreen");
+        assert!(covers((3840, 2160), screen), "a game rendering larger than the display");
+        assert!(!covers((3440, 1392), screen), "maximized: the taskbar and title bar are not its own");
+        assert!(!covers((1720, 1440), screen), "snapped to half the display");
+        assert!(!covers((3440, 1440), Rect::default()), "a display not placed yet");
     }
 
     #[test]
