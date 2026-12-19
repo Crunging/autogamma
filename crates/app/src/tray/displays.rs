@@ -193,18 +193,23 @@ impl App {
 
     /// Puts back every correction something else replaced. Returns whether there was one.
     ///
-    /// Not while a display whose correction is on is about to lose it: a native HDR game coming to
+    /// Not on a display whose correction is on and about to come off: a native HDR game coming to
     /// the front is also when Windows resets the ramp, and the correction put back would darken the
-    /// game until its verdict has held long enough to take it off again. And not just after a
-    /// monitor's settings changed (see [`super::watch`]).
+    /// game until its verdict has held long enough to take it off again. And on no display just
+    /// after a monitor's settings changed (see [`super::watch`]). A correction that would not come
+    /// off is retried all the same.
     pub(super) fn restore_ramps(&mut self) -> bool {
-        let turning_off = |a: &Assessment<DisplayId>| {
-            a.pending == Some(Correction::Off) && self.controller.issued(&a.display) == Some(Correction::On)
+        let quiet = !self.watch.may_restore(Instant::now());
+        let (assessments, controller) = (&self.assessments, &self.controller);
+        let held = |display: &DisplayId| {
+            quiet
+                || assessments.iter().any(|a| {
+                    a.display == *display
+                        && a.pending == Some(Correction::Off)
+                        && controller.issued(display) == Some(Correction::On)
+                })
         };
-        if !self.watch.may_restore(Instant::now()) || self.assessments.iter().any(turning_off) {
-            return false;
-        }
-        let restored = self.corrector.verify_and_restore();
+        let restored = self.corrector.verify_and_restore(held);
         if restored > 0 {
             tracing::info!(restored, "re-applied gamma ramps something else overwrote");
         }
@@ -236,7 +241,16 @@ impl App {
             return;
         }
         match active_displays() {
-            Ok(fresh) if white_levels_apart(&self.displays, &fresh) => self.follow_white_levels(fresh),
+            Ok(fresh) if fresh == self.displays => {}
+            // A display's white level is read after its HDR state, and a read that fails gives the
+            // default level: one reading alone can show a slider move that never was, on a display
+            // that is switching modes. Two that agree are followed; if they do not, the next check
+            // sees what is changing.
+            Ok(fresh) if white_levels_apart(&self.displays, &fresh) => {
+                if active_displays().is_ok_and(|again| again == fresh) {
+                    self.follow_white_levels(fresh);
+                }
+            }
             // More than a brightness changed, and Windows has yet to say so (a notice can outrun
             // its message): a display may be mid-switch. Only a correction on a display that has
             // left HDR cannot wait. The rest is for the display event on its way, or failing that

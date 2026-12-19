@@ -8,8 +8,8 @@
 //! after each of those the displays are checked every [`CLOSE`] for [`SPAN`], instead of once a
 //! heartbeat: a reset ramp is back within a few frames, not up to a second later.
 //!
-//! A check that had to put a ramp back makes the next ones wait twice as long, and a window coming to
-//! the front meanwhile does not undo that. Something that keeps replacing the ramp then meets a
+//! A check that had to put a ramp back makes the next ones wait twice as long, up to [`SLOWEST`], and
+//! a window coming to the front meanwhile does not undo that. Something that keeps replacing the ramp then meets a
 //! correction that gives ground to the heartbeat's pace, rather than one written twenty times a
 //! second for as long as windows come and go.
 //!
@@ -28,6 +28,9 @@ pub(super) const CLOSE: Duration = Duration::from_millis(50);
 /// How long after the last thing that happened the close checks go on. Windows has reset the ramp
 /// up to 1.2 s after the SDR white level changed.
 pub(super) const SPAN: Duration = Duration::from_secs(2);
+/// The longest wait between checks, however often a ramp had to be put back: the heartbeat's pace,
+/// because the heartbeat leaves the displays to these checks for as long as they run.
+pub(super) const SLOWEST: Duration = Duration::from_secs(1);
 /// How long after a notice that a monitor's settings changed no ramp is put back, unless a new white
 /// level explains the notice first. When HDR was switched off, the display went on reporting HDR for
 /// 0.32 s after the notice (measured once), so this leaves room. The slider does not wait it out:
@@ -88,7 +91,7 @@ impl Watch {
     pub(super) fn checked(&mut self, now: Instant, restored: bool) -> Option<Duration> {
         let until = self.until?;
         if restored {
-            self.wait *= 2;
+            self.wait = (self.wait * 2).min(SLOWEST);
         }
         if now + self.wait > until {
             self.until = None;
@@ -216,6 +219,25 @@ mod tests {
         watch.stop();
         assert!(!watch.may_restore(t0 + QUIET + CLOSE));
         assert!(watch.may_restore(t0 + QUIET * 2));
+    }
+
+    #[test]
+    fn a_slowed_watch_never_checks_less_often_than_the_heartbeat() {
+        let (mut watch, t0) = (Watch::default(), Instant::now());
+        watch.start(t0);
+        let mut at = t0 + CLOSE;
+        // A ramp put back at each of the first four checks: by 1.55 s the wait is 0.8 s.
+        for _ in 0..4 {
+            at += watch.checked(at, true).expect("still watching");
+        }
+        assert_eq!(at - t0, Duration::from_millis(1550));
+        // A window came to the front meanwhile, so the watch goes on, at the pace it has.
+        assert_eq!(watch.start(t0 + Duration::from_millis(1450)), None);
+        assert_eq!(
+            watch.checked(at, true),
+            Some(SLOWEST),
+            "the heartbeat stays off for as long as this runs"
+        );
     }
 
     #[test]

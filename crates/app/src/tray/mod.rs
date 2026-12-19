@@ -110,6 +110,8 @@ const TIMER_SETTINGS: usize = 5;
 /// How long the settings folder must stay unchanged before the file is read: a program saving it may
 /// empty it first and write it a moment later, and what is there in between is not what was saved.
 const SETTINGS_QUIET: Duration = Duration::from_millis(250);
+/// For how long changes that keep coming can put that read off.
+const SETTINGS_QUIET_MAX: Duration = Duration::from_secs(2);
 
 const TRAY_ID: u32 = 1;
 
@@ -331,6 +333,8 @@ struct App {
     /// When the settings file is read after a notice that its folder changed: [`SETTINGS_QUIET`]
     /// after the last one.
     settings_due: Option<Instant>,
+    /// When the first of the notices being waited out came.
+    settings_since: Option<Instant>,
 }
 
 impl App {
@@ -392,6 +396,7 @@ impl App {
             leaving: false,
             watch: Watch::default(),
             settings_due: None,
+            settings_since: None,
         }
     }
 
@@ -475,6 +480,13 @@ impl App {
         }
     }
 
+    /// Reads the settings file if it changed, ending any wait for its folder to go quiet.
+    fn read_settings(&mut self) {
+        self.settings_due = None;
+        self.settings_since = None;
+        self.reload_config_if_changed();
+    }
+
     fn heartbeat(&mut self) {
         self.beats += 1;
         self.unstick_link();
@@ -492,8 +504,7 @@ impl App {
         if self.settings_due.is_some_and(|due| now >= due)
             || (self.settings_due.is_none() && self.beats.is_multiple_of(2))
         {
-            self.settings_due = None;
-            self.reload_config_if_changed();
+            self.read_settings();
         }
         if self.beats.is_multiple_of(replica::PRUNE_INTERVAL.as_secs()) {
             self.shared.replica().prune(autogamma_etw::now(), replica::live_window);
@@ -831,15 +842,20 @@ impl Handler for App {
                 self.monitor_settings_changed();
             }
             Event::SettingsTouched => {
-                self.settings_due = Some(Instant::now() + SETTINGS_QUIET);
-                let wait = u32::try_from(SETTINGS_QUIET.as_millis()).unwrap_or(u32::MAX);
-                // SAFETY: our window. Setting a running timer starts its wait over.
-                unsafe { SetTimer(Some(self.hwnd), TIMER_SETTINGS, wait, None) };
+                let now = Instant::now();
+                let since = *self.settings_since.get_or_insert(now);
+                // Changes that have kept coming for `SETTINGS_QUIET_MAX` no longer put the read
+                // off: the timer already running fires.
+                if now.saturating_duration_since(since) < SETTINGS_QUIET_MAX {
+                    self.settings_due = Some(now + SETTINGS_QUIET);
+                    let wait = u32::try_from(SETTINGS_QUIET.as_millis()).unwrap_or(u32::MAX);
+                    // SAFETY: our window. Setting a running timer starts its wait over.
+                    unsafe { SetTimer(Some(self.hwnd), TIMER_SETTINGS, wait, None) };
+                }
             }
             Event::SettingsSaved => {
                 self.kill_timer(TIMER_SETTINGS);
-                self.settings_due = None;
-                self.reload_config_if_changed();
+                self.read_settings();
             }
             Event::CloseCheck => self.close_check(),
             Event::LinkChanged => self.on_link_status(),

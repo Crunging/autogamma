@@ -453,9 +453,18 @@ impl<D: RampDevice> GammaController<D> {
     /// It also writes identity again on every releasing display, at every check, until no
     /// correction of ours is left there (see the module docs).
     pub fn verify_and_restore(&mut self, now: Instant) -> usize {
+        self.verify_and_restore_unless(now, |_| false)
+    }
+
+    /// [`verify_and_restore`](Self::verify_and_restore), but a display `held` names is left as it
+    /// is found: its ramp is neither read nor put back this time. For a caller that knows a
+    /// replaced ramp should stay replaced there for now (the display is about to lose its
+    /// correction, or may be switching modes). Taking a correction off is never held: identity is
+    /// still written on every releasing display.
+    pub fn verify_and_restore_unless(&mut self, now: Instant, held: impl Fn(&DisplayId) -> bool) -> usize {
         self.retry_releases(now);
         let mut restored = 0;
-        for (id, guard) in self.guarded.iter_mut().filter(|(_, guard)| guard.verifiable) {
+        for (id, guard) in self.guarded.iter_mut().filter(|(id, guard)| guard.verifiable && !held(id)) {
             if guard.backing_off(now) {
                 continue;
             }
@@ -803,6 +812,37 @@ mod tests {
         assert_eq!(ctl.device.on(&d1.gdi_name), &correction());
         assert_eq!(ctl.is_verifiable(&d1.id), Some(true));
         assert_eq!(ctl.verify_and_restore(at(0)), 0);
+    }
+
+    #[test]
+    fn a_held_display_is_left_as_found_and_a_correction_coming_off_is_still_retried() {
+        let (mut ctl, d1, d2, d3) = (controller(), display(1), display(2), display(3));
+        for display in [&d1, &d2, &d3] {
+            ctl.set(display, Some(&correction())).unwrap();
+        }
+        // Display 3's correction will not come off yet.
+        ctl.device.reject_writes = true;
+        assert!(ctl.set(&d3, None).is_err());
+        ctl.device.reject_writes = false;
+        // Displays 1 and 2 are reset to identity.
+        ctl.device.hardware.insert(d1.gdi_name.clone(), GammaRamp::IDENTITY);
+        ctl.device.hardware.insert(d2.gdi_name.clone(), GammaRamp::IDENTITY);
+
+        // Every display held: nothing is put back, but the correction that would not come off does.
+        assert_eq!(ctl.verify_and_restore_unless(at(0), |_| true), 0);
+        assert!(ctl.device.on(&d1.gdi_name).is_identity());
+        assert!(ctl.device.on(&d2.gdi_name).is_identity());
+        assert!(ctl.device.on(&d3.gdi_name).is_identity());
+        assert!(!ctl.is_releasing(&d3.id));
+
+        // Display 1 held alone: display 2 does not wait for it.
+        assert_eq!(ctl.verify_and_restore_unless(at(0), |id| *id == d1.id), 1);
+        assert!(ctl.device.on(&d1.gdi_name).is_identity());
+        assert_eq!(ctl.device.on(&d2.gdi_name), &correction());
+
+        // No longer held: put back like any other.
+        assert_eq!(ctl.verify_and_restore(at(0)), 1);
+        assert_eq!(ctl.device.on(&d1.gdi_name), &correction());
     }
 
     #[test]
