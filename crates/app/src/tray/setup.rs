@@ -386,7 +386,7 @@ mod tests {
     #[test]
     fn a_service_that_was_there_is_found_once_and_never_starts_setup() {
         for there in [
-            LinkStatus::Connected { service_version: "1.0.0".into() },
+            LinkStatus::Connected,
             LinkStatus::NotRunning,
             // An older service under a newer download: the case an upgrade is for.
             LinkStatus::Failed("version mismatch".into()),

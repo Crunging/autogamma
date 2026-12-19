@@ -35,7 +35,6 @@ tracing-appender.workspace = true
 tracing-subscriber.workspace = true
 windows-service.workspace = true
 windows = { workspace = true, features = [
-    "Wdk_System_SystemServices",
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",

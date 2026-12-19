@@ -4,24 +4,42 @@
 //! install is the elevated helper's `update` verb ([`HelperTask::Update`]). Nothing is downloaded
 //! until the user chooses to update, and nothing is installed without their UAC approval.
 
-use std::path::PathBuf;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use autogamma_release::Version;
+use windows::Win32::UI::Shell::FOLDERID_LocalAppData;
 
 use super::link::LinkStatus;
 use super::menu::UpdateView;
 use super::modal::{Dialog, FollowUp};
-use super::state::{StateFile, TrayState};
 use super::{App, Done, HelperOutcome, HelperTask};
+use crate::config::{APP_DIR, write_atomically};
 use crate::install;
 use crate::update::{self, Offer, RELEASES_URL};
+use crate::win::known_folder;
 
 /// The first automatic check waits this long after start, out of sign-in's way.
 const FIRST_CHECK: Duration = Duration::from_mins(2);
 const CHECK_INTERVAL: Duration = Duration::from_hours(24);
 /// After a failed automatic check (offline, GitHub down).
 const RETRY_INTERVAL: Duration = Duration::from_hours(1);
+/// The file below `%LOCALAPPDATA%\autogamma` that holds the newest version announced.
+const ANNOUNCED_FILE: &str = "announced-update.txt";
+
+/// Where the newest version announced is kept between runs. Local, not roaming: what one machine's
+/// tray has said means nothing to another's.
+pub(super) fn announced_file() -> io::Result<PathBuf> {
+    Ok(known_folder(&FOLDERID_LocalAppData)?.join(APP_DIR).join(ANNOUNCED_FILE))
+}
+
+/// The version kept in `path`. Best effort: a missing or unreadable file only means a notification
+/// may show a second time.
+fn load_announced(path: &Path) -> Option<Version> {
+    fs::read_to_string(path).ok()?.trim().parse().ok()
+}
 
 /// A worker thread's result.
 #[derive(Debug)]
@@ -59,17 +77,18 @@ enum Checked {
 pub(super) struct Updates {
     phase: Phase,
     next_check: Instant,
-    /// The newest version a notification has announced, so each is announced once. Kept in `state`:
-    /// the tray starts at every sign-in, and would otherwise announce the same release each time.
+    /// The newest version a notification has announced, so each is announced once. Kept in
+    /// `announced_file`: the tray starts at every sign-in, and would otherwise announce the same
+    /// release each time.
     announced: Option<Version>,
     /// Where `announced` is kept between runs, if anywhere.
-    state: Option<StateFile>,
+    announced_file: Option<PathBuf>,
 }
 
 impl Updates {
-    pub(super) fn new(state: Option<StateFile>) -> Self {
-        let announced = state.as_ref().and_then(|file| file.load().announced_update);
-        Self { phase: Phase::Idle, next_check: Instant::now() + FIRST_CHECK, announced, state }
+    pub(super) fn new(announced_file: Option<PathBuf>) -> Self {
+        let announced = announced_file.as_deref().and_then(load_announced);
+        Self { phase: Phase::Idle, next_check: Instant::now() + FIRST_CHECK, announced, announced_file }
     }
 
     /// `version` was found: true if no notification has announced it yet, and from now on it has.
@@ -78,8 +97,8 @@ impl Updates {
             return false;
         }
         self.announced = Some(version);
-        if let Some(file) = &self.state
-            && let Err(e) = file.save(&TrayState { announced_update: Some(version) })
+        if let Some(path) = &self.announced_file
+            && let Err(e) = write_atomically(path, &version.to_string())
         {
             tracing::warn!("remembering that autogamma {version} was announced: {e}");
         }
@@ -282,8 +301,6 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
     use super::*;
     use crate::scratch::Scratch;
 
@@ -291,9 +308,9 @@ mod tests {
         text.parse().unwrap()
     }
 
-    /// A tray starting up with its state file in `dir`.
+    /// A tray starting up with its file of the version announced in `dir`.
     fn start(dir: &Path) -> Updates {
-        Updates::new(Some(StateFile::at(dir.join("state.toml"))))
+        Updates::new(Some(dir.join(ANNOUNCED_FILE)))
     }
 
     #[test]
@@ -312,14 +329,14 @@ mod tests {
     }
 
     #[test]
-    fn without_a_state_file_an_update_is_still_announced_once_per_run() {
+    fn without_a_file_an_update_is_still_announced_once_per_run() {
         let mut updates = Updates::new(None);
         assert!(updates.announce(version("9.0.0")));
         assert!(!updates.announce(version("9.0.0")));
 
-        // A state file that cannot be written (a folder in its place) is no different.
+        // A file that cannot be written (a folder in its place) is no different.
         let dir = Scratch::new("announced-unwritable");
-        std::fs::create_dir(dir.0.join("state.toml")).unwrap();
+        fs::create_dir(dir.0.join(ANNOUNCED_FILE)).unwrap();
         let mut updates = start(&dir.0);
         assert!(updates.announce(version("9.0.0")));
         assert!(!updates.announce(version("9.0.0")));

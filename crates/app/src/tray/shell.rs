@@ -91,7 +91,7 @@ impl App {
             LinkStatus::NotRunning => Some("Background service not running".to_owned()),
             LinkStatus::Failed(e) => Some(format!("Service problem: {e}")),
             LinkStatus::Connecting => Some("Connecting to the background service…".to_owned()),
-            LinkStatus::Connected { .. } => None,
+            LinkStatus::Connected => None,
         };
         let mut lines: Vec<String> = headline.into_iter().collect();
         if let Some(e) = &self.config_error {

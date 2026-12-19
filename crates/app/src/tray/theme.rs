@@ -2,22 +2,16 @@
 //!
 //! Win32 popup menus are drawn light unless the process opts in to the app theme, and uxtheme offers
 //! that opt-in only through exports with no name, just an ordinal. They have had these ordinals and
-//! signatures since Windows 10 1903. On an older build, or if uxtheme or one of the exports is missing,
-//! nothing is called and menus stay light.
+//! signatures since Windows 10 1903, so every Windows 11 build autogamma runs on has them. If uxtheme
+//! or one of the exports is missing, nothing is called and menus stay light.
 
 use std::sync::OnceLock;
 
-use windows::Wdk::System::SystemServices::RtlGetVersion;
 use windows::Win32::Foundation::LPARAM;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
-use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
 use windows::core::{PCSTR, w};
 
 use super::event::setting_area;
-use crate::win::size_u32;
-
-/// Windows 10 1903, the first build whose uxtheme has all three exports at these ordinals.
-const FIRST_BUILD: u32 = 18362;
 
 /// `PreferredAppMode::AllowDark`: menus follow the app theme the user chose.
 const ALLOW_DARK: i32 = 1;
@@ -43,9 +37,6 @@ struct Uxtheme {
 impl Uxtheme {
     /// The exports of System32's uxtheme, which then stays loaded for the life of the process.
     fn load() -> Option<Self> {
-        if windows_build() < FIRST_BUILD {
-            return None;
-        }
         // SAFETY: a valid DLL name; the flag confines the search to System32, whatever the default.
         let module = unsafe { LoadLibraryExW(w!("uxtheme.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }.ok()?;
         let export = |ordinal: usize| {
@@ -55,16 +46,18 @@ impl Uxtheme {
         let (set_preferred_app_mode, flush_menu_themes, refresh_immersive_color_policy_state) =
             (export(135)?, export(136)?, export(104)?);
         Some(Self {
-            // SAFETY: from FIRST_BUILD on, ordinal 135 is SetPreferredAppMode, with this signature.
+            // SAFETY: on Windows 11 (from Windows 10 1903 on), ordinal 135 is SetPreferredAppMode, with
+            // this signature.
             set_preferred_app_mode: unsafe {
                 std::mem::transmute::<Export, unsafe extern "system" fn(i32) -> i32>(set_preferred_app_mode)
             },
-            // SAFETY: from FIRST_BUILD on, ordinal 136 is FlushMenuThemes, with this signature.
+            // SAFETY: on Windows 11 (from Windows 10 1903 on), ordinal 136 is FlushMenuThemes, with this
+            // signature.
             flush_menu_themes: unsafe {
                 std::mem::transmute::<Export, unsafe extern "system" fn()>(flush_menu_themes)
             },
-            // SAFETY: from FIRST_BUILD on, ordinal 104 is RefreshImmersiveColorPolicyState, with this
-            // signature.
+            // SAFETY: on Windows 11 (from Windows 10 1903 on), ordinal 104 is
+            // RefreshImmersiveColorPolicyState, with this signature.
             refresh_immersive_color_policy_state: unsafe {
                 std::mem::transmute::<Export, unsafe extern "system" fn()>(
                     refresh_immersive_color_policy_state,
@@ -102,15 +95,6 @@ fn names_theme_area(lparam: LPARAM) -> bool {
     setting_area(lparam).is_some_and(|area| area.eq_ignore_ascii_case(THEME_AREA))
 }
 
-/// The Windows build number, as `RtlGetVersion` reports it whatever the process's manifest declares
-/// support for (`GetVersionExW` does not).
-fn windows_build() -> u32 {
-    let mut info = OSVERSIONINFOW { dwOSVersionInfoSize: size_u32::<OSVERSIONINFOW>(), ..Default::default() };
-    // SAFETY: `info` is an OSVERSIONINFOW with its size set, as the call requires.
-    let status = unsafe { RtlGetVersion(&raw mut info) };
-    if status.is_ok() { info.dwBuildNumber } else { 0 }
-}
-
 #[cfg(test)]
 mod tests {
     use windows::core::HSTRING;
@@ -119,7 +103,6 @@ mod tests {
 
     #[test]
     fn finds_the_exports_on_supported_windows() {
-        assert!(windows_build() >= FIRST_BUILD, "build {}", windows_build());
         assert!(Uxtheme::load().is_some());
     }
 

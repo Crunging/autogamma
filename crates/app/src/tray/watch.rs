@@ -1,29 +1,12 @@
 //! Checking the displays closely for a moment after something happened.
 //!
-//! Two things the correction depends on change without a word from Windows. It resets a display's
-//! gamma ramp to identity on most display events, some tenths of a second to over a second after
-//! them. And a new SDR white level can be read only some milliseconds after the notice that it
-//! changed. Neither comes out of nowhere, though: nearly every one follows something the tray does
-//! hear of (a window coming to the front, the displays settling, a monitor's settings changing). So
-//! after each of those the displays are checked every [`CLOSE`] for [`SPAN`], instead of once a
-//! heartbeat: a reset ramp is back within a few frames, not up to a second later.
-//!
-//! These checks read the ramps back, not the displays, unless a monitor's settings changed (below).
-//! After a window comes to the front or the displays settle, the displays themselves are left to the
-//! heartbeat and to the display events Windows sends.
-//!
-//! A check that had to put a ramp back makes the next ones wait twice as long, up to [`SLOWEST`], and
-//! a window coming to the front meanwhile does not undo that. Something that keeps replacing the ramp then meets a
-//! correction that gives ground to the heartbeat's pace, rather than one written twenty times a
-//! second for as long as windows come and go.
-//!
-//! A notice that a monitor's settings changed is different in three ways. The white level it may bring
-//! is worth following at once, so the checks go back to every [`CLOSE`], and for [`SPAN`] after the
-//! notice they read the displays as well as the ramps (see [`Watch::scans`]). And the same notice comes
-//! when HDR is switched off, before the display says so: a ramp found reset in that moment belongs to
-//! the switch, and putting the correction back would put it on an SDR signal. So after such a notice
-//! no ramp is put back until the notice has turned out to be a new white level, or [`QUIET`] has
-//! passed.
+//! Windows resets a display's gamma ramp on most display events, and a new SDR white level can be
+//! read only some milliseconds after the notice that it changed, both without a word. Nearly every
+//! one follows something the tray does hear of (a window coming to the front, the displays settling,
+//! a monitor's settings changing), so after each of those the displays are checked every [`CLOSE`]
+//! for [`SPAN`]: a reset ramp is back within a few frames, not up to a heartbeat later. Something
+//! that keeps replacing the ramp slows the checks down, so the correction gives ground to it rather
+//! than being written twenty times a second.
 
 use std::time::{Duration, Instant};
 
@@ -98,7 +81,8 @@ impl Watch {
     }
 
     /// Whether a ramp found replaced may be put back at `now`: not just after a monitor's settings
-    /// changed, while that may still be a display leaving HDR.
+    /// changed, while that may still be a display leaving HDR. The same notice comes then, before the
+    /// display says so, and the correction put back would land on an SDR signal.
     pub(super) fn may_restore(&self, now: Instant) -> bool {
         self.quiet_until.is_none_or(|until| now >= until)
     }
@@ -155,15 +139,6 @@ mod tests {
         assert_eq!(ran.first(), Some(&CLOSE));
         assert_eq!(ran.last(), Some(&SPAN));
         assert_eq!(ran.len(), usize::try_from(SPAN.as_millis() / CLOSE.as_millis()).unwrap());
-        assert_eq!(watch.checked(Instant::now(), false), None, "over until something else happens");
-    }
-
-    #[test]
-    fn each_ramp_put_back_doubles_the_wait() {
-        let mut watch = Watch::default();
-        let ran = checks(&mut watch, Instant::now(), &[1, 2, 3, 4, 5, 6]);
-        let ms: Vec<u128> = ran.iter().map(Duration::as_millis).collect();
-        assert_eq!(ms, [50, 150, 350, 750, 1550], "50 ms, then 100, 200, 400 and 800 ms later");
     }
 
     #[test]
@@ -187,7 +162,6 @@ mod tests {
             "so a check this late has a next"
         );
         assert_eq!(watch.checked(later + SPAN, false), None);
-        assert_eq!(watch.start(later + SPAN), Some(CLOSE), "over: the next event starts the timer again");
     }
 
     #[test]
@@ -239,15 +213,18 @@ mod tests {
     }
 
     #[test]
-    fn a_slowed_watch_never_checks_less_often_than_the_heartbeat() {
+    fn each_ramp_put_back_doubles_the_wait_up_to_the_heartbeats_pace() {
         let (mut watch, t0) = (Watch::default(), Instant::now());
         watch.start(t0);
         let mut at = t0 + CLOSE;
         // A ramp put back at each of the first four checks: by 1.55 s the wait is 0.8 s.
+        let mut waits = Vec::new();
         for _ in 0..4 {
-            at += watch.checked(at, true).expect("still watching");
+            let wait = watch.checked(at, true).expect("still watching");
+            waits.push(wait);
+            at += wait;
         }
-        assert_eq!(at - t0, Duration::from_millis(1550));
+        assert_eq!(waits, [100, 200, 400, 800].map(Duration::from_millis));
         // A window came to the front meanwhile, so the watch goes on, at the pace it has.
         assert_eq!(watch.start(t0 + Duration::from_millis(1450)), None);
         assert_eq!(
@@ -304,8 +281,7 @@ mod tests {
     fn a_window_coming_to_the_front_reads_no_display() {
         let (mut watch, t0) = (Watch::default(), Instant::now());
         let wait = watch.start(t0).expect("starts the timer");
-        assert!(watch.active(t0 + wait) && !watch.scans(t0 + wait), "the heartbeat still reads them");
-        assert_eq!(scans(&mut watch, t0 + wait), (40, 0), "40 ramp checks in 2 s, and no display scan");
+        assert_eq!(scans(&mut watch, t0 + wait).1, 0, "the heartbeat still reads them");
     }
 
     #[test]

@@ -97,6 +97,8 @@ pub struct ConfigFile {
     /// The last load could not read the file at all (another program held it open, say). It is
     /// read again at the next check, whatever its modification time.
     unread: bool,
+    /// The modification time at the last [`settled_change`](Self::settled_change) or load.
+    polled: Option<SystemTime>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -160,7 +162,7 @@ impl ConfigFile {
 
     #[must_use]
     pub const fn at(path: PathBuf) -> Self {
-        Self { path, seen: None, failed: false, unread: false }
+        Self { path, seen: None, failed: false, unread: false, polled: None }
     }
 
     #[must_use]
@@ -171,6 +173,7 @@ impl ConfigFile {
     /// Reads the file; a missing file is the default config.
     pub fn load(&mut self) -> Result<Config, ConfigError> {
         self.seen = modified(&self.path);
+        self.polled = self.seen;
         let read = self.read();
         self.failed = read.is_err();
         self.unread = read.as_ref().is_err_and(ConfigError::unread);
@@ -203,6 +206,16 @@ impl ConfigFile {
     #[must_use]
     pub fn changed_on_disk(&self) -> bool {
         self.unread || modified(&self.path) != self.seen
+    }
+
+    /// For a check that comes round regularly: [`changed_on_disk`](Self::changed_on_disk), and
+    /// with the same modification time as at the check before (or the load). A program saving the
+    /// file may empty it first and write it a moment later, and what is there in between is not
+    /// what was saved.
+    pub fn settled_change(&mut self) -> bool {
+        let now = modified(&self.path);
+        let before = std::mem::replace(&mut self.polled, now);
+        now == before && (self.unread || now != self.seen)
     }
 
     /// The settings in the file; `None` if there is no file.
@@ -360,6 +373,7 @@ mod tests {
         let error = file.load().unwrap_err();
         assert!(matches!(error, ConfigError::Read { .. }), "{error}");
         assert!(file.changed_on_disk(), "read again although its time is the same");
+        assert!(file.settled_change(), "at the heartbeat's next poll");
 
         // Still held at the next check: the same error, so the tray does not tell anyone again.
         assert!(file.load().unwrap_err().same_as(&error));
@@ -423,6 +437,38 @@ mod tests {
         assert!(!file.changed_on_disk());
         assert_eq!(ConfigFile::at(file.path().to_owned()).load().unwrap(), config);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Writes `text` to `path` as if `secs` seconds after 1970, so that each write is a change
+    /// whatever the clock's resolution.
+    fn write_at(path: &Path, text: &str, secs: u64) {
+        fs::write(path, text).unwrap();
+        let time = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+        fs::File::options().write(true).open(path).unwrap().set_modified(time).unwrap();
+    }
+
+    #[test]
+    fn a_change_is_loaded_once_its_time_is_the_same_at_two_checks() {
+        let dir = Scratch::new("config-settled");
+        let path = dir.0.join("config.toml");
+        write_at(&path, "gamma = \"2.4\"\n", 1);
+        let mut file = ConfigFile::at(path.clone());
+        file.load().unwrap();
+        assert!(!file.settled_change(), "nothing changed");
+
+        // An editor empties the file, and a check comes before it writes the settings.
+        write_at(&path, "", 2);
+        assert!(!file.settled_change(), "changed since the check before");
+        write_at(&path, "paused = true\n", 3);
+        assert!(!file.settled_change(), "and changed again");
+        assert!(file.settled_change(), "the same as at the check before: saved");
+        assert_eq!(file.load().unwrap(), paused_defaults());
+        assert!(!file.settled_change(), "loaded");
+
+        // A file that goes missing is a change too, once it stays missing.
+        fs::remove_file(&path).unwrap();
+        assert!(!file.settled_change());
+        assert!(file.settled_change());
     }
 
     /// Per-app choices with a typo in the last one.
