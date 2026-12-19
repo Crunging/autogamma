@@ -75,6 +75,16 @@ impl Corrector {
         self.gamma.release_all()
     }
 
+    /// Restores identity everywhere we wrote, as [`Self::release_all`] does, and on each of
+    /// `displays` that shows a correction this app makes though this run did not write it (one a
+    /// crashed run left behind), leaving any other ramp alone.
+    pub fn release_all_and_leftovers<'a>(
+        &mut self,
+        displays: impl IntoIterator<Item = &'a Display>,
+    ) -> Vec<(DisplayId, RampError)> {
+        self.gamma.release_all_and_leftovers(displays)
+    }
+
     /// Whether any display may hold a ramp of ours, including one whose last write failed.
     #[must_use]
     pub fn owes_identity(&self) -> bool {
