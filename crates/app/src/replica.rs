@@ -1,8 +1,7 @@
 //! The decision side's mirror of the hub's presentation state, and what each process decodes.
 //!
-//! Fed by a hub subscription, in-process (probe) or over the service pipe (tray). It also does what the
-//! service cannot from session 0: tie DWM window links to the process that owns the window, and drop
-//! links whose window is gone.
+//! Fed by a hub subscription over the service pipe. It also does what the service cannot from session 0:
+//! tie DWM window links to the process that owns the window, and drop links whose window is gone.
 
 use std::time::Duration;
 

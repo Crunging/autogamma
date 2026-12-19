@@ -58,24 +58,15 @@ pub struct Target {
     pub pid: Pid,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct ResolveConfig {
-    /// Swapchains smaller than `1 / aux_area_divisor` of the largest candidate are auxiliary
-    /// (Chromium tooltips and URL bubbles) and cannot outvote the main surface.
-    pub aux_area_divisor: u64,
-    /// Video swapchains smaller than `1 / video_area_divisor` of the window's client area (else of the
-    /// largest candidate) cannot outvote the page. On a maximized 3440x1440 window a watch page's player is
-    /// about 2/5, theater mode about 1/2 and a hover preview 1/18; a 640x360 embed in a 1920x1080 window
-    /// is 1/9, and a store trailer in Steam (780x438 in a 1930x1187 window) about 1/7. A quarter keeps
-    /// the players and leaves the rest to the page.
-    pub video_area_divisor: u64,
-}
-
-impl Default for ResolveConfig {
-    fn default() -> Self {
-        Self { aux_area_divisor: 4, video_area_divisor: 4 }
-    }
-}
+/// Swapchains smaller than a quarter of the largest candidate are auxiliary (Chromium tooltips and URL
+/// bubbles) and cannot outvote the main surface.
+const AUX_AREA_DIVISOR: u64 = 4;
+/// Video swapchains smaller than a quarter of the window's client area (else of the largest candidate)
+/// cannot outvote the page. On a maximized 3440x1440 window a watch page's player is about 2/5, theater
+/// mode about 1/2 and a hover preview 1/18; a 640x360 embed in a 1920x1080 window is 1/9, and a store
+/// trailer in Steam (780x438 in a 1930x1187 window) about 1/7. A quarter keeps the players and leaves the
+/// rest to the page.
+const VIDEO_AREA_DIVISOR: u64 = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Source {
@@ -133,7 +124,6 @@ pub fn resolve(
     target: Target,
     now: MonoTime,
     desktop: &impl Desktop,
-    cfg: &ResolveConfig,
 ) -> Verdict {
     let in_tree = |hwnd: Hwnd| hwnd == target.window || desktop.root_of(hwnd) == Some(target.window);
     // Asked for only when a candidate belongs to another process, or the process has none of its own: a
@@ -174,7 +164,7 @@ pub fn resolve(
         }
     }
     let window_area = client.map(|(w, h)| u64::from(w) * u64::from(h));
-    let dxgi = pick_dxgi(candidates, matched_by, window_area, &compositor, video, now, cfg);
+    let dxgi = pick_dxgi(candidates, matched_by, window_area, &compositor, video, now);
 
     // 4) DWM: the surface last consumed for a window in the tree. Not age-limited (DWM is quiet while a
     //    game is independently flipped). DWM sees the upgraded FP16 buffer under Auto HDR, so the app's
@@ -209,7 +199,7 @@ pub fn resolve(
             .swapchains()
             .filter(|s| s.key.pid == target.pid && s.desc.hwnd.is_some_and(|hwnd| !in_tree(hwnd)))
             .collect();
-        let fallback = pick_dxgi(elsewhere, MatchedBy::OtherWindow, None, &compositor, video, now, cfg);
+        let fallback = pick_dxgi(elsewhere, MatchedBy::OtherWindow, None, &compositor, video, now);
         ranked = [fallback.definitive, fallback.tentative].into_iter().flatten().collect();
     }
     if ranked.is_empty() {
@@ -242,18 +232,16 @@ fn pick_dxgi(
     compositor: &impl Fn(&SwapChain) -> bool,
     video: &VideoActivity,
     now: MonoTime,
-    cfg: &ResolveConfig,
 ) -> DxgiPick {
-    // 2) Videos under a quarter of the window (by default) cannot outvote the page, nor auxiliary
+    // 2) Videos under a quarter of the window cannot outvote the page, nor auxiliary
     //    swapchains the main surface. Unknown sizes (placeholders) stay. Chromium drops its page
     //    swapchain while a video is on top of the page, so a video is measured against the window
     //    rather than the largest candidate.
     let max_area = |candidates: &[&SwapChain]| candidates.iter().map(|s| s.area()).max().unwrap_or(0);
     let page_area = window_area.filter(|&a| a > 0).unwrap_or_else(|| max_area(&candidates));
-    candidates
-        .retain(|s| !s.desc.is_video() || s.area() == 0 || s.area() * cfg.video_area_divisor >= page_area);
+    candidates.retain(|s| !s.desc.is_video() || s.area() == 0 || s.area() * VIDEO_AREA_DIVISOR >= page_area);
     let main_area = max_area(&candidates);
-    candidates.retain(|s| s.desc.is_video() || s.area() == 0 || s.area() * cfg.aux_area_divisor >= main_area);
+    candidates.retain(|s| s.desc.is_video() || s.area() == 0 || s.area() * AUX_AREA_DIVISOR >= main_area);
 
     // 3) Prefer what is on screen now: presenting, or a video that is paused rather than gone.
     let presenting = candidates.iter().any(|s| s.presenting_at(now));
@@ -540,7 +528,7 @@ mod tests {
 
         fn resolve(&self, window: u64, pid: u32, now: MonoTime) -> Verdict {
             let target = Target { window: Hwnd(window), pid: Pid(pid) };
-            resolve(&self.state, &self.video, target, now, &self.desktop, &ResolveConfig::default())
+            resolve(&self.state, &self.video, target, now, &self.desktop)
         }
     }
 

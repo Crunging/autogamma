@@ -18,41 +18,26 @@ use std::time::Duration;
 
 use crate::{MonoTime, PresentationMode};
 
-#[derive(Clone, Copy, Debug)]
-pub struct StabilizerConfig {
-    /// A different owner's mode applies after this.
-    pub settle_new_owner: Duration,
-    /// The same owner moving into native HDR applies after this, counted across its HDR encodings.
-    pub enter_native_hdr: Duration,
-    /// The same owner moving from a non-HDR mode into browser HDR, or into wide color from SDR, applies
-    /// after this. From any kind of HDR it is a change of kind, which waits the full same-owner hold.
-    pub enter_browser_hdr: Duration,
-    /// Any other change by the same owner applies after this.
-    pub hold_same_owner: Duration,
-}
+/// A different owner's mode applies after this.
+const SETTLE_NEW_OWNER: Duration = Duration::from_millis(250);
+/// The same owner moving into native HDR applies after this, counted across its HDR encodings.
+const ENTER_NATIVE_HDR: Duration = Duration::from_millis(500);
+/// The same owner moving from a non-HDR mode into browser HDR, or into wide color from SDR, applies after
+/// this. From any kind of HDR it is a change of kind, which waits the full same-owner hold.
+const ENTER_BROWSER_HDR: Duration = Duration::from_millis(500);
+/// Any other change by the same owner applies after this.
+const HOLD_SAME_OWNER: Duration = Duration::from_secs(2);
 
-impl Default for StabilizerConfig {
-    fn default() -> Self {
-        Self {
-            settle_new_owner: Duration::from_millis(250),
-            enter_native_hdr: Duration::from_millis(500),
-            enter_browser_hdr: Duration::from_millis(500),
-            hold_same_owner: Duration::from_secs(2),
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Stabilizer<K> {
-    cfg: StabilizerConfig,
     stable: Option<(K, PresentationMode)>,
     pending: Option<(K, PresentationMode, MonoTime)>,
 }
 
 impl<K: Copy + Eq> Stabilizer<K> {
     #[must_use]
-    pub const fn new(cfg: StabilizerConfig) -> Self {
-        Self { cfg, stable: None, pending: None }
+    pub const fn new() -> Self {
+        Self { stable: None, pending: None }
     }
 
     /// The current stable owner and mode.
@@ -108,16 +93,16 @@ impl<K: Copy + Eq> Stabilizer<K> {
         match self.stable {
             Some((k, stable)) if k == owner => {
                 if mode.is_native_hdr() && !stable.is_native_hdr() {
-                    self.cfg.enter_native_hdr
+                    ENTER_NATIVE_HDR
                 } else if matches!(mode, PresentationMode::BrowserHdr | PresentationMode::WideColor)
                     && !stable.is_hdr()
                 {
-                    self.cfg.enter_browser_hdr
+                    ENTER_BROWSER_HDR
                 } else {
-                    self.cfg.hold_same_owner
+                    HOLD_SAME_OWNER
                 }
             }
-            _ => self.cfg.settle_new_owner,
+            _ => SETTLE_NEW_OWNER,
         }
     }
 }
@@ -134,7 +119,7 @@ mod tests {
     }
 
     fn new() -> Stabilizer<u32> {
-        Stabilizer::new(StabilizerConfig::default())
+        Stabilizer::new()
     }
 
     #[test]
@@ -172,57 +157,35 @@ mod tests {
     }
 
     #[test]
-    fn starting_native_hdr_applies_sooner_than_leaving_it() {
-        let mut s = new();
-        s.update(2, Sdr, T0);
-        s.update(2, Sdr, at(1.0));
-        assert_eq!(s.update(2, Hdr10, at(2.0)), None);
-        assert_eq!(s.deadline(), Some(at(2.5)));
-        assert_eq!(s.update(2, Hdr10, at(2.5)), Some((2, Hdr10)));
-        assert_eq!(s.update(2, Sdr, at(3.0)), None);
-        assert_eq!(s.deadline(), Some(at(5.0)));
-        assert_eq!(s.update(2, Sdr, at(4.9)), None);
-        assert_eq!(s.update(2, Sdr, at(5.0)), Some((2, Sdr)));
+    fn starting_native_or_browser_hdr_applies_sooner_than_leaving_it() {
+        for hdr in [Hdr10, BrowserHdr] {
+            let mut s = new();
+            s.update(2, Sdr, T0);
+            s.update(2, Sdr, at(1.0));
+            assert_eq!(s.update(2, hdr, at(2.0)), None);
+            assert_eq!(s.deadline(), Some(at(2.5)), "{hdr}");
+            assert_eq!(s.update(2, hdr, at(2.5)), Some((2, hdr)));
+            assert_eq!(s.update(2, Sdr, at(3.0)), None);
+            assert_eq!(s.deadline(), Some(at(5.0)), "{hdr}");
+            assert_eq!(s.update(2, Sdr, at(4.9)), None);
+            assert_eq!(s.update(2, Sdr, at(5.0)), Some((2, Sdr)));
+        }
     }
 
     #[test]
-    fn a_shorter_hdr_blip_is_ignored() {
-        let mut s = new();
-        s.update(2, Sdr, T0);
-        s.update(2, Sdr, at(1.0));
-        assert_eq!(s.update(2, Hdr10, at(2.0)), None);
-        assert_eq!(s.update(2, Hdr10, at(2.4)), None);
-        assert_eq!(s.update(2, Sdr, at(2.45)), None);
-        assert_eq!(s.update(2, Sdr, at(5.0)), None);
-        assert_eq!(s.stable(), Some((2, Sdr)));
-    }
-
-    #[test]
-    fn a_page_turning_browser_hdr_applies_sooner_than_leaving_it() {
-        let mut s = new();
-        s.update(2, Sdr, T0);
-        s.update(2, Sdr, at(1.0));
-        assert_eq!(s.update(2, BrowserHdr, at(2.0)), None);
-        assert_eq!(s.deadline(), Some(at(2.5)));
-        assert_eq!(s.update(2, BrowserHdr, at(2.5)), Some((2, BrowserHdr)));
-        assert_eq!(s.update(2, Sdr, at(3.0)), None);
-        assert_eq!(s.deadline(), Some(at(5.0)));
-        assert_eq!(s.update(2, Sdr, at(4.9)), None);
-        assert_eq!(s.update(2, Sdr, at(5.0)), Some((2, Sdr)));
-    }
-
-    #[test]
-    fn a_shorter_browser_hdr_blip_is_ignored() {
-        let mut s = new();
-        s.update(2, Sdr, T0);
-        s.update(2, Sdr, at(1.0));
-        assert_eq!(s.update(2, BrowserHdr, at(2.0)), None);
-        assert_eq!(s.deadline(), Some(at(2.5)));
-        assert_eq!(s.update(2, BrowserHdr, at(2.4)), None);
-        assert_eq!(s.update(2, Sdr, at(2.45)), None);
-        assert_eq!(s.deadline(), None);
-        assert_eq!(s.update(2, Sdr, at(5.0)), None);
-        assert_eq!(s.stable(), Some((2, Sdr)));
+    fn a_shorter_native_or_browser_hdr_blip_is_ignored() {
+        for hdr in [Hdr10, BrowserHdr] {
+            let mut s = new();
+            s.update(2, Sdr, T0);
+            s.update(2, Sdr, at(1.0));
+            assert_eq!(s.update(2, hdr, at(2.0)), None);
+            assert_eq!(s.deadline(), Some(at(2.5)), "{hdr}");
+            assert_eq!(s.update(2, hdr, at(2.4)), None);
+            assert_eq!(s.update(2, Sdr, at(2.45)), None);
+            assert_eq!(s.deadline(), None, "{hdr}");
+            assert_eq!(s.update(2, Sdr, at(5.0)), None);
+            assert_eq!(s.stable(), Some((2, Sdr)), "{hdr}");
+        }
     }
 
     #[test]

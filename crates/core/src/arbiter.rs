@@ -21,10 +21,9 @@ pub struct Owner {
 pub enum Focus<D> {
     /// An ordinary top-level window, on display `display`.
     Window { owner: Owner, display: D },
-    /// Transient shell UI (Start, search, Alt-Tab, notifications): leaves ownership alone.
+    /// Transient shell UI (Start, search, Alt-Tab, notifications), or nothing usable (locked, secure
+    /// desktop): leaves ownership alone.
     Transient,
-    /// Nothing usable (locked, secure desktop).
-    Nothing,
 }
 
 #[derive(Clone, Debug)]

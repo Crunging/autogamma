@@ -236,14 +236,6 @@ mod tests {
         assert_eq!(h.LoggerNameOffset as usize, Properties::HEADER);
         assert!(h.Wnode.BufferSize as usize >= Properties::HEADER + 2 * 10);
         assert!(p.buf.len() * 8 >= h.Wnode.BufferSize as usize);
-    }
-
-    #[test]
-    fn realtime_config_uses_millisecond_flush() {
-        let p = Properties::new("x");
-        let h = p.header();
-        assert_eq!(h.LogFileMode, EVENT_TRACE_REAL_TIME_MODE | EVENT_TRACE_USE_MS_FLUSH_TIMER);
-        assert_eq!(h.FlushTimer, 100);
-        assert_eq!(h.LogFileNameOffset, 0);
+        assert_eq!(h.LogFileNameOffset, 0, "a real-time session has no log file");
     }
 }

@@ -337,11 +337,6 @@ impl PresentationState {
     pub fn window_link(&self, hwnd: Hwnd) -> Option<&DwmWindowLink> {
         self.windows.get(&hwnd)
     }
-
-    #[must_use]
-    pub fn counts(&self) -> (usize, usize, usize) {
-        (self.swapchains.len(), self.surfaces.len(), self.windows.len())
-    }
 }
 
 /// Wire form: plain lists, since every key is also inside its value.
@@ -533,7 +528,7 @@ mod tests {
         assert!(s.swapchain(KEY).is_none());
         assert!(s.swapchain(newer).is_some());
         assert_eq!(apply(&mut s, at(20), Observation::ProcessExited { pid: Pid(100) }), Effect::Changed);
-        assert_eq!(s.counts().0, 0);
+        assert_eq!(s.swapchains().count(), 0);
     }
 
     #[test]

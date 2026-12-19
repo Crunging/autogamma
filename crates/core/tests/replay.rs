@@ -29,8 +29,8 @@
 use std::time::Duration;
 
 use autogamma_core::PresentationMode::{self, BrowserHdr, Hdr10, Sdr, WideColor};
-use autogamma_core::resolve::{Desktop, ResolveConfig, Target, resolve};
-use autogamma_core::stabilizer::{Stabilizer, StabilizerConfig};
+use autogamma_core::resolve::{Desktop, Target, resolve};
+use autogamma_core::stabilizer::Stabilizer;
 use autogamma_core::video::{VideoActivity, VideoDecoded, VideoDepth};
 use autogamma_core::{
     ColorSpace, Format, Hwnd, MonoTime, Observation, Pid, PresentationState, Stamped, SurfaceLuid,
@@ -200,8 +200,7 @@ fn apply(state: &mut PresentationState, video: &mut VideoActivity, stamped: &Sta
 fn replay(text: &str) -> Vec<(f64, PresentationMode)> {
     let fixture = parse(text);
     let desktop = FakeDesktop(&fixture);
-    let cfg = ResolveConfig::default();
-    let mut stabilizer: Stabilizer<()> = Stabilizer::new(StabilizerConfig::default());
+    let mut stabilizer: Stabilizer<()> = Stabilizer::new();
     let mut state = PresentationState::new();
     let mut video = VideoActivity::new();
     for stamped in &fixture.starting {
@@ -209,7 +208,7 @@ fn replay(text: &str) -> Vec<(f64, PresentationMode)> {
     }
     let mut timeline = Vec::new();
     let mut step = |state: &PresentationState, video: &VideoActivity, now: MonoTime| {
-        let verdict = resolve(state, video, Target { window: WINDOW, pid: BROWSER }, now, &desktop, &cfg);
+        let verdict = resolve(state, video, Target { window: WINDOW, pid: BROWSER }, now, &desktop);
         if let Some(((), mode)) = stabilizer.update((), verdict.mode, now) {
             timeline.push((now.saturating_since(ORIGIN).as_secs_f64(), mode));
         }

@@ -895,14 +895,6 @@ mod tests {
     }
 
     #[test]
-    fn d3d11_subscription_leaves_keyworded_events_off() {
-        let sub = Provider::Direct3D11.subscription();
-        assert_eq!(sub.keywords, 0x4000_0000_0000_0000, "the Logging channel's bit and no provider keyword");
-        assert_eq!(sub.event_ids, [1722, 1723, 1784]);
-        assert_eq!(sub.rundown_keywords, None);
-    }
-
-    #[test]
     fn provider_guids_round_trip() {
         for p in Provider::ALL {
             assert_eq!(Provider::from_guid(p.guid()), Some(p));

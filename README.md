@@ -97,12 +97,11 @@ NVIDIA and AMD both apply them to the final PQ signal, which is what Gloam's cor
 
 - `displays`: each display's HDR state, SDR white level and current gamma ramp.
 - `inspect [--exe brave.exe] [--seconds N] [--record FILE]`: what the running service sees for an
-  app (every swapchain, the video its processes decode, and the verdict), live. No administrator
+  app (every swapchain, the possibly-HDR video its processes decode, and the verdict), live. No administrator
   rights needed. `--record` also saves
   the service's whole stream after the greeting to `FILE` (overwriting it), for replaying a session
   later. `--exe` only filters what is printed, so a recording holds every app's swapchains, windows
   and process ids: don't post one publicly.
-- `probe [--apply]`: the whole pipeline in one elevated console, without the service.
 
 ## Building
 

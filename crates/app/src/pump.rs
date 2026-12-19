@@ -1,14 +1,14 @@
 //! The ETW side: one real-time session decoded into a shared presentation state, fanned out to
 //! subscribers as a snapshot followed by a compacted event stream and thinned video decoding reports.
 //!
-//! Runs in the service (`LocalSystem`, session 0) for the tray, or in-process for the probe. Either way
-//! subscribers see the same message sequence the pipe carries, so both paths share one consumer.
+//! Runs in the service (`LocalSystem`, session 0); the pipe carries each subscriber's message sequence
+//! to a client.
 
 use std::collections::HashSet;
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use autogamma_core::compact::Compactor;
 use autogamma_core::decode::{Decoded, Provider, RawEvent, VideoEvent, decode};
@@ -19,8 +19,6 @@ use autogamma_etw::{Consumer, EtwError, EventRecord, Session};
 
 /// Session name used by the service.
 pub const SERVICE_SESSION: &str = "autogamma";
-/// Session name used by `autogamma-cli probe`, so it can run next to the service.
-pub const PROBE_SESSION: &str = "autogamma-probe";
 
 /// How many messages a subscriber may fall behind before it is dropped (it then reconnects and gets a
 /// fresh snapshot, which is cheaper than buffering without bound). Events are compacted to about one
@@ -32,7 +30,6 @@ pub const SURFACE_MAX_AGE: Duration = Duration::from_secs(30);
 /// DWM has not mentioned for this long are dropped to bound memory. Clients prune exactly.
 const LINK_MAX_AGE: Duration = Duration::from_hours(12);
 const HEALTH_INTERVAL: Duration = Duration::from_secs(5);
-const PRUNE_INTERVAL: Duration = Duration::from_secs(10);
 /// The compactor forgets objects not forwarded for this long. Only memory depends on how soon after
 /// that it does: an object this old is forwarded again at its next event either way.
 const COMPACTOR_MAX_AGE: Duration = Duration::from_mins(1);
@@ -112,22 +109,13 @@ impl Hub {
         rx
     }
 
-    #[must_use]
-    pub fn health(&self) -> Health {
-        self.lock().health
-    }
-
-    /// Prunes the compactor, and with `prune` the state, then sends every subscriber the health with
-    /// the losses in `stats`.
-    fn maintain(&self, now: MonoTime, prune: bool, stats: Health) {
+    /// Prunes the compactor and the state, then sends every subscriber the health with the losses in
+    /// `stats`.
+    fn maintain(&self, now: MonoTime, stats: Health) {
         let mut inner = self.lock();
         inner.compactor.prune(now, COMPACTOR_MAX_AGE);
-        if prune {
-            inner
-                .state
-                .prune(now, SURFACE_MAX_AGE, |link| now.saturating_since(link.last_seen) <= LINK_MAX_AGE);
-            inner.video.prune(now);
-        }
+        inner.state.prune(now, SURFACE_MAX_AGE, |link| now.saturating_since(link.last_seen) <= LINK_MAX_AGE);
+        inner.video.prune(now);
         inner.health.events_lost = stats.events_lost;
         inner.health.buffers_lost = stats.buffers_lost;
         let health = inner.health;
@@ -228,11 +216,6 @@ impl Pump {
     pub fn hub(&self) -> &Arc<Hub> {
         &self.hub
     }
-
-    #[must_use]
-    pub fn subscribe(&self) -> Receiver<ServerMessage> {
-        self.hub.subscribe()
-    }
 }
 
 impl Drop for Pump {
@@ -255,11 +238,9 @@ impl Drop for Pump {
     }
 }
 
-/// Wakes every [`HEALTH_INTERVAL`] to report health, and at once on a stop. Each wake prunes the
-/// compactor; one in two (every [`PRUNE_INTERVAL`]) prunes the state as well.
+/// Wakes every [`HEALTH_INTERVAL`] to prune and report health, and at once on a stop.
 fn maintenance_loop(hub: &Hub, session: &Session, stop: &(Mutex<bool>, Condvar)) {
     let (flag, wake) = stop;
-    let mut last_prune = Instant::now();
     let mut lost = (0u64, 0u64);
     let mut stopped = flag.lock().unwrap_or_else(PoisonError::into_inner);
     loop {
@@ -269,10 +250,6 @@ fn maintenance_loop(hub: &Hub, session: &Session, stop: &(Mutex<bool>, Condvar))
             .0;
         if *stopped {
             return;
-        }
-        let prune = last_prune.elapsed() >= PRUNE_INTERVAL;
-        if prune {
-            last_prune = Instant::now();
         }
         let stats = session.stats().unwrap_or_else(|e| {
             tracing::warn!("querying ETW session: {e}");
@@ -284,7 +261,7 @@ fn maintenance_loop(hub: &Hub, session: &Session, stop: &(Mutex<bool>, Condvar))
             lost = now_lost;
         }
         let health = Health { events_lost: lost.0, buffers_lost: lost.1, ..Health::default() };
-        hub.maintain(autogamma_etw::now(), prune, health);
+        hub.maintain(autogamma_etw::now(), health);
     }
 }
 
@@ -322,7 +299,7 @@ mod tests {
         }
         let forwarded = rx.try_iter().count();
         assert_eq!(forwarded, 3, "first present, then 1 s heartbeats");
-        assert_eq!(hub.health().forwarded, 4);
+        assert_eq!(hub.lock().health.forwarded, 4);
     }
 
     #[test]
@@ -420,14 +397,14 @@ mod tests {
     }
 
     #[test]
-    fn decoded_frames_are_reported_by_their_decoders_output_twice_a_second() {
+    fn possible_hdr_frames_are_reported_twice_a_second_and_8_bit_ones_not_at_all() {
         let hub = Hub::default();
         let rx = hub.subscribe();
         play(&hub, 104, 0); // P010
         let sent = reports(&rx);
         assert_eq!(sent.len(), 3, "{sent:?}");
         assert!(sent.iter().all(|r| r.pid == Pid(20) && r.depth == VideoDepth::PossiblyHdr), "{sent:?}");
-        assert_eq!(hub.health().forwarded, 3);
+        assert_eq!(hub.lock().health.forwarded, 3);
         assert_eq!(hub.lock().video.decoder_count(), 1);
 
         // The process exits; a new one under its ID decodes NV12 with a decoder at the same address.
@@ -437,8 +414,8 @@ mod tests {
             .ingest(Stamped::new(at(6_000), Observation::ProcessStarted { pid: Pid(20), parent: Pid(1) }));
         play(&hub, 103, 6_000); // NV12
         let sent = reports(&rx);
-        assert_eq!(sent.len(), 3, "{sent:?}");
-        assert!(sent.iter().all(|r| r.depth == VideoDepth::EightBit), "{sent:?}");
+        assert!(sent.is_empty(), "{sent:?}");
+        assert_eq!(hub.lock().video.decoder_count(), 1);
     }
 
     #[test]
@@ -447,7 +424,7 @@ mod tests {
         drop(hub.subscribe());
         let _kept = hub.subscribe();
         hub.lock().ingest(Stamped::new(at(0), Observation::ProcessStarted { pid: Pid(1), parent: Pid(0) }));
-        hub.maintain(at(1), false, Health::default());
+        hub.maintain(at(1), Health::default());
         assert_eq!(hub.lock().subscribers.len(), 1);
     }
 }

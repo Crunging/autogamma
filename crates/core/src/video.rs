@@ -6,8 +6,8 @@
 //! one (NV12), and a photo not at all. Decoding starts about a second before Chromium switches the page.
 //!
 //! - The service pairs each `CreateVideoDecoder` call with its result to learn every decoder's output
-//!   format, classifies decoded frames by it, and reports each process's decoding at most every
-//!   [`REPORT_INTERVAL`] per [`VideoDepth`] ([`VideoDecoders`]).
+//!   format, classifies decoded frames by it, and reports each process's possible-HDR frames at most
+//!   every [`REPORT_INTERVAL`] ([`VideoDecoders`]). 8-bit frames decide nothing and are not reported.
 //! - The tray turns the reports into "this process shows possible-HDR video" ([`VideoActivity`]). That
 //!   starts with a possible-HDR frame and lasts while the process keeps an HDR page swapchain, through
 //!   pauses and the page being recreated for fullscreen or a resize.
@@ -47,28 +47,22 @@ impl VideoDepth {
             _ => Self::PossiblyHdr,
         }
     }
-
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::EightBit => "8-bit",
-            Self::PossiblyHdr => "possible HDR",
-        }
-    }
 }
 
-/// The service → client report that a process decoded video, sent at most every [`REPORT_INTERVAL`]
-/// per process and depth while it lasts.
+/// The service → client report that a process decoded possible-HDR video, sent at most every
+/// [`REPORT_INTERVAL`] per process while it lasts.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct VideoDecoded {
     /// When the reported frame started decoding.
     pub time: MonoTime,
     /// The process that decoded it (from the event header).
     pub pid: Pid,
+    /// Always [`VideoDepth::PossiblyHdr`] from this service. Older services also reported 8-bit frames,
+    /// which clients ignore.
     pub depth: VideoDepth,
 }
 
-/// How often a process decoding video is reported, per depth. Video decodes a frame every 17 to 42 ms,
+/// How often a process decoding possible-HDR video is reported. Video decodes a frame every 17 to 42 ms,
 /// and the largest gap measured while playing was 133 ms.
 pub const REPORT_INTERVAL: Duration = Duration::from_millis(500);
 /// A `CreateVideoDecoder` start whose stop has not come within this long is forgotten.
@@ -84,8 +78,8 @@ pub struct VideoDecoders {
     requested: HashMap<(Pid, u32), (Format, MonoTime)>,
     /// The output format of each decoder whose creation was seen, and when it was created or last used.
     decoders: HashMap<(Pid, u64), (Format, MonoTime)>,
-    /// When each process was last reported decoding each depth.
-    reported: HashMap<(Pid, VideoDepth), MonoTime>,
+    /// When each process was last reported decoding possible-HDR video.
+    reported: HashMap<Pid, MonoTime>,
 }
 
 impl VideoDecoders {
@@ -117,19 +111,18 @@ impl VideoDecoders {
                 None
             }
             VideoEvent::FrameStarted { pid, decoder } => {
-                let depth = match self.decoders.get_mut(&(pid, decoder)) {
-                    Some((output, used)) => {
-                        *used = t;
-                        VideoDepth::of(*output)
+                if let Some((output, used)) = self.decoders.get_mut(&(pid, decoder)) {
+                    *used = t;
+                    if VideoDepth::of(*output) == VideoDepth::EightBit {
+                        return None;
                     }
-                    None => VideoDepth::PossiblyHdr,
-                };
-                let last = self.reported.get(&(pid, depth));
+                }
+                let last = self.reported.get(&pid);
                 if last.is_some_and(|&last| t.saturating_since(last) < REPORT_INTERVAL) {
                     return None;
                 }
-                self.reported.insert((pid, depth), t);
-                Some(VideoDecoded { time: t, pid, depth })
+                self.reported.insert(pid, t);
+                Some(VideoDecoded { time: t, pid, depth: VideoDepth::PossiblyHdr })
             }
         }
     }
@@ -138,7 +131,7 @@ impl VideoDecoders {
     pub fn forget_process(&mut self, pid: Pid, t: MonoTime) {
         self.requested.retain(|&(p, _), &mut (_, at)| p != pid || at >= t);
         self.decoders.retain(|&(p, _), &mut (_, at)| p != pid || at >= t);
-        self.reported.retain(|&(p, _), at| p != pid || *at >= t);
+        self.reported.retain(|&p, at| p != pid || *at >= t);
     }
 
     /// Bounds memory: forgets unanswered requests, idle decoders and old report times.
@@ -179,13 +172,11 @@ pub struct VideoActivity {
     processes: HashMap<Pid, ProcessVideo>,
 }
 
-/// One process's decoding, as reported.
+/// One process's possible-HDR decoding, as reported.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ProcessVideo {
     /// When it last decoded a possible-HDR frame.
-    pub possibly_hdr: Option<MonoTime>,
-    /// When it last decoded an 8-bit frame.
-    pub eight_bit: Option<MonoTime>,
+    pub possibly_hdr: MonoTime,
     /// Shows possible-HDR video, unless that lapsed since the last observation (see [`Self::holds`]).
     latched: bool,
     /// When it last stopped having an HDR page swapchain; `None` while it has one.
@@ -195,7 +186,7 @@ pub struct ProcessVideo {
 impl ProcessVideo {
     /// Whether something still keeps possible-HDR video going at `now`.
     fn holds(&self, now: MonoTime) -> bool {
-        self.possibly_hdr.is_some_and(|t| now.saturating_since(t) <= FRAME_MEMORY)
+        now.saturating_since(self.possibly_hdr) <= FRAME_MEMORY
             || self.page_gone.is_none_or(|t| now.saturating_since(t) <= PAGE_GAP)
     }
 
@@ -232,25 +223,23 @@ impl VideoActivity {
         self.processes.get(&pid)
     }
 
-    /// A report from the service. Returns whether `pid` just started showing possible-HDR video.
+    /// A report from the service. Returns whether `pid` just started showing possible-HDR video. An
+    /// 8-bit report (only older services send them) says nothing about HDR video and is ignored.
     pub fn decoded(&mut self, state: &PresentationState, report: VideoDecoded) -> bool {
+        if report.depth == VideoDepth::EightBit {
+            return false;
+        }
         let t = report.time;
         let page_gone = (!has_hdr_page(state, report.pid)).then_some(t);
         let p = self.processes.entry(report.pid).or_insert(ProcessVideo {
-            possibly_hdr: None,
-            eight_bit: None,
+            possibly_hdr: t,
             latched: false,
             page_gone,
         });
         let before = p.hdr_video(t);
         p.settle(t);
-        match report.depth {
-            VideoDepth::EightBit => p.eight_bit = p.eight_bit.max(Some(t)),
-            VideoDepth::PossiblyHdr => {
-                p.possibly_hdr = p.possibly_hdr.max(Some(t));
-                p.latched = true;
-            }
-        }
+        p.possibly_hdr = p.possibly_hdr.max(t);
+        p.latched = true;
         !before && p.hdr_video(t)
     }
 
@@ -273,7 +262,7 @@ impl VideoActivity {
             // A new process under a known ID: what the old one decoded says nothing about it. Reports can
             // race the start event, so a process reported since stays.
             Observation::ProcessStarted { pid, .. } => {
-                let older = |p: &ProcessVideo| p.possibly_hdr.max(p.eight_bit).is_none_or(|last| last < t);
+                let older = |p: &ProcessVideo| p.possibly_hdr < t;
                 if self.processes.get(&pid).is_some_and(older) {
                     self.processes.remove(&pid);
                 }
@@ -292,10 +281,8 @@ impl VideoActivity {
 
     /// Bounds memory: forgets processes that neither show possible-HDR video nor were reported lately.
     pub fn prune(&mut self, now: MonoTime) {
-        self.processes.retain(|_, p| {
-            p.hdr_video(now)
-                || p.possibly_hdr.max(p.eight_bit).is_some_and(|t| now.saturating_since(t) <= REPORT_MAX_AGE)
-        });
+        self.processes
+            .retain(|_, p| p.hdr_video(now) || now.saturating_since(p.possibly_hdr) <= REPORT_MAX_AGE);
     }
 
     /// `snapshot` replaces `state`: the link to the service reconnected. Reports are not part of a
@@ -355,7 +342,7 @@ mod tests {
         VideoEvent::FrameStarted { pid, decoder }
     }
 
-    /// The depth of a frame from `decoder`, when it is reported.
+    /// The depth of a frame from `decoder`, when it is reported (8-bit frames are not).
     fn first_report(d: &mut VideoDecoders, pid: Pid, decoder: u64, t: MonoTime) -> Option<VideoDepth> {
         d.apply(frame(pid, decoder), t).map(|r| r.depth)
     }
@@ -378,7 +365,7 @@ mod tests {
         d.apply(requested(GPU, 2, NV12), at(1.0));
         d.apply(created(GPU, 2, Some(0xB)), at(1.002));
         assert_eq!(first_report(&mut d, GPU, 0xA, at(2.0)), Some(VideoDepth::PossiblyHdr));
-        assert_eq!(first_report(&mut d, GPU, 0xB, at(2.0)), Some(VideoDepth::EightBit));
+        assert_eq!(first_report(&mut d, GPU, 0xB, at(2.0)), None);
     }
 
     #[test]
@@ -389,7 +376,7 @@ mod tests {
         d.apply(requested(GPU, 2, NV12), T0);
         d.apply(created(GPU, 2, Some(0xB)), at(0.002));
         d.apply(created(GPU, 1, Some(0xA)), at(0.002));
-        assert_eq!(first_report(&mut d, GPU, 0xB, at(1.0)), Some(VideoDepth::EightBit));
+        assert_eq!(first_report(&mut d, GPU, 0xB, at(1.0)), None);
         assert_eq!(first_report(&mut d, GPU, 0xA, at(1.0)), Some(VideoDepth::PossiblyHdr));
     }
 
@@ -425,7 +412,7 @@ mod tests {
     }
 
     #[test]
-    fn frames_are_reported_twice_a_second_per_process_and_depth() {
+    fn possible_hdr_frames_are_reported_twice_a_second_per_process() {
         let mut d = VideoDecoders::new();
         d.apply(requested(GPU, 1, P010), T0);
         d.apply(created(GPU, 1, Some(0xA)), T0);
@@ -443,7 +430,7 @@ mod tests {
         }
         let count = |pid, depth| reports.iter().filter(|r| r.pid == pid && r.depth == depth).count();
         assert_eq!(count(GPU, VideoDepth::PossiblyHdr), 6);
-        assert_eq!(count(GPU, VideoDepth::EightBit), 6);
+        assert_eq!(count(GPU, VideoDepth::EightBit), 0, "8-bit video is not reported");
         assert_eq!(count(OTHER, VideoDepth::PossiblyHdr), 6, "unknown to us, so possible HDR");
         let gaps = reports.iter().filter(|r| r.pid == GPU && r.depth == VideoDepth::PossiblyHdr);
         let times: Vec<MonoTime> = gaps.map(|r| r.time).collect();
@@ -459,7 +446,7 @@ mod tests {
         d.apply(created(OTHER, 1, Some(0xA)), T0);
         d.forget_process(GPU, at(5.0));
         assert_eq!(first_report(&mut d, GPU, 0xA, at(6.0)), Some(VideoDepth::PossiblyHdr));
-        assert_eq!(first_report(&mut d, OTHER, 0xA, at(6.0)), Some(VideoDepth::EightBit));
+        assert_eq!(first_report(&mut d, OTHER, 0xA, at(6.0)), None, "still known to be 8-bit");
     }
 
     #[test]
@@ -476,8 +463,8 @@ mod tests {
             Some(VideoDepth::PossiblyHdr),
             "request forgotten"
         );
-        // A paused SDR video's decoder is kept for an hour.
-        assert_eq!(first_report(&mut d, GPU, 0xA, at(3000.0)), Some(VideoDepth::EightBit));
+        // A paused SDR video's decoder is kept for an hour: still known to be 8-bit.
+        assert_eq!(first_report(&mut d, GPU, 0xA, at(3000.0)), None);
         d.prune(at(3000.0 + 3601.0));
         assert_eq!(d.decoder_count(), 0);
     }
@@ -605,11 +592,11 @@ mod tests {
     fn eight_bit_video_on_a_wide_gamut_page_is_not_hdr_video() {
         let mut tray = Tray::new();
         tray.page(GPU, 1, true, T0);
+        // Only an older service sends 8-bit reports: they are ignored.
         assert!(!tray.report(GPU, VideoDepth::EightBit, T0));
         tray.decoding(GPU, VideoDepth::EightBit, 0.0..10.0);
         assert!(!tray.hdr_video(GPU, at(5.0)));
-        let p = tray.video.process(GPU).unwrap();
-        assert_eq!((p.possibly_hdr, p.eight_bit), (None, Some(at(9.5))));
+        assert!(tray.video.process(GPU).is_none());
     }
 
     #[test]
@@ -681,8 +668,10 @@ mod tests {
         let mut tray = Tray::new();
         tray.page(GPU, 1, true, T0);
         tray.decoding(GPU, VideoDepth::PossiblyHdr, 0.0..1.0);
-        tray.decoding(OTHER, VideoDepth::EightBit, 0.0..1.0);
+        // Without an HDR page, its HDR video lapses two seconds after the last frame.
+        tray.decoding(OTHER, VideoDepth::PossiblyHdr, 0.0..1.0);
         tray.video.prune(at(30.0));
+        assert!(!tray.hdr_video(OTHER, at(30.0)));
         assert!(tray.video.process(OTHER).is_some(), "reported within the minute");
         tray.video.prune(at(120.0));
         assert!(tray.video.process(OTHER).is_none());
