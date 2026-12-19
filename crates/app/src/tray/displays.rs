@@ -169,14 +169,15 @@ impl App {
     /// refresh does the rest. Each cached entry is marked SDR, so `managed` stays what the cache
     /// implies and HDR coming back before then still reads as a change.
     pub(super) fn release_displays_leaving_hdr(&mut self) {
-        let fresh = match active_displays() {
-            Ok(fresh) => fresh,
-            Err(e) => {
-                tracing::debug!("enumerating displays: {e}");
-                return;
-            }
-        };
-        let left: Vec<&Display> = left_hdr(&self.managed, &fresh).collect();
+        match active_displays() {
+            Ok(fresh) => self.release_left_hdr(&fresh),
+            Err(e) => tracing::debug!("enumerating displays: {e}"),
+        }
+    }
+
+    /// [`Self::release_displays_leaving_hdr`] by the displays as just read.
+    fn release_left_hdr(&mut self, fresh: &[Display]) {
+        let left: Vec<&Display> = left_hdr(&self.managed, fresh).collect();
         if left.is_empty() {
             return;
         }
@@ -289,22 +290,22 @@ impl App {
         restored > 0
     }
 
-    /// Something happened that Windows may follow with a ramp reset: check the displays closely for
-    /// a moment (see [`super::watch`]).
+    /// Something happened that Windows may follow with a ramp reset: check the ramps closely for a
+    /// moment (see [`super::watch`]).
     pub(super) fn watch_closely(&mut self) {
         let wait = self.watch.start(Instant::now());
         self.set_timer(TIMER_WATCH, wait);
     }
 
     /// A monitor's stored settings changed: its SDR white level may be new, and a ramp reset may
-    /// follow. Check the displays closely for a moment.
+    /// follow. Check the displays and the ramps closely for a moment.
     pub(super) fn monitor_settings_changed(&mut self) {
         let wait = self.watch.follow(Instant::now());
         self.set_timer(TIMER_WATCH, wait);
     }
 
-    /// A close check: a new SDR white level is followed, and a correction something replaced is put
-    /// back.
+    /// A close check: a correction something replaced is put back, and after a monitor's settings
+    /// changed, a new SDR white level is followed (see [`super::watch`]).
     pub(super) fn close_check(&mut self) {
         self.kill_timer(TIMER_WATCH);
         // While display events settle the displays are left alone, as on the heartbeat. The settled
@@ -313,6 +314,18 @@ impl App {
             self.watch.stop();
             return;
         }
+        if self.watch.scans(Instant::now()) && !self.scan_closely() {
+            return;
+        }
+        let restored = self.restore_ramps();
+        let wait = self.watch.checked(Instant::now(), restored);
+        self.set_timer(TIMER_WATCH, wait);
+    }
+
+    /// Reads the displays for a close check after a monitor's settings changed, and follows a new SDR
+    /// white level. False when more than a white level changed: the watch is over, and the display
+    /// event on its way takes over.
+    fn scan_closely(&mut self) -> bool {
         match active_displays() {
             Ok(fresh) if fresh == self.displays => {}
             // A display's white level is read after its HDR state, and a read that fails gives the
@@ -328,16 +341,14 @@ impl App {
             // its message): a display may be mid-switch. Only a correction on a display that has
             // left HDR cannot wait. The rest is for the display event on its way, or failing that
             // the heartbeat.
-            Ok(_) => {
-                self.release_displays_leaving_hdr();
+            Ok(fresh) => {
+                self.release_left_hdr(&fresh);
                 self.watch.stop();
-                return;
+                return false;
             }
             Err(e) => tracing::debug!("enumerating displays: {e}"),
         }
-        let restored = self.restore_ramps();
-        let wait = self.watch.checked(Instant::now(), restored);
-        self.set_timer(TIMER_WATCH, wait);
+        true
     }
 
     /// Starts timer `id` to fire after `wait`, if there is one.

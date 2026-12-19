@@ -506,13 +506,15 @@ impl App {
         self.beats += 1;
         self.unstick_link();
         // The displays are left alone while display events settle (the settled refresh is moments
-        // away) and while close checks run (they do the same many times a second). Otherwise this is
-        // the net under the notices: a notice and the close checks after it should have brought every
-        // change first (see `notices` and `watch`), and whatever is still found here is logged with
-        // the heartbeat as its cause. That is how to tell whether the net still catches anything.
+        // away), and so are the ramps. Close checks read the ramps many times a second while they
+        // run, and the displays too only after a monitor's settings changed, so the displays are left
+        // to them only then. Otherwise this is the net under the notices: a notice and the close
+        // checks after it should have brought every change first (see `notices` and `watch`), and
+        // whatever is still found here is logged with the heartbeat as its cause. That is how to tell
+        // whether the net still catches anything.
         let now = Instant::now();
-        let checked_elsewhere = self.settle.pending() || self.watch.active(now);
-        if !checked_elsewhere {
+        let settling = self.settle.pending();
+        if !settling && !self.watch.scans(now) {
             self.refresh_displays(false);
         }
         // Not while a save is being waited out; and at once if the timer for that never came.
@@ -526,7 +528,7 @@ impl App {
         }
         // Also while paused or disconnected: nothing is guarded then, but a correction whose removal
         // failed is retried until it is gone.
-        if !checked_elsewhere {
+        if !settling && !self.watch.active(now) {
             self.restore_ramps();
         }
         // A fade's own timer carries it on. Should that timer ever fail to come, this does, so no
