@@ -78,6 +78,23 @@ fn both_executables_have_the_application_icon_at_every_size() {
     }
 }
 
+/// What a newer download reads from the installed copy to tell whether it replaces it.
+#[test]
+fn the_version_is_read_back_from_an_executable_and_missing_from_a_file_without_one() {
+    let version = env!("CARGO_PKG_VERSION").parse().unwrap();
+    for (exe, _) in EXECUTABLES {
+        assert_eq!(autogamma::win::file_version(exe.as_ref()).unwrap(), Some(version), "{exe}");
+    }
+    // Releases up to 0.2.2 had no resources at all. Neither has a file that is no executable.
+    let plain = std::env::temp_dir().join(format!("autogamma-no-version-{}.exe", std::process::id()));
+    std::fs::write(&plain, b"no resources here").unwrap();
+    let read = autogamma::win::file_version(&plain);
+    std::fs::remove_file(&plain).unwrap();
+    assert_eq!(read.unwrap(), None);
+    // A file that is not there is an error, not a copy without a version.
+    assert!(autogamma::win::file_version(&plain).is_err());
+}
+
 #[test]
 fn both_executables_have_version_information_with_the_crate_version() {
     let part = |s: &str| s.parse::<u32>().unwrap();

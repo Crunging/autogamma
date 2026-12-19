@@ -83,7 +83,7 @@ use crate::config::{self, Config, ConfigError, ConfigFile};
 use crate::controller::{Assessment, Controller};
 use crate::corrector::{Corrector, FADE};
 use crate::desktop::Win32Desktop;
-use crate::install::autostart;
+use crate::install::{self, autostart};
 use crate::replica;
 use crate::win::size_u32;
 
@@ -137,6 +137,10 @@ static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 /// one says nothing, and the previous version has already reported any failure.
 pub fn run(after_update: bool) -> anyhow::Result<i32> {
     let Some(mutex) = claim_instance()? else {
+        if install::replaces_installation() {
+            // A newer download, run while the copy it replaces is up.
+            return Ok(setup::upgrade_under_running_tray());
+        }
         // SAFETY: valid class name.
         if let Ok(other) = unsafe { FindWindowW(CLASS_NAME, None) } {
             // SAFETY: the other instance's window gets a message it understands.
@@ -768,10 +772,12 @@ impl App {
             return;
         }
         tracing::info!(?status, "service link");
-        let missing = self.first_look.service_missing(&status);
+        let first = self.first_look.service(&status);
         self.status = status;
-        if missing {
-            self.on_service_missing();
+        match first {
+            Some(setup::Service::Missing) => self.on_service_missing(),
+            Some(setup::Service::Found) => self.on_service_found(),
+            None => {}
         }
         self.evaluate();
     }

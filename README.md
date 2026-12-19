@@ -74,6 +74,12 @@ approve the administrator prompt. Every release carries a manifest signed with t
 and each file's SHA-256 before replacing anything. Turn the daily check off under **Updates** in the
 menu, or with `check_for_updates = false` in the settings file.
 
+**Upgrading by hand:** running a newer `autogamma.exe` that you downloaded yourself replaces an older
+installed copy. Approve the administrator prompt, and the installed version closes and the new one
+takes over from `C:\Program Files\autogamma`. This installs the file you ran without checking it against
+the signed manifest, as a first install does. A download of the same or an older version never
+replaces the installed copy.
+
 Settings live in `%APPDATA%\autogamma\config.toml` (also reachable from the menu). If an edit leaves
 an error in it, the menu says on which line and nothing overwrites the file; the fix applies within
 seconds of being saved. Logs are in

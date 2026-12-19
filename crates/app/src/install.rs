@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, bail};
+use autogamma_release::Version;
 use windows::Win32::Foundation::{ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HANDLE};
 use windows::Win32::Storage::FileSystem::{FILE_SHARE_READ, MOVEFILE_DELAY_UNTIL_REBOOT, MoveFileExW};
 use windows::Win32::System::Registry::{
@@ -39,7 +40,7 @@ use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 
 use crate::config::APP_DIR;
 use crate::service::{DESCRIPTION, DISPLAY_NAME, SERVICE_NAME};
-use crate::win::{is_elevated, known_folder, size_u32, wide};
+use crate::win::{file_version, is_elevated, known_folder, size_u32, wide};
 
 /// The executables an installation consists of.
 pub const BINARIES: &[&str] = &["autogamma.exe", "autogamma-cli.exe"];
@@ -69,6 +70,35 @@ pub fn running_installed() -> bool {
         (Ok(current), Ok(installed)) => same_path(&current, &installed),
         _ => false,
     }
+}
+
+/// Whether this copy is there to replace the installation: it is not the installed copy, and the
+/// installed copy is an older version. Running a newer download is how its user asks for the upgrade,
+/// as running one with nothing installed asks for the install. A copy of the same or an older version
+/// never replaces the installed one.
+#[must_use]
+pub fn replaces_installation() -> bool {
+    if running_installed() {
+        return false;
+    }
+    let Ok(installed) = install_dir().map(|dir| dir.join("autogamma.exe")) else { return false };
+    if !installed.exists() {
+        return false;
+    }
+    match file_version(&installed) {
+        Ok(version) => is_older(version, crate::update::current_version()),
+        Err(e) => {
+            // Not known to be older, so left alone: replacing a newer copy would be a downgrade.
+            tracing::warn!("reading the installed copy's version: {e}");
+            false
+        }
+    }
+}
+
+/// Whether an installed copy stamped `installed` is older than `this` build. Releases up to 0.2.2
+/// carry no version at all, and every build that can ask is newer than those.
+fn is_older(installed: Option<Version>, this: Version) -> bool {
+    installed.is_none_or(|installed| installed < this)
 }
 
 /// The service's state, queryable without elevation.
@@ -715,6 +745,20 @@ mod tests {
 
     use super::*;
     use crate::scratch::Scratch;
+
+    #[test]
+    fn only_an_older_installed_copy_is_replaced_by_a_download() {
+        let version = |s: &str| s.parse::<Version>().unwrap();
+        let this = version("0.3.0");
+        // Releases up to 0.2.2 carry no version at all.
+        assert!(is_older(None, this));
+        assert!(is_older(Some(version("0.2.9")), this));
+        assert!(is_older(Some(version("0.2.10")), this), "compared as numbers, not as text");
+        // The same build run again from Downloads, or an old download: never a reinstall or a downgrade.
+        assert!(!is_older(Some(this), this));
+        assert!(!is_older(Some(version("0.3.1")), this));
+        assert!(!is_older(Some(version("1.0.0")), this));
+    }
 
     impl Scratch {
         fn names(&self) -> Vec<String> {
