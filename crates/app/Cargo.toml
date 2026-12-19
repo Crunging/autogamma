@@ -15,7 +15,7 @@ path = "src/lib.rs"
 name = "autogamma"
 path = "src/bin/autogamma.rs"
 
-# Diagnostics for terminals: the live probe, display listing, install/uninstall with console output.
+# Diagnostics for terminals: live inspection and display listing.
 [[bin]]
 name = "autogamma-cli"
 path = "src/bin/autogamma-cli.rs"

@@ -102,7 +102,6 @@ NVIDIA and AMD both apply them to the final PQ signal, which is what Gloam's cor
   the service's whole stream after the greeting to `FILE` (overwriting it), for replaying a session
   later. `--exe` only filters what is printed, so a recording holds every app's swapchains, windows
   and process ids: don't post one publicly.
-- `probe [--apply]`: the whole pipeline in one elevated console, without the service.
 
 ## Building
 

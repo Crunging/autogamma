@@ -5,7 +5,6 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use autogamma::inspect::{self, InspectOptions};
-use autogamma::probe::{self, ProbeOptions};
 use autogamma_display::lut::RAMP_MATCH_TOLERANCE;
 use autogamma_display::{GammaRamp, GammaTarget, active_displays, gamma_range_unlocked, read_ramp};
 use clap::{Parser, Subcommand};
@@ -19,15 +18,6 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
-    /// Watch what each HDR display shows and what autogamma decides (needs an elevated terminal).
-    Probe {
-        /// Drive the gamma ramps too, exactly as the tray app would.
-        #[arg(long)]
-        apply: bool,
-        /// Seconds between health lines.
-        #[arg(long, default_value_t = 30)]
-        heartbeat: u64,
-    },
     /// Show what the running service sees for an app: its swapchains and the verdict, live.
     Inspect {
         /// Inspect this executable's visible windows (`brave.exe`) instead of the foreground window.
@@ -49,9 +39,6 @@ fn main() -> ExitCode {
     autogamma::logging::to_stderr();
     let cli = Cli::parse();
     let result = match cli.command {
-        Command::Probe { apply, heartbeat } => {
-            probe::run(ProbeOptions { apply, heartbeat: Duration::from_secs(heartbeat.max(1)) })
-        }
         Command::Inspect { exe, seconds, record } => {
             inspect::run(&InspectOptions { exe, duration: seconds.map(Duration::from_secs), record })
         }

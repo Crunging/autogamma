@@ -25,7 +25,7 @@ fn targets(spec: Option<&str>) -> Targets {
     spec.and_then(|spec| spec.parse().ok()).unwrap_or_else(|| Targets::new().with_default(Level::INFO))
 }
 
-/// Logs to stderr (the CLI; stdout carries the probe's own output).
+/// Logs to stderr (the CLI; stdout carries its own output).
 pub fn to_stderr() {
     let lines = tracing_subscriber::fmt::layer().with_writer(std::io::stderr).with_target(false).compact();
     let _ = tracing_subscriber::registry().with(filter()).with(lines).try_init();

@@ -1,8 +1,8 @@
 //! The ETW side: one real-time session decoded into a shared presentation state, fanned out to
 //! subscribers as a snapshot followed by a compacted event stream and thinned video decoding reports.
 //!
-//! Runs in the service (`LocalSystem`, session 0) for the tray, or in-process for the probe. Either way
-//! subscribers see the same message sequence the pipe carries, so both paths share one consumer.
+//! Runs in the service (`LocalSystem`, session 0); the pipe carries each subscriber's message sequence
+//! to a client.
 
 use std::collections::HashSet;
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
@@ -19,8 +19,6 @@ use autogamma_etw::{Consumer, EtwError, EventRecord, Session};
 
 /// Session name used by the service.
 pub const SERVICE_SESSION: &str = "autogamma";
-/// Session name used by `autogamma-cli probe`, so it can run next to the service.
-pub const PROBE_SESSION: &str = "autogamma-probe";
 
 /// How many messages a subscriber may fall behind before it is dropped (it then reconnects and gets a
 /// fresh snapshot, which is cheaper than buffering without bound). Events are compacted to about one
@@ -110,11 +108,6 @@ impl Hub {
         let _ = tx.try_send(ServerMessage::Health(inner.health));
         inner.subscribers.push(tx);
         rx
-    }
-
-    #[must_use]
-    pub fn health(&self) -> Health {
-        self.lock().health
     }
 
     /// Prunes the compactor, and with `prune` the state, then sends every subscriber the health with
@@ -228,11 +221,6 @@ impl Pump {
     pub fn hub(&self) -> &Arc<Hub> {
         &self.hub
     }
-
-    #[must_use]
-    pub fn subscribe(&self) -> Receiver<ServerMessage> {
-        self.hub.subscribe()
-    }
 }
 
 impl Drop for Pump {
@@ -322,7 +310,7 @@ mod tests {
         }
         let forwarded = rx.try_iter().count();
         assert_eq!(forwarded, 3, "first present, then 1 s heartbeats");
-        assert_eq!(hub.health().forwarded, 4);
+        assert_eq!(hub.lock().health.forwarded, 4);
     }
 
     #[test]
@@ -427,7 +415,7 @@ mod tests {
         let sent = reports(&rx);
         assert_eq!(sent.len(), 3, "{sent:?}");
         assert!(sent.iter().all(|r| r.pid == Pid(20) && r.depth == VideoDepth::PossiblyHdr), "{sent:?}");
-        assert_eq!(hub.health().forwarded, 3);
+        assert_eq!(hub.lock().health.forwarded, 3);
         assert_eq!(hub.lock().video.decoder_count(), 1);
 
         // The process exits; a new one under its ID decodes NV12 with a decoder at the same address.

@@ -68,7 +68,6 @@ pub struct Assessment<D> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Stable {
-    pub owner: Option<Owner>,
     pub exe: Option<String>,
     pub mode: PresentationMode,
     pub decision: Decision,
@@ -242,7 +241,7 @@ impl<D: Clone + Eq + Hash + fmt::Debug> Controller<D> {
 
                 let stable = slot.stabilizer.stable().map(|(owner, mode)| {
                     let exe = owner.and_then(|o| env.exe_name(o.pid));
-                    Stable { owner, mode, decision: policy.decide(mode, exe.as_deref()), exe }
+                    Stable { mode, decision: policy.decide(mode, exe.as_deref()), exe }
                 });
                 let wanted = stable.as_ref().map(|s| s.decision.correction);
                 let changed = wanted.is_some() && wanted != slot.issued;
