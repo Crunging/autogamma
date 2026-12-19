@@ -16,7 +16,7 @@
 //! T destroy ID
 //! T surface ID FMT CS         a DWM surface the window flipped from
 //! T flip ID                   DWM consumed that surface for the window
-//! T decode possible-hdr      the GPU process decoded a frame that may be HDR (the service's report)
+//! T decode possible-hdr       the GPU process decoded a frame that may be HDR (the service's report)
 //! events                      ends the snapshot the capture started with: the recorded stream follows
 //! ```
 //!
