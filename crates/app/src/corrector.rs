@@ -205,6 +205,7 @@ impl<D: RampDevice> Corrector<D> {
         &mut self,
         displays: impl IntoIterator<Item = &'a Display>,
     ) -> Vec<(DisplayId, RampError)> {
+        self.fades.clear();
         self.gamma.release_all_and_leftovers(displays)
     }
 
