@@ -13,8 +13,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use super::menu::Command;
 use super::modal::FollowUp;
 use super::{
-    TIMER_DEADLINE, TIMER_DISPLAYS, TIMER_HEARTBEAT, TIMER_SETTINGS, TIMER_WATCH, WM_APP_ANOTHER_INSTANCE,
-    WM_APP_FOCUS, WM_APP_LINK, WM_APP_MONITORS, WM_APP_SETTINGS, WM_APP_STATE, WM_APP_TRAY, WM_APP_WORK_DONE,
+    TIMER_DEADLINE, TIMER_DISPLAYS, TIMER_FADE, TIMER_HEARTBEAT, TIMER_SETTINGS, TIMER_WATCH,
+    WM_APP_ANOTHER_INSTANCE, WM_APP_FOCUS, WM_APP_LINK, WM_APP_MONITORS, WM_APP_SETTINGS, WM_APP_STATE,
+    WM_APP_TRAY, WM_APP_WORK_DONE,
 };
 use crate::win::size_u32;
 
@@ -48,6 +49,8 @@ pub(super) enum Event {
     Deadline,
     /// A close check of the displays is due (see [`super::watch`]).
     CloseCheck,
+    /// The next step of a correction fading on or off is due.
+    FadeStep,
     /// The displays have settled after display events.
     DisplaysSettled,
     /// Topology, resolution, HDR or SDR white level changed.
@@ -102,6 +105,7 @@ impl Event {
                 TIMER_DISPLAYS => Self::DisplaysSettled,
                 TIMER_WATCH => Self::CloseCheck,
                 TIMER_SETTINGS => Self::SettingsSaved,
+                TIMER_FADE => Self::FadeStep,
                 _ => return None,
             },
             WM_DISPLAYCHANGE | WM_SETTINGCHANGE => Self::DisplaysChanged,
@@ -140,6 +144,7 @@ impl Event {
             Self::Heartbeat => "heartbeat",
             Self::Deadline => "deadline",
             Self::CloseCheck => "watch",
+            Self::FadeStep => "fade",
             Self::DisplaysSettled | Self::DisplaysChanged => "displays",
             Self::Resumed => "resume",
             Self::DisplayPower(_) => "power",
@@ -220,6 +225,7 @@ mod tests {
         assert_eq!(event(WM_TIMER, TIMER_DISPLAYS, 0), Some(Event::DisplaysSettled));
         assert_eq!(event(WM_TIMER, TIMER_WATCH, 0), Some(Event::CloseCheck));
         assert_eq!(event(WM_TIMER, TIMER_SETTINGS, 0), Some(Event::SettingsSaved));
+        assert_eq!(event(WM_TIMER, TIMER_FADE, 0), Some(Event::FadeStep));
         assert_eq!(event(WM_TIMER, 99, 0), None);
     }
 

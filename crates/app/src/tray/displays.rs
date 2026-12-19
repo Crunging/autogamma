@@ -7,8 +7,9 @@ use autogamma_display::{Display, DisplayId, active_displays};
 use windows::Win32::UI::WindowsAndMessaging::SetTimer;
 
 use super::settle::{self, DisplayEvent};
-use super::{App, TIMER_DEADLINE, TIMER_DISPLAYS, TIMER_WATCH, outage};
+use super::{App, TIMER_DEADLINE, TIMER_DISPLAYS, TIMER_FADE, TIMER_WATCH, outage};
 use crate::controller::Assessment;
+use crate::corrector::FADE_STEP;
 use crate::live::LiveEnvironment;
 
 impl App {
@@ -44,6 +45,11 @@ impl App {
             for a in assessments.iter().filter(|a| a.changed) {
                 self.apply(a);
             }
+            if self.leaning.is_some() {
+                for a in &assessments {
+                    self.lean(a);
+                }
+            }
         }
         self.assessments = assessments;
 
@@ -64,20 +70,70 @@ impl App {
             return;
         };
         let correction = stable.decision.correction;
-        match self.corrector.apply(screen, correction) {
-            Ok(()) => tracing::info!(
-                display = screen.friendly_name,
-                app = stable.exe.as_deref().unwrap_or("-"),
-                mode = %stable.mode,
-                %correction,
-                reason = stable.decision.reason.label(),
-                "applied",
-            ),
+        // The decision has caught up with whatever the display was leaning toward.
+        if let Some(leaning) = &mut self.leaning {
+            leaning.retain(|id| *id != a.display);
+        }
+        match self.corrector.fade_to(screen, correction, Instant::now()) {
+            Ok(fading) => {
+                tracing::info!(
+                    display = screen.friendly_name,
+                    app = stable.exe.as_deref().unwrap_or("-"),
+                    mode = %stable.mode,
+                    %correction,
+                    reason = stable.decision.reason.label(),
+                    "applied",
+                );
+                if fading {
+                    self.set_timer(TIMER_FADE, Some(FADE_STEP));
+                }
+            }
             Err(e) => {
                 tracing::warn!(display = screen.friendly_name, "applying {correction}: {e}");
                 self.controller.reissue(&a.display);
             }
         }
+    }
+
+    /// The fade experiment's early start: a display whose verdict is waiting out its hold starts
+    /// fading toward what its correction becomes if the verdict holds, and fades back if it does
+    /// not. The decision itself is made when it always was.
+    fn lean(&mut self, a: &Assessment<DisplayId>) {
+        let Some(issued) = self.controller.issued(&a.display) else { return };
+        let want = a.pending.unwrap_or(issued);
+        let Some(displays) = &mut self.leaning else { return };
+        let leaning = displays.contains(&a.display);
+        if (want != issued) == leaning {
+            return;
+        }
+        displays.retain(|id| *id != a.display);
+        let Some(screen) = self.displays.iter().find(|d| d.id == a.display) else { return };
+        match self.corrector.fade_to(screen, want, Instant::now()) {
+            Ok(fading) => {
+                tracing::debug!(display = screen.friendly_name, toward = %want, back = leaning, "leaning");
+                if !leaning && let Some(displays) = &mut self.leaning {
+                    displays.push(a.display.clone());
+                }
+                if fading {
+                    self.set_timer(TIMER_FADE, Some(FADE_STEP));
+                }
+            }
+            Err(e) => tracing::debug!(display = screen.friendly_name, "leaning toward {want}: {e}"),
+        }
+    }
+
+    /// The next step of every correction that is fading on or off.
+    pub(super) fn fade_step(&mut self) {
+        self.kill_timer(TIMER_FADE);
+        let (failed, wait) = self.corrector.step(Instant::now());
+        for (id, e) in failed {
+            tracing::warn!(display = %id, "finishing a fade: {e}");
+            self.controller.reissue(&id);
+        }
+        if wait.is_none() {
+            self.refresh_shell_icon();
+        }
+        self.set_timer(TIMER_FADE, wait);
     }
 
     /// Notes a display event and (re)starts the wait for the displays to settle.
@@ -183,7 +239,7 @@ impl App {
             // there is retried for the new level.
             if !self.config.paused
                 && self.controller.issued(&known.id) == Some(Correction::On)
-                && let Err(e) = self.corrector.apply(known, Correction::On)
+                && let Err(e) = self.corrector.follow_white_level(known)
             {
                 tracing::warn!(display = known.friendly_name, "applying {}: {e}", Correction::On);
                 self.controller.reissue(&known.id);
@@ -220,14 +276,14 @@ impl App {
     /// a moment (see [`super::watch`]).
     pub(super) fn watch_closely(&mut self) {
         let wait = self.watch.start(Instant::now());
-        self.set_watch_timer(wait);
+        self.set_timer(TIMER_WATCH, wait);
     }
 
     /// A monitor's stored settings changed: its SDR white level may be new, and a ramp reset may
     /// follow. Check the displays closely for a moment.
     pub(super) fn monitor_settings_changed(&mut self) {
         let wait = self.watch.follow(Instant::now());
-        self.set_watch_timer(wait);
+        self.set_timer(TIMER_WATCH, wait);
     }
 
     /// A close check: a new SDR white level is followed, and a correction something replaced is put
@@ -264,14 +320,15 @@ impl App {
         }
         let restored = self.restore_ramps();
         let wait = self.watch.checked(Instant::now(), restored);
-        self.set_watch_timer(wait);
+        self.set_timer(TIMER_WATCH, wait);
     }
 
-    fn set_watch_timer(&self, wait: Option<Duration>) {
+    /// Starts timer `id` to fire after `wait`, if there is one.
+    fn set_timer(&self, id: usize, wait: Option<Duration>) {
         if let Some(wait) = wait {
             let wait = u32::try_from(wait.as_millis()).unwrap_or(u32::MAX);
             // SAFETY: our window.
-            unsafe { SetTimer(Some(self.hwnd), TIMER_WATCH, wait, None) };
+            unsafe { SetTimer(Some(self.hwnd), id, wait, None) };
         }
     }
 

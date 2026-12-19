@@ -106,6 +106,17 @@ const TIMER_DISPLAYS: usize = 3;
 const TIMER_WATCH: usize = 4;
 /// The settings folder has been quiet for [`SETTINGS_QUIET`].
 const TIMER_SETTINGS: usize = 5;
+/// The next step of a correction fading on or off.
+const TIMER_FADE: usize = 6;
+
+/// An experiment, off unless this is set: the time in milliseconds a correction takes to fade on or
+/// off when a decision changes it, instead of switching at once.
+const FADE_ENV: &str = "AUTOGAMMA_FADE_MS";
+/// With [`FADE_ENV`]: set to `1` to start fading at the first sign that a decision will change, and
+/// back if it does not, instead of once the decision is made.
+const FADE_EARLY_ENV: &str = "AUTOGAMMA_FADE_EARLY";
+/// The longest fade the experiment allows.
+const FADE_MAX: Duration = Duration::from_secs(2);
 
 /// How long the settings folder must stay unchanged before the file is read: a program saving it may
 /// empty it first and write it a moment later, and what is there in between is not what was saved.
@@ -328,6 +339,9 @@ struct App {
     /// installed copy: from then on nothing is handled or opened, so no event still waiting can
     /// correct a display again.
     leaving: bool,
+    /// With the fade experiment's early start on (see [`FADE_EARLY_ENV`]): the displays whose
+    /// correction is fading toward a decision not yet made.
+    leaning: Option<Vec<DisplayId>>,
     /// The close checks of the displays that follow anything a ramp reset may follow.
     watch: Watch,
     /// When the settings file is read after a notice that its folder changed: [`SETTINGS_QUIET`]
@@ -335,6 +349,15 @@ struct App {
     settings_due: Option<Instant>,
     /// When the first of the notices being waited out came.
     settings_since: Option<Instant>,
+}
+
+/// The fade experiment's time, from [`FADE_ENV`]: zero (no fading) when unset or not a number.
+fn fade_from_env() -> Duration {
+    std::env::var(FADE_ENV)
+        .ok()
+        .and_then(|value| value.trim().parse().ok())
+        .map_or(Duration::ZERO, Duration::from_millis)
+        .min(FADE_MAX)
 }
 
 impl App {
@@ -359,6 +382,13 @@ impl App {
             Vec::new()
         });
         let managed = config.managed_ids(&displays);
+        let fade = fade_from_env();
+        let fade_early = !fade.is_zero() && std::env::var(FADE_EARLY_ENV).is_ok_and(|v| v.trim() == "1");
+        if !fade.is_zero() {
+            tracing::info!(?fade, early = fade_early, "experiment: corrections fade on and off");
+        }
+        let mut corrector = Corrector::new(config.gamma.into());
+        corrector.set_fade(fade);
         Self {
             hwnd,
             instance_mutex: Some(instance),
@@ -369,7 +399,7 @@ impl App {
             display_power_notify: None,
             status: LinkStatus::Connecting,
             desktop: Win32Desktop::new(),
-            corrector: Corrector::new(config.gamma.into()),
+            corrector,
             displays,
             managed,
             controller: Controller::default(),
@@ -394,6 +424,7 @@ impl App {
             outage: Outage::default(),
             modals: Modals::default(),
             leaving: false,
+            leaning: fade_early.then(Vec::new),
             watch: Watch::default(),
             settings_due: None,
             settings_since: None,
@@ -513,6 +544,11 @@ impl App {
         // failed is retried until it is gone.
         if !checked_elsewhere {
             self.restore_ramps();
+        }
+        // A fade's own timer carries it on. Should that timer ever fail to come, this does, so no
+        // display is left part of the way.
+        if self.corrector.is_fading() {
+            self.fade_step();
         }
         self.update_tick();
         self.evaluate();
@@ -858,6 +894,7 @@ impl Handler for App {
                 self.read_settings();
             }
             Event::CloseCheck => self.close_check(),
+            Event::FadeStep => self.fade_step(),
             Event::LinkChanged => self.on_link_status(),
             Event::WorkDone => self.drain_work(),
             Event::AnotherInstance => {
