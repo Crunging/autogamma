@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use crate::state::Effect;
-use crate::{Hwnd, MonoTime, Observation, Pid, Stamped, SurfaceLuid, SwapChainKey};
+use crate::{Hwnd, MonoTime, Observation, Stamped, SurfaceLuid, SwapChainKey};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Subject {
@@ -30,15 +30,6 @@ impl Compactor {
 
     /// Whether to forward `s`, given what applying it to the state did.
     pub fn admit(&mut self, s: &Stamped, effect: Effect) -> bool {
-        match s.observation {
-            Observation::SwapChainDestroyed { key } => {
-                self.last_forwarded.remove(&Subject::Presents(key));
-            }
-            Observation::ProcessExited { pid } | Observation::ProcessStarted { pid, .. } => {
-                self.forget_pid(pid);
-            }
-            _ => {}
-        }
         let subject = subject_of(&s.observation);
         match (effect, subject) {
             (Effect::Ignored, _) => false,
@@ -65,10 +56,6 @@ impl Compactor {
     /// Bounds memory: forgets objects not forwarded for `max_age`.
     pub fn prune(&mut self, now: MonoTime, max_age: Duration) {
         self.last_forwarded.retain(|_, t| now.saturating_since(*t) <= max_age);
-    }
-
-    fn forget_pid(&mut self, pid: Pid) {
-        self.last_forwarded.retain(|s, _| !matches!(s, Subject::Presents(k) if k.pid == pid));
     }
 }
 
@@ -128,15 +115,5 @@ mod tests {
         assert!(!c.admit(&s, Effect::Ignored));
         let later = Stamped { time: at(1000), ..s };
         assert!(c.admit(&later, Effect::Refreshed));
-    }
-
-    #[test]
-    fn exit_forgets_presents() {
-        let mut c = Compactor::new();
-        let key = SwapChainKey::new(7, 1);
-        assert!(c.admit(&Stamped::new(T0, Observation::Presented { key }), Effect::Changed));
-        c.admit(&Stamped::new(T0, Observation::ProcessExited { pid: Pid(7) }), Effect::Changed);
-        assert!(c.last_forwarded.is_empty());
-        c.prune(T0, Duration::ZERO);
     }
 }

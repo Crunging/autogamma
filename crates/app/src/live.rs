@@ -47,8 +47,8 @@ impl Environment for LiveEnvironment<'_> {
     type Display = DisplayId;
 
     fn focus(&self) -> Focus<DisplayId> {
-        let Some(window) = foreground_window() else { return Focus::Nothing };
-        let Some(pid) = window_owner(window) else { return Focus::Nothing };
+        let Some(window) = foreground_window() else { return Focus::Transient };
+        let Some(pid) = window_owner(window) else { return Focus::Transient };
         self.desktop.front_window(window, pid);
         if self.desktop.is_transient(window, pid) {
             return Focus::Transient;

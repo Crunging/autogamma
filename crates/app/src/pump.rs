@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use autogamma_core::compact::Compactor;
 use autogamma_core::decode::{Decoded, Provider, RawEvent, VideoEvent, decode};
@@ -30,7 +30,6 @@ pub const SURFACE_MAX_AGE: Duration = Duration::from_secs(30);
 /// DWM has not mentioned for this long are dropped to bound memory. Clients prune exactly.
 const LINK_MAX_AGE: Duration = Duration::from_hours(12);
 const HEALTH_INTERVAL: Duration = Duration::from_secs(5);
-const PRUNE_INTERVAL: Duration = Duration::from_secs(10);
 /// The compactor forgets objects not forwarded for this long. Only memory depends on how soon after
 /// that it does: an object this old is forwarded again at its next event either way.
 const COMPACTOR_MAX_AGE: Duration = Duration::from_mins(1);
@@ -110,17 +109,13 @@ impl Hub {
         rx
     }
 
-    /// Prunes the compactor, and with `prune` the state, then sends every subscriber the health with
-    /// the losses in `stats`.
-    fn maintain(&self, now: MonoTime, prune: bool, stats: Health) {
+    /// Prunes the compactor and the state, then sends every subscriber the health with the losses in
+    /// `stats`.
+    fn maintain(&self, now: MonoTime, stats: Health) {
         let mut inner = self.lock();
         inner.compactor.prune(now, COMPACTOR_MAX_AGE);
-        if prune {
-            inner
-                .state
-                .prune(now, SURFACE_MAX_AGE, |link| now.saturating_since(link.last_seen) <= LINK_MAX_AGE);
-            inner.video.prune(now);
-        }
+        inner.state.prune(now, SURFACE_MAX_AGE, |link| now.saturating_since(link.last_seen) <= LINK_MAX_AGE);
+        inner.video.prune(now);
         inner.health.events_lost = stats.events_lost;
         inner.health.buffers_lost = stats.buffers_lost;
         let health = inner.health;
@@ -243,11 +238,9 @@ impl Drop for Pump {
     }
 }
 
-/// Wakes every [`HEALTH_INTERVAL`] to report health, and at once on a stop. Each wake prunes the
-/// compactor; one in two (every [`PRUNE_INTERVAL`]) prunes the state as well.
+/// Wakes every [`HEALTH_INTERVAL`] to prune and report health, and at once on a stop.
 fn maintenance_loop(hub: &Hub, session: &Session, stop: &(Mutex<bool>, Condvar)) {
     let (flag, wake) = stop;
-    let mut last_prune = Instant::now();
     let mut lost = (0u64, 0u64);
     let mut stopped = flag.lock().unwrap_or_else(PoisonError::into_inner);
     loop {
@@ -257,10 +250,6 @@ fn maintenance_loop(hub: &Hub, session: &Session, stop: &(Mutex<bool>, Condvar))
             .0;
         if *stopped {
             return;
-        }
-        let prune = last_prune.elapsed() >= PRUNE_INTERVAL;
-        if prune {
-            last_prune = Instant::now();
         }
         let stats = session.stats().unwrap_or_else(|e| {
             tracing::warn!("querying ETW session: {e}");
@@ -272,7 +261,7 @@ fn maintenance_loop(hub: &Hub, session: &Session, stop: &(Mutex<bool>, Condvar))
             lost = now_lost;
         }
         let health = Health { events_lost: lost.0, buffers_lost: lost.1, ..Health::default() };
-        hub.maintain(autogamma_etw::now(), prune, health);
+        hub.maintain(autogamma_etw::now(), health);
     }
 }
 
@@ -435,7 +424,7 @@ mod tests {
         drop(hub.subscribe());
         let _kept = hub.subscribe();
         hub.lock().ingest(Stamped::new(at(0), Observation::ProcessStarted { pid: Pid(1), parent: Pid(0) }));
-        hub.maintain(at(1), false, Health::default());
+        hub.maintain(at(1), Health::default());
         assert_eq!(hub.lock().subscribers.len(), 1);
     }
 }

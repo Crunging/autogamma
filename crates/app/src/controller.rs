@@ -383,7 +383,7 @@ mod tests {
             }
             match *self.focus.borrow() {
                 Some((owner, display)) => Focus::Window { owner, display },
-                None => Focus::Nothing,
+                None => Focus::Transient,
             }
         }
 
