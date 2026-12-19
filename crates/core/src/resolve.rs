@@ -199,9 +199,12 @@ pub fn resolve(
     let mut ranked: Vec<Verdict> = [dxgi.definitive, dwm, dxgi.tentative].into_iter().flatten().collect();
     if ranked.is_empty() {
         // Nothing at all about this window (a dialog without a swapchain of its own): take after the
-        // process's other windows. Step 1 found nothing in the tree, so every bound swapchain is elsewhere.
-        let elsewhere =
-            state.swapchains().filter(|s| s.key.pid == target.pid && s.desc.hwnd.is_some()).collect();
+        // process's other windows. Not after the window's own swapchains: those step 1 found in the
+        // tree were too small to speak for the window (a small video), and still are.
+        let elsewhere = state
+            .swapchains()
+            .filter(|s| s.key.pid == target.pid && s.desc.hwnd.is_some_and(|hwnd| !in_tree(hwnd)))
+            .collect();
         let fallback = pick_dxgi(elsewhere, MatchedBy::OtherWindow, None, &compositor, video, now, cfg);
         ranked = [fallback.definitive, fallback.tentative].into_iter().flatten().collect();
     }
@@ -981,6 +984,38 @@ mod tests {
         assert_eq!(v.mode, ScRgb);
         assert!(matches!(v.evidence, Evidence::Dxgi { matched_by: MatchedBy::OtherWindow, .. }), "{v}");
         assert!(v.to_string().contains("other-window"), "{v}");
+    }
+
+    #[test]
+    fn a_small_video_bound_to_the_window_is_not_taken_up_again_as_another_windows() {
+        // A 640x360 HDR video bound to the window, about a twentieth of it: too small to speak for the
+        // window, so it does not come back as what the app's other windows show. Nothing else is known
+        // about the window (once a swapchain is bound to it, its process's unbound ones are not
+        // candidates, the SDR page among them), and unknown counts as SDR.
+        for with_page in [false, true] {
+            let mut w = brave_window();
+            if with_page {
+                w.create(20, 1, B8G8R8A8, false, 0, T0).present(20, 1, at(1.0));
+            }
+            let desc = SwapChainDesc {
+                hwnd: Some(Hwnd(0x100)),
+                format: R10G10B10A2,
+                width: 640,
+                height: 360,
+                swap_effect: 4,
+                flags: SwapChainDesc::FULLSCREEN_VIDEO,
+            };
+            let key = SwapChainKey::new(10, 2);
+            w.at(T0, Observation::SwapChainCreated { key, desc, rundown: false });
+            w.color_space(10, 2, 12, T0).present(10, 2, at(1.0));
+            let v = w.resolve(0x100, 10, at(1.0));
+            assert_eq!(v.mode, Unknown, "with the page: {with_page}; {v}");
+            // Another window of the app still speaks for a window nothing is known about.
+            w.create(10, 3, FP16, false, 0x200, at(2.0)).present(10, 3, at(2.0));
+            let v = w.resolve(0x100, 10, at(2.0));
+            assert_eq!(v.mode, ScRgb, "with the page: {with_page}; {v}");
+            assert!(matches!(v.evidence, Evidence::Dxgi { matched_by: MatchedBy::OtherWindow, .. }), "{v}");
+        }
     }
 
     #[test]

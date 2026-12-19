@@ -206,19 +206,16 @@ impl App {
     }
 
     /// Re-reads the displays and, if they changed (or `force`, after a settings change), recomputes which
-    /// ones are managed.
+    /// ones are managed. A recount `force` asks for waits for a read that succeeds (see [`Recount`]).
     pub(super) fn refresh_displays(&mut self, force: bool) {
-        match active_displays() {
-            Ok(fresh) => self.adopt_displays(fresh, force),
-            Err(e) => tracing::warn!("enumerating displays: {e}"),
+        let fresh = active_displays().inspect_err(|e| tracing::warn!("enumerating displays: {e}")).ok();
+        if let Some(fresh) = self.recount.scanned(&self.displays, fresh, force) {
+            self.adopt_displays(fresh);
         }
     }
 
-    /// Switches to the displays as just read if they changed (or `force`).
-    fn adopt_displays(&mut self, fresh: Vec<Display>, force: bool) {
-        if !force && fresh == self.displays {
-            return;
-        }
+    /// Switches to the displays as just read, and recomputes which ones are managed.
+    fn adopt_displays(&mut self, fresh: Vec<Display>) {
         let managed = self.config.managed_ids(&fresh);
         tracing::info!(?managed, "displays changed");
         // Displays leaving management (HDR switched off, excluded) go back to identity: a PQ-domain
@@ -398,6 +395,30 @@ impl App {
     }
 }
 
+/// Whether which displays are managed has to be worked out again whatever the next display scan finds.
+/// A settings change asks for it (an exclusion added or removed), and it stays owed until a scan
+/// succeeds: a scan that fails is no reason to keep correcting a display just excluded, or to leave
+/// one no longer excluded alone, and the scans after it find the same displays as before.
+#[derive(Debug, Default)]
+pub(super) struct Recount {
+    owed: bool,
+}
+
+impl Recount {
+    /// The displays to switch to after a scan that found `fresh` (`None`: it failed) where `known`
+    /// were: `Some` if they changed or a recount is owed. `force` owes one.
+    fn scanned(
+        &mut self,
+        known: &[Display],
+        fresh: Option<Vec<Display>>,
+        force: bool,
+    ) -> Option<Vec<Display>> {
+        self.owed |= force;
+        let fresh = fresh?;
+        (std::mem::take(&mut self.owed) || fresh != known).then_some(fresh)
+    }
+}
+
 /// Whether `fresh` is `known` but for SDR white levels (or no different at all): the same displays
 /// in the same places and modes.
 fn white_levels_apart(known: &[Display], fresh: &[Display]) -> bool {
@@ -441,6 +462,25 @@ mod tests {
         assert!(!white_levels_apart(&known, &hdr_off));
         assert!(!white_levels_apart(&known, &known[..1]), "a display gone");
         assert!(!white_levels_apart(&known, &[known[1].clone(), known[0].clone()]), "another order");
+    }
+
+    #[test]
+    fn a_settings_change_is_recounted_by_the_first_scan_that_succeeds() {
+        // An exclusion is added, and the scan it asks for fails. The displays have not changed, so
+        // only what is owed can make a later scan recount.
+        let known = vec![display("A", true)];
+        let mut recount = Recount::default();
+        assert_eq!(recount.scanned(&known, None, true), None, "the scan the settings change asked for");
+        assert_eq!(recount.scanned(&known, None, false), None, "and another that fails");
+        assert_eq!(recount.scanned(&known, Some(known.clone()), false), Some(known.clone()));
+        for _ in 0..3 {
+            assert_eq!(recount.scanned(&known, Some(known.clone()), false), None, "once");
+        }
+        // A forced scan that succeeds recounts there and then, and any change is recounted anyway.
+        assert_eq!(recount.scanned(&known, Some(known.clone()), true), Some(known.clone()));
+        assert_eq!(recount.scanned(&known, Some(known.clone()), false), None);
+        let hdr_off = vec![display("A", false)];
+        assert_eq!(recount.scanned(&known, Some(hdr_off.clone()), false), Some(hdr_off));
     }
 
     #[test]
