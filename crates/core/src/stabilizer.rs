@@ -157,57 +157,35 @@ mod tests {
     }
 
     #[test]
-    fn starting_native_hdr_applies_sooner_than_leaving_it() {
-        let mut s = new();
-        s.update(2, Sdr, T0);
-        s.update(2, Sdr, at(1.0));
-        assert_eq!(s.update(2, Hdr10, at(2.0)), None);
-        assert_eq!(s.deadline(), Some(at(2.5)));
-        assert_eq!(s.update(2, Hdr10, at(2.5)), Some((2, Hdr10)));
-        assert_eq!(s.update(2, Sdr, at(3.0)), None);
-        assert_eq!(s.deadline(), Some(at(5.0)));
-        assert_eq!(s.update(2, Sdr, at(4.9)), None);
-        assert_eq!(s.update(2, Sdr, at(5.0)), Some((2, Sdr)));
+    fn starting_native_or_browser_hdr_applies_sooner_than_leaving_it() {
+        for hdr in [Hdr10, BrowserHdr] {
+            let mut s = new();
+            s.update(2, Sdr, T0);
+            s.update(2, Sdr, at(1.0));
+            assert_eq!(s.update(2, hdr, at(2.0)), None);
+            assert_eq!(s.deadline(), Some(at(2.5)), "{hdr}");
+            assert_eq!(s.update(2, hdr, at(2.5)), Some((2, hdr)));
+            assert_eq!(s.update(2, Sdr, at(3.0)), None);
+            assert_eq!(s.deadline(), Some(at(5.0)), "{hdr}");
+            assert_eq!(s.update(2, Sdr, at(4.9)), None);
+            assert_eq!(s.update(2, Sdr, at(5.0)), Some((2, Sdr)));
+        }
     }
 
     #[test]
-    fn a_shorter_hdr_blip_is_ignored() {
-        let mut s = new();
-        s.update(2, Sdr, T0);
-        s.update(2, Sdr, at(1.0));
-        assert_eq!(s.update(2, Hdr10, at(2.0)), None);
-        assert_eq!(s.update(2, Hdr10, at(2.4)), None);
-        assert_eq!(s.update(2, Sdr, at(2.45)), None);
-        assert_eq!(s.update(2, Sdr, at(5.0)), None);
-        assert_eq!(s.stable(), Some((2, Sdr)));
-    }
-
-    #[test]
-    fn a_page_turning_browser_hdr_applies_sooner_than_leaving_it() {
-        let mut s = new();
-        s.update(2, Sdr, T0);
-        s.update(2, Sdr, at(1.0));
-        assert_eq!(s.update(2, BrowserHdr, at(2.0)), None);
-        assert_eq!(s.deadline(), Some(at(2.5)));
-        assert_eq!(s.update(2, BrowserHdr, at(2.5)), Some((2, BrowserHdr)));
-        assert_eq!(s.update(2, Sdr, at(3.0)), None);
-        assert_eq!(s.deadline(), Some(at(5.0)));
-        assert_eq!(s.update(2, Sdr, at(4.9)), None);
-        assert_eq!(s.update(2, Sdr, at(5.0)), Some((2, Sdr)));
-    }
-
-    #[test]
-    fn a_shorter_browser_hdr_blip_is_ignored() {
-        let mut s = new();
-        s.update(2, Sdr, T0);
-        s.update(2, Sdr, at(1.0));
-        assert_eq!(s.update(2, BrowserHdr, at(2.0)), None);
-        assert_eq!(s.deadline(), Some(at(2.5)));
-        assert_eq!(s.update(2, BrowserHdr, at(2.4)), None);
-        assert_eq!(s.update(2, Sdr, at(2.45)), None);
-        assert_eq!(s.deadline(), None);
-        assert_eq!(s.update(2, Sdr, at(5.0)), None);
-        assert_eq!(s.stable(), Some((2, Sdr)));
+    fn a_shorter_native_or_browser_hdr_blip_is_ignored() {
+        for hdr in [Hdr10, BrowserHdr] {
+            let mut s = new();
+            s.update(2, Sdr, T0);
+            s.update(2, Sdr, at(1.0));
+            assert_eq!(s.update(2, hdr, at(2.0)), None);
+            assert_eq!(s.deadline(), Some(at(2.5)), "{hdr}");
+            assert_eq!(s.update(2, hdr, at(2.4)), None);
+            assert_eq!(s.update(2, Sdr, at(2.45)), None);
+            assert_eq!(s.deadline(), None, "{hdr}");
+            assert_eq!(s.update(2, Sdr, at(5.0)), None);
+            assert_eq!(s.stable(), Some((2, Sdr)), "{hdr}");
+        }
     }
 
     #[test]
