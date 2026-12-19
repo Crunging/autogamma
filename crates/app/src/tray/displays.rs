@@ -32,6 +32,7 @@ impl App {
             self.snapshots = replica.snapshots();
             self.controller.state_replaced();
         }
+        self.desktop.follow_replica(&replica);
         let env = LiveEnvironment { desktop: &self.desktop, displays: &self.displays };
         let assessments = self.controller.tick(
             &env,
