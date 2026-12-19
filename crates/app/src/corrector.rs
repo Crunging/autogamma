@@ -202,7 +202,7 @@ impl<D: RampDevice> Corrector<D> {
         if last {
             return false;
         }
-        if let Err(error) = self.gamma.pass(&fade.display, &ramp) {
+        if let Err(error) = self.gamma.pass(&fade.display, &ramp, &whole) {
             tracing::debug!(display = %fade.display.id, %error, "a fade step failed");
             return false;
         }
@@ -753,6 +753,60 @@ mod tests {
         b.corrector.verify_and_restore(|_| false);
         assert!(b.shown().is_identity());
         assert!(!b.corrector.owes_identity());
+    }
+
+    #[test]
+    fn a_fade_cut_short_by_dropped_writes_is_still_taken_off() {
+        // The display takes the first half of the fade and then drops writes for a moment: the
+        // steps after, and the identity the fade ends with once it finds its steps do not show.
+        let ms = Duration::from_millis;
+        let mut b = bench(super::FADE);
+        b.corrector.apply(&b.screen, Correction::On).unwrap();
+        b.corrector.fade_to(&b.screen, Correction::Off, b.t0).unwrap();
+        for at in (10..=200).step_by(10) {
+            assert!(!b.step(ms(at)));
+        }
+        b.ramps.0.borrow_mut().ignore_writes = true;
+        for at in (210..=250).step_by(10) {
+            let _ = b.corrector.step(b.t0 + ms(at));
+        }
+        b.ramps.0.borrow_mut().ignore_writes = false;
+        assert!(!b.corrector.is_fading());
+        assert!(b.depth() > full_depth() / 3, "about half the correction is left on the display");
+        assert!(b.corrector.is_releasing(&b.screen.id), "and it is known to be a correction of ours");
+        // The guard takes it off once the display takes writes.
+        b.corrector.verify_and_restore(|_| false);
+        assert!(b.shown().is_identity());
+        assert!(!b.corrector.owes_identity());
+    }
+
+    #[test]
+    fn no_run_of_dropped_writes_leaves_a_fade_part_of_the_way() {
+        // A fade off loses its display after any step, for any length of time, while the guard
+        // checks ten times a second.
+        let ms = Duration::from_millis;
+        let mut worst = 0;
+        for last_shown in (10..400).step_by(30) {
+            for dropped in [10, 50, 100, 400] {
+                let mut b = bench(super::FADE);
+                b.corrector.apply(&b.screen, Correction::On).unwrap();
+                b.corrector.fade_to(&b.screen, Correction::Off, b.t0).unwrap();
+                for at in (10..=1000).step_by(10) {
+                    b.ramps.0.borrow_mut().ignore_writes = at > last_shown && at <= last_shown + dropped;
+                    if b.corrector.is_fading() {
+                        let _ = b.corrector.step(b.t0 + ms(at));
+                    }
+                    if at % 100 == 0 {
+                        b.corrector.verify_and_restore(|_| false);
+                    }
+                }
+                worst = worst.max(b.depth());
+                assert!(!b.corrector.owes_identity(), "{last_shown} ms, {dropped} ms");
+            }
+        }
+        // Less than one step of a 10-bit ramp, under 2% of this correction: what is too faint to
+        // tell from identity as a driver rounds it.
+        assert!(worst < 64, "{worst} of {}", full_depth());
     }
 
     #[test]
