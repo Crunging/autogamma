@@ -22,6 +22,11 @@ pub(super) const SILENCE_LIMIT: Duration = Duration::from_secs(20);
 /// did not run in between, so it could not have heard the service either: the PC slept (on Windows
 /// `Instant` counts the time asleep), or Windows suspended the tray.
 const CHECK_GAP: Duration = Duration::from_secs(5);
+/// How soon to try again when the service has no pipe yet because it is starting: it opens the pipe
+/// once its ETW session runs, a second or few after it starts.
+const RETRY_STARTING: Duration = Duration::from_millis(200);
+/// How soon to try again when the service is stopped, not installed, or cannot be asked.
+const RETRY_NOT_RUNNING: Duration = Duration::from_secs(2);
 
 /// Where the connection stands, for the icon, tooltip and menu.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -149,13 +154,9 @@ fn run(shared: &Shared, notify: Notify) {
                 notify.post(notify.state_changed);
             }
             Err(LinkError::NotRunning) => {
-                let status = match service_availability() {
-                    Ok(ServiceAvailability::NotInstalled) => LinkStatus::NotInstalled,
-                    Ok(ServiceAvailability::Starting) => LinkStatus::Connecting,
-                    _ => LinkStatus::NotRunning,
-                };
+                let (status, retry) = not_running(service_availability().ok());
                 set_status(shared, notify, status);
-                std::thread::sleep(Duration::from_secs(2));
+                std::thread::sleep(retry);
                 continue;
             }
             Err(e) => {
@@ -165,6 +166,16 @@ fn run(shared: &Shared, notify: Notify) {
         }
         std::thread::sleep(backoff);
         backoff = (backoff * 2).min(Duration::from_secs(10));
+    }
+}
+
+/// What to show, and how soon to try again, when the service has no pipe open and the service
+/// manager says it is `availability` (`None`: it could not be asked).
+fn not_running(availability: Option<ServiceAvailability>) -> (LinkStatus, Duration) {
+    match availability {
+        Some(ServiceAvailability::Starting) => (LinkStatus::Connecting, RETRY_STARTING),
+        Some(ServiceAvailability::NotInstalled) => (LinkStatus::NotInstalled, RETRY_NOT_RUNNING),
+        _ => (LinkStatus::NotRunning, RETRY_NOT_RUNNING),
     }
 }
 
@@ -218,6 +229,24 @@ mod tests {
         assert_eq!(silent_at(&shared, start, 61..=80), NEVER);
         // Each time silence is reported, the count starts over.
         assert_eq!(silent_at(&shared, start, 81..=110), [81, 102]);
+    }
+
+    #[test]
+    fn a_starting_service_is_tried_again_soon() {
+        assert_eq!(
+            not_running(Some(ServiceAvailability::Starting)),
+            (LinkStatus::Connecting, Duration::from_millis(200))
+        );
+        let slow = Duration::from_secs(2);
+        assert_eq!(not_running(Some(ServiceAvailability::NotInstalled)), (LinkStatus::NotInstalled, slow));
+        for availability in [
+            Some(ServiceAvailability::Stopped),
+            Some(ServiceAvailability::Stopping),
+            Some(ServiceAvailability::Running),
+            None,
+        ] {
+            assert_eq!(not_running(availability), (LinkStatus::NotRunning, slow), "{availability:?}");
+        }
     }
 
     #[test]
