@@ -320,55 +320,27 @@ events
 271145 present 4
 272178 present 4
 273178 present 4
-# Decode lines added by hand: the capture predates decode reporting. The SDR video's 8-bit (NV12)
-# decoding as the service reports it, as if it went on behind the New Tab page (the capture cannot
-# say). 8-bit video must leave the page wide color either way.
-274000 decode 8-bit
 274178 present 4
-274500 decode 8-bit
-275000 decode 8-bit
 275178 present 4
 275376 present 1
-275500 decode 8-bit
 275959 destroy 4
 275977 present 2
-276000 decode 8-bit
 276222 create 4 10 3440x1438 flags=0x0 complete
 276222 color-space 4 1
 276223 present 4
-276500 decode 8-bit
-277000 decode 8-bit
-277500 decode 8-bit
 277563 present 4
-278000 decode 8-bit
-278500 decode 8-bit
 278643 present 4
-279000 decode 8-bit
-279500 decode 8-bit
 279730 present 4
-280000 decode 8-bit
-280500 decode 8-bit
-281000 decode 8-bit
 281066 present 4
-281500 decode 8-bit
-282000 decode 8-bit
 282153 present 4
-282500 decode 8-bit
-283000 decode 8-bit
 283238 present 4
-283500 decode 8-bit
-284000 decode 8-bit
 284325 present 4
-284500 decode 8-bit
 284556 create 3 87 3440x1438 flags=0x0 complete
 284556 color-space 3 0
 284556 present 3
 284558 destroy 4
 284776 present 2
 284777 present 1
-285000 decode 8-bit
-285500 decode 8-bit
-286000 decode 8-bit
 286034 present 3
 287038 present 3
 288038 present 3

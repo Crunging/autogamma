@@ -100,8 +100,9 @@ NVIDIA and AMD both apply them to the final PQ signal, which is what Gloam's cor
   app (every swapchain, the possibly-HDR video its processes decode, and the verdict), live. No administrator
   rights needed. `--record` also saves
   the service's whole stream after the greeting to `FILE` (overwriting it), for replaying a session
-  later. `--exe` only filters what is printed, so a recording holds every app's swapchains, windows
-  and process ids: don't post one publicly.
+  later. A recording opens only in builds that speak the protocol it was made with: one made by
+  0.3.0 or earlier does not open in later builds. `--exe` only filters what is printed, so a recording
+  holds every app's swapchains, windows and process ids: don't post one publicly.
 
 ## Building
 

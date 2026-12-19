@@ -16,22 +16,22 @@
 //! T destroy ID
 //! T surface ID FMT CS         a DWM surface the window flipped from
 //! T flip ID                   DWM consumed that surface for the window
-//! T decode possible-hdr|8-bit the GPU process decoded video of that depth (the service's report)
+//! T decode possible-hdr       the GPU process decoded a frame that may be HDR (the service's report)
 //! events                      ends the snapshot the capture started with: the recorded stream follows
 //! ```
 //!
 //! The expected timelines are the stable modes the tray would have acted on and when they took effect, in
 //! seconds into the capture. Replaying each full capture gave the same modes, within one 100 ms tick (a
-//! fixture keeps fewer presents to step on). The two Brave captures predate decode reporting, so the
-//! decode lines in them were added by hand, as each fixture's comment says; with none, an FP16 page is
-//! wide color. The Steam capture's decode lines are the service's own.
+//! fixture keeps fewer presents to step on). The Brave video capture predates decode reporting, so its
+//! decode lines were added by hand, as its comment says; with none, an FP16 page is wide color. The
+//! other two sessions play only 8-bit video, which the service does not report.
 
 use std::time::Duration;
 
 use autogamma_core::PresentationMode::{self, BrowserHdr, Hdr10, Sdr, WideColor};
 use autogamma_core::resolve::{Desktop, Target, resolve};
 use autogamma_core::stabilizer::Stabilizer;
-use autogamma_core::video::{VideoActivity, VideoDecoded, VideoDepth};
+use autogamma_core::video::{VideoActivity, VideoDecoded};
 use autogamma_core::{
     ColorSpace, Format, Hwnd, MonoTime, Observation, Pid, PresentationState, Stamped, SurfaceLuid,
     SwapChainDesc, SwapChainKey,
@@ -124,13 +124,9 @@ fn parse(text: &str) -> Fixture {
                 let time = MonoTime::from_ticks(ticks.expect("time within a day of the capture"));
                 let key = || SwapChainKey::new(GPU.0, num(args[0]));
                 if *op == "decode" {
-                    let depth = match args {
-                        ["possible-hdr"] => VideoDepth::PossiblyHdr,
-                        ["8-bit"] => VideoDepth::EightBit,
-                        _ => panic!("unknown fixture line: {line}"),
-                    };
+                    assert_eq!(args, ["possible-hdr"], "unknown fixture line: {line}");
                     assert!(in_events, "decoding is only reported live: {line}");
-                    fixture.events.push(Item::Decoded(VideoDecoded { time, pid: GPU, depth }));
+                    fixture.events.push(Item::Decoded(VideoDecoded { time, pid: GPU }));
                     continue;
                 }
                 let observation = match (*op, args.len()) {
@@ -138,14 +134,8 @@ fn parse(text: &str) -> Fixture {
                         let (width, height) = size(args[2]);
                         let flags =
                             u32::from_str_radix(args[3].trim_start_matches("flags=0x"), 16).expect("flags");
-                        let desc = SwapChainDesc {
-                            hwnd: None,
-                            format: Format(num(args[1])),
-                            width,
-                            height,
-                            swap_effect: 0,
-                            flags,
-                        };
+                        let desc =
+                            SwapChainDesc { hwnd: None, format: Format(num(args[1])), width, height, flags };
                         Observation::SwapChainCreated { key: key(), desc, rundown: args[4] == "pre-session" }
                     }
                     ("color-space", 2) => {

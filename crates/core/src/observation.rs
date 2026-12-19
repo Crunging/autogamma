@@ -12,14 +12,12 @@ pub struct SwapChainDesc {
     pub format: Format,
     pub width: u32,
     pub height: u32,
-    pub swap_effect: u32,
     pub flags: u32,
 }
 
 impl SwapChainDesc {
     /// A swapchain we only know by pointer (first seen through `SetColorSpace1` or `Present`).
-    pub const UNKNOWN: Self =
-        Self { hwnd: None, format: Format::UNKNOWN, width: 0, height: 0, swap_effect: 0, flags: 0 };
+    pub const UNKNOWN: Self = Self { hwnd: None, format: Format::UNKNOWN, width: 0, height: 0, flags: 0 };
 
     /// `DXGI_SWAP_CHAIN_FLAG_FULLSCREEN_VIDEO`, which Chromium and Firefox set on every video swapchain.
     pub const FULLSCREEN_VIDEO: u32 = 0x100;
@@ -69,7 +67,6 @@ pub enum Observation {
     },
     ProcessStarted {
         pid: Pid,
-        parent: Pid,
     },
     ProcessExited {
         pid: Pid,

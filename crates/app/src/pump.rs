@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use autogamma_core::compact::Compactor;
 use autogamma_core::decode::{Decoded, Provider, RawEvent, VideoEvent, decode};
-use autogamma_core::protocol::{Health, ServerMessage};
+use autogamma_core::protocol::ServerMessage;
 use autogamma_core::video::VideoDecoders;
 use autogamma_core::{MonoTime, Observation, PresentationState, Stamped};
 use autogamma_etw::{Consumer, EtwError, EventRecord, Session};
@@ -46,7 +46,6 @@ struct HubInner {
     compactor: Compactor,
     video: VideoDecoders,
     subscribers: Vec<SyncSender<ServerMessage>>,
-    health: Health,
     /// `(provider, id, version)` layouts that failed to decode, each logged once.
     bad_layouts: HashSet<(Provider, u16, u8)>,
 }
@@ -59,7 +58,6 @@ impl Default for Hub {
                 compactor: Compactor::new(),
                 video: VideoDecoders::new(),
                 subscribers: Vec::new(),
-                health: Health::default(),
                 bad_layouts: HashSet::new(),
             }),
         }
@@ -82,13 +80,11 @@ impl Hub {
     fn on_raw(&self, raw: &RawEvent<'_>, time: MonoTime) {
         let decoded = decode(raw);
         let mut inner = self.lock();
-        inner.health.events += 1;
         match decoded {
             Ok(Some(Decoded::Observation(observation))) => inner.ingest(Stamped::new(time, observation)),
             Ok(Some(Decoded::Video(event))) => inner.ingest_video(event, time),
             Ok(None) => {}
             Err(e) => {
-                inner.health.decode_errors += 1;
                 if inner.bad_layouts.insert((raw.provider, raw.id, raw.version)) {
                     tracing::warn!("{e}");
                 }
@@ -102,24 +98,19 @@ impl Hub {
     pub fn subscribe(&self) -> Receiver<ServerMessage> {
         let (tx, rx) = sync_channel(SUBSCRIBER_BACKLOG);
         let mut inner = self.lock();
-        // The channel is empty, so these cannot fail.
+        // The channel is empty, so this cannot fail.
         let _ = tx.try_send(ServerMessage::Snapshot(Box::new(inner.state.clone())));
-        let _ = tx.try_send(ServerMessage::Health(inner.health));
         inner.subscribers.push(tx);
         rx
     }
 
-    /// Prunes the compactor and the state, then sends every subscriber the health with the losses in
-    /// `stats`.
-    fn maintain(&self, now: MonoTime, stats: Health) {
+    /// Prunes the compactor and the state, then tells every subscriber the service is alive.
+    fn maintain(&self, now: MonoTime) {
         let mut inner = self.lock();
         inner.compactor.prune(now, COMPACTOR_MAX_AGE);
         inner.state.prune(now, SURFACE_MAX_AGE, |link| now.saturating_since(link.last_seen) <= LINK_MAX_AGE);
         inner.video.prune(now);
-        inner.health.events_lost = stats.events_lost;
-        inner.health.buffers_lost = stats.buffers_lost;
-        let health = inner.health;
-        inner.broadcast(&ServerMessage::Health(health));
+        inner.broadcast(&ServerMessage::Health);
     }
 }
 
@@ -132,14 +123,12 @@ impl HubInner {
         }
         let effect = self.state.apply(&stamped);
         if self.compactor.admit(&stamped, effect) {
-            self.health.forwarded += 1;
             self.broadcast(&ServerMessage::Event(stamped));
         }
     }
 
     fn ingest_video(&mut self, event: VideoEvent, time: MonoTime) {
         if let Some(report) = self.video.apply(event, time) {
-            self.health.forwarded += 1;
             self.broadcast(&ServerMessage::Video(report));
         }
     }
@@ -238,7 +227,7 @@ impl Drop for Pump {
     }
 }
 
-/// Wakes every [`HEALTH_INTERVAL`] to prune and report health, and at once on a stop.
+/// Wakes every [`HEALTH_INTERVAL`] to prune, log lost events and send health, and at once on a stop.
 fn maintenance_loop(hub: &Hub, session: &Session, stop: &(Mutex<bool>, Condvar)) {
     let (flag, wake) = stop;
     let mut lost = (0u64, 0u64);
@@ -260,15 +249,14 @@ fn maintenance_loop(hub: &Hub, session: &Session, stop: &(Mutex<bool>, Condvar))
             tracing::warn!(events_lost = now_lost.0, buffers_lost = now_lost.1, "ETW is dropping events");
             lost = now_lost;
         }
-        let health = Health { events_lost: lost.0, buffers_lost: lost.1, ..Health::default() };
-        hub.maintain(autogamma_etw::now(), health);
+        hub.maintain(autogamma_etw::now());
     }
 }
 
 #[cfg(test)]
 mod tests {
     use autogamma_core::decode::{OPCODE_START, OPCODE_STOP, PointerSize, d3d11, dwm};
-    use autogamma_core::video::{VideoDecoded, VideoDepth};
+    use autogamma_core::video::VideoDecoded;
     use autogamma_core::{Format, Hwnd, Pid, SurfaceLuid, SwapChainDesc, SwapChainKey};
 
     use super::*;
@@ -291,7 +279,6 @@ mod tests {
         let rx = hub.subscribe();
         let ServerMessage::Snapshot(snapshot) = rx.try_recv().unwrap() else { panic!("snapshot first") };
         assert!(snapshot.swapchain(key).is_some());
-        assert!(matches!(rx.try_recv().unwrap(), ServerMessage::Health(_)));
 
         // Presents every 16 ms for 2.5 s: only the first and one per heartbeat get through.
         for i in 0..=156 {
@@ -299,11 +286,10 @@ mod tests {
         }
         let forwarded = rx.try_iter().count();
         assert_eq!(forwarded, 3, "first present, then 1 s heartbeats");
-        assert_eq!(hub.lock().health.forwarded, 4);
     }
 
     #[test]
-    fn dwm_events_in_an_unverified_layout_are_counted_and_logged_once_per_version() {
+    fn dwm_events_in_an_unverified_layout_are_logged_once_per_version() {
         let hub = Hub::default();
         let mut flip = [0u8; 44];
         flip[..8].copy_from_slice(&0x30596u64.to_le_bytes());
@@ -323,7 +309,6 @@ mod tests {
             hub.on_raw(&event(version), at(0));
         }
         let inner = hub.lock();
-        assert_eq!((inner.health.events, inner.health.decode_errors), (5, 4));
         let logged: HashSet<_> = [1, 2].map(|v| (Provider::DwmCore, dwm::WINDOWED_FLIP_CONSUMED, v)).into();
         assert_eq!(inner.bad_layouts, logged);
         assert!(
@@ -403,15 +388,13 @@ mod tests {
         play(&hub, 104, 0); // P010
         let sent = reports(&rx);
         assert_eq!(sent.len(), 3, "{sent:?}");
-        assert!(sent.iter().all(|r| r.pid == Pid(20) && r.depth == VideoDepth::PossiblyHdr), "{sent:?}");
-        assert_eq!(hub.lock().health.forwarded, 3);
+        assert!(sent.iter().all(|r| r.pid == Pid(20)), "{sent:?}");
         assert_eq!(hub.lock().video.decoder_count(), 1);
 
         // The process exits; a new one under its ID decodes NV12 with a decoder at the same address.
         hub.lock().ingest(Stamped::new(at(5_000), Observation::ProcessExited { pid: Pid(20) }));
         assert_eq!(hub.lock().video.decoder_count(), 0);
-        hub.lock()
-            .ingest(Stamped::new(at(6_000), Observation::ProcessStarted { pid: Pid(20), parent: Pid(1) }));
+        hub.lock().ingest(Stamped::new(at(6_000), Observation::ProcessStarted { pid: Pid(20) }));
         play(&hub, 103, 6_000); // NV12
         let sent = reports(&rx);
         assert!(sent.is_empty(), "{sent:?}");
@@ -423,8 +406,8 @@ mod tests {
         let hub = Hub::default();
         drop(hub.subscribe());
         let _kept = hub.subscribe();
-        hub.lock().ingest(Stamped::new(at(0), Observation::ProcessStarted { pid: Pid(1), parent: Pid(0) }));
-        hub.maintain(at(1), Health::default());
+        hub.lock().ingest(Stamped::new(at(0), Observation::ProcessStarted { pid: Pid(1) }));
+        hub.maintain(at(1));
         assert_eq!(hub.lock().subscribers.len(), 1);
     }
 }
