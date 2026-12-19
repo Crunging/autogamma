@@ -6,16 +6,16 @@ use std::path::Path;
 
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
 use windows::Win32::System::Registry::{
-    HKEY_LOCAL_MACHINE, REG_DWORD, REG_SZ, REG_VALUE_TYPE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegDeleteKeyW,
-    RegGetValueW, RegSetKeyValueW,
+    HKEY, HKEY_LOCAL_MACHINE, REG_DWORD, REG_SZ, REG_VALUE_TYPE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
+    RegDeleteKeyW, RegGetValueW, RegSetKeyValueW,
 };
-use windows::core::{HSTRING, PCWSTR, w};
+use windows::core::HSTRING;
 
 use crate::win::{from_wide, wide};
 
 /// Where Windows looks for the apps installed for every user. One key, so installing again never
 /// lists autogamma twice.
-const KEY: PCWSTR = w!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\autogamma");
+const KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\autogamma";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Value {
@@ -64,8 +64,19 @@ pub(super) fn sync(store: &mut impl Store, values: &[(&str, Value)]) -> io::Resu
     Ok(())
 }
 
-/// The entry in the registry. Changing it needs administrator rights.
-pub(super) struct Registry;
+/// The entry in the registry.
+pub(super) struct Registry {
+    root: HKEY,
+    key: HSTRING,
+}
+
+impl Registry {
+    /// autogamma's entry among the apps installed for every user. Changing it needs administrator
+    /// rights.
+    pub(super) fn installed_apps() -> Self {
+        Self { root: HKEY_LOCAL_MACHINE, key: HSTRING::from(KEY) }
+    }
+}
 
 impl Store for Registry {
     fn get(&self, name: &str) -> Option<Value> {
@@ -78,8 +89,8 @@ impl Store for Registry {
         // comes back NUL-terminated.
         let status = unsafe {
             RegGetValueW(
-                HKEY_LOCAL_MACHINE,
-                KEY,
+                self.root,
+                &self.key,
                 &name,
                 RRF_RT_REG_SZ | RRF_RT_REG_DWORD,
                 Some(&raw mut kind),
@@ -104,8 +115,8 @@ impl Store for Registry {
         // created if it does not exist yet.
         let status = unsafe {
             RegSetKeyValueW(
-                HKEY_LOCAL_MACHINE,
-                KEY,
+                self.root,
+                &self.key,
                 &HSTRING::from(name),
                 kind.0,
                 Some(data.as_ptr().cast()),
@@ -117,7 +128,7 @@ impl Store for Registry {
 
     fn remove(&mut self) -> io::Result<()> {
         // SAFETY: a valid key name. The key has values but no subkeys, which this deletes with it.
-        let status = unsafe { RegDeleteKeyW(HKEY_LOCAL_MACHINE, KEY) };
+        let status = unsafe { RegDeleteKeyW(self.root, &self.key) };
         if status == ERROR_FILE_NOT_FOUND { Ok(()) } else { status.ok().map_err(io::Error::from) }
     }
 }
@@ -150,9 +161,49 @@ impl Store for Fake {
 
 #[cfg(test)]
 mod tests {
+    use windows::Win32::System::Registry::HKEY_CURRENT_USER;
+
     use super::*;
 
     const DIR: &str = r"C:\Program Files\autogamma";
+
+    /// A key of this user's own that is gone again when the test ends, to put the registry calls
+    /// themselves through. The real entry is machine-wide and takes administrator rights.
+    struct Scratch(Registry);
+
+    impl Scratch {
+        fn new() -> Self {
+            let key = format!(r"Software\autogamma-test-{}", std::process::id());
+            Self(Registry { root: HKEY_CURRENT_USER, key: HSTRING::from(key) })
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = self.0.remove();
+        }
+    }
+
+    #[test]
+    fn the_registry_holds_what_is_written_and_nothing_once_the_entry_is_removed() {
+        let mut entry = Scratch::new();
+        entry.0.remove().expect("having no entry is no error");
+        assert_eq!(entry.0.get("DisplayName"), None);
+
+        let values = values(Path::new(DIR), "1.2.3", 3 * 1024 * 1024);
+        sync(&mut entry.0, &values).unwrap();
+        for (name, value) in &values {
+            assert_eq!(entry.0.get(name).as_ref(), Some(value), "{name}");
+        }
+        // A newer version changes what differs and leaves the rest readable.
+        sync(&mut entry.0, &super::values(Path::new(DIR), "1.3.0", 3 * 1024 * 1024)).unwrap();
+        assert_eq!(entry.0.get("DisplayVersion"), Some(Value::Text("1.3.0".into())));
+        assert_eq!(entry.0.get("NoModify"), Some(Value::Number(1)));
+
+        entry.0.remove().unwrap();
+        assert_eq!(entry.0.get("DisplayName"), None);
+        assert_eq!(entry.0.get("NoModify"), None);
+    }
 
     fn text(fake: &Fake, name: &str) -> String {
         match fake.values.get(name) {

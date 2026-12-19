@@ -314,10 +314,16 @@ impl ServiceSteps for Scm {
 /// version that runs with the rights to, so an installation that a version without an entry installed
 /// or updated gets one too. Needs elevation.
 pub fn list_in_installed_apps() -> anyhow::Result<()> {
+    // Only the installed copy speaks for the installation. A service registered from anywhere else (a
+    // build being tried out) would list files that are not its own, under its own version.
+    if !running_installed() {
+        return Ok(());
+    }
     let dir = install_dir()?;
     let size =
         BINARIES.iter().filter_map(|name| std::fs::metadata(dir.join(name)).ok()).map(|m| m.len()).sum();
-    installed_apps::sync(&mut installed_apps::Registry, &installed_apps::values(&dir, crate::VERSION, size))
+    let mut entry = installed_apps::Registry::installed_apps();
+    installed_apps::sync(&mut entry, &installed_apps::values(&dir, crate::VERSION, size))
         .context("listing autogamma in Installed apps")
 }
 
@@ -338,7 +344,7 @@ pub fn uninstall() -> anyhow::Result<()> {
         Err(windows_service::Error::Winapi(e)) if e.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST) => {}
         Err(e) => return Err(e.into()),
     }
-    remove_installation(&install_dir()?, &mut installed_apps::Registry, delete_at_reboot)
+    remove_installation(&install_dir()?, &mut installed_apps::Registry::installed_apps(), delete_at_reboot)
 }
 
 /// Removes what is left of an installation in `dir` once its service is gone: its Installed apps entry
