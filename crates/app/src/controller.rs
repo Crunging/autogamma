@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::hash::Hash;
+use std::time::Duration;
 
 use autogamma_core::arbiter::{Arbiter, Focus, Owner};
 use autogamma_core::policy::{Correction, Decision, Policy};
@@ -30,6 +31,15 @@ pub trait Environment: Desktop {
     fn exe_name(&self, pid: Pid) -> Option<String>;
 }
 
+/// How long the app in front must have looked like it needs the correction before the correction
+/// starts on its way on ahead of the decision ([`Assessment::early`]), when that app is the one the
+/// decision in force rests on.
+///
+/// Chromium rebuilds a video's swapchain on play, seek and a player resize, which reads as 0.3 to 0.8 s
+/// of SDR, and games drop to SDR on loading screens (see [`autogamma_core::stabilizer`]). A correction
+/// that started at once would darken an HDR video every time it is sought.
+const EARLY_ON_WAIT: Duration = Duration::from_secs(1);
+
 /// One managed display after a tick.
 #[derive(Clone, Debug)]
 pub struct Assessment<D> {
@@ -45,6 +55,15 @@ pub struct Assessment<D> {
     /// stable mode waits out its hold. A display whose correction is about to come off (a native HDR
     /// game has just come to the front) should not have it put back meanwhile.
     pub pending: Option<Correction>,
+    /// What the correction should be on its way to already, ahead of the decision: [`pending`](Self::pending),
+    /// once it may show before its verdict has held. `None`: what was decided. A caller that fades the
+    /// correction can start there and turn back if the verdict does not hold, so the holds decide as they
+    /// always did without delaying what shows.
+    ///
+    /// Another app coming to the front starts at once, and so does a correction about to come off: until it
+    /// is off it darkens an HDR picture. A correction about to come on under the app the decision rests on
+    /// waits [`EARLY_ON_WAIT`], which rides out the moments of SDR an HDR app passes through.
+    pub early: Option<Correction>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,11 +81,43 @@ struct Slot {
     issued: Option<Correction>,
     /// Whether the stable native HDR mode is kept through a pre-session swapchain's Unknown verdicts.
     hold: Hold,
+    /// What the correction is about to become, while that is not what was issued, and since when.
+    wanting: Option<(Correction, MonoTime)>,
+    /// When [`Assessment::early`] begins to say so, while it does not yet.
+    early_due: Option<MonoTime>,
 }
 
 impl Slot {
     fn new() -> Self {
-        Self { stabilizer: Stabilizer::new(StabilizerConfig::default()), issued: None, hold: Hold::Ready }
+        Self {
+            stabilizer: Stabilizer::new(StabilizerConfig::default()),
+            issued: None,
+            hold: Hold::Ready,
+            wanting: None,
+            early_due: None,
+        }
+    }
+
+    /// What the correction should be on its way to ahead of the decision at `now`
+    /// ([`Assessment::early`]), given what it becomes if the verdict in front holds.
+    fn early(
+        &mut self,
+        owner: Option<Owner>,
+        pending: Option<Correction>,
+        now: MonoTime,
+    ) -> Option<Correction> {
+        self.wanting = match (pending, self.issued) {
+            (Some(want), Some(issued)) if want != issued => {
+                Some(self.wanting.filter(|(wanted, _)| *wanted == want).unwrap_or((want, now)))
+            }
+            _ => None,
+        };
+        self.early_due = None;
+        let (want, since) = self.wanting?;
+        let same_app = self.stabilizer.stable().is_some_and(|(stable, _)| stable == owner);
+        let due = if same_app && want == Correction::On { since + EARLY_ON_WAIT } else { since };
+        self.early_due = (now < due).then_some(due);
+        self.early_due.is_none().then_some(want)
     }
 
     /// The mode `verdict` feeds the stabilizer for `owner`: its own, or the stable mode a [`Hold`] keeps.
@@ -195,15 +246,17 @@ impl<D: Clone + Eq + Hash + fmt::Debug> Controller<D> {
                     let exe = owner.and_then(|o| env.exe_name(o.pid));
                     policy.decide(mode, exe.as_deref()).correction
                 });
-                Assessment { display: display.clone(), owner, verdict, stable, changed, pending }
+                let early = slot.early(owner, pending, now);
+                Assessment { display: display.clone(), owner, verdict, stable, changed, pending, early }
             })
             .collect()
     }
 
-    /// When the next tick could promote a pending verdict, so the caller can schedule a timer.
+    /// When the next tick could promote a pending verdict, or begin an early start
+    /// ([`Assessment::early`]), so the caller can schedule a timer.
     #[must_use]
     pub fn next_deadline(&self) -> Option<MonoTime> {
-        self.slots.values().filter_map(|s| s.stabilizer.deadline()).min()
+        self.slots.values().flat_map(|s| [s.stabilizer.deadline(), s.early_due]).flatten().min()
     }
 
     /// Makes the next tick report every display as changed: after the caller reset the hardware
@@ -516,6 +569,61 @@ mod tests {
         rig.env.focus(GAME, LEFT);
         rig.present(GAME, Format::R10G10B10A2_UNORM, Some(ColorSpace::RGB_FULL_G2084_NONE_P2020), at(1.0));
         assert_eq!(rig.tick(at(1.0))[LEFT].pending, Some(Correction::On));
+    }
+
+    #[test]
+    fn a_correction_starts_early_at_once_unless_it_comes_on_under_the_app_that_was_in_front() {
+        let hdr10 = Some(ColorSpace::RGB_FULL_G2084_NONE_P2020);
+        let set = |rig: &mut Rig, color_space, t| {
+            let key = SwapChainKey { pid: GAME.pid, ptr: GAME.window.0 };
+            rig.state.apply(&Stamped::new(t, Observation::ColorSpaceSet { key, color_space }));
+        };
+
+        // Another app coming to the front: at once, whichever way the correction goes.
+        let mut rig = Rig::new();
+        rig.env.focus(CHAT, LEFT);
+        rig.tick(at(0.0));
+        assert_eq!(rig.tick(at(0.1))[LEFT].early, None, "nothing is decided yet to start ahead of");
+        rig.tick(at(0.3));
+        rig.env.focus(GAME, LEFT);
+        rig.present(GAME, Format::R10G10B10A2_UNORM, hdr10, at(1.0));
+        assert_eq!(rig.tick(at(1.0))[LEFT].early, Some(Correction::Off));
+        assert_eq!(rig.tick(at(1.3))[LEFT].early, None, "decided: nothing is ahead of it");
+        rig.env.focus(CHAT, LEFT);
+        assert_eq!(rig.tick(at(2.0))[LEFT].early, Some(Correction::On));
+        rig.env.focus(GAME, LEFT);
+        assert_eq!(rig.tick(at(2.1))[LEFT].early, None, "a glance: back to what was decided");
+
+        // The app in front drops to SDR (a loading screen, a video being sought): not for a second.
+        let mut rig = hdr_game_on_left();
+        set(&mut rig, ColorSpace::RGB_FULL_G22_NONE_P709, at(1.0));
+        let left = rig.tick(at(1.0)).remove(LEFT).unwrap();
+        assert_eq!((left.pending, left.early), (Some(Correction::On), None));
+        assert_eq!(rig.ctl.next_deadline(), Some(at(2.0)), "the early start, before the hold ends at 3 s");
+        assert_eq!(rig.tick(at(1.9))[LEFT].early, None);
+        assert_eq!(rig.tick(at(2.0))[LEFT].early, Some(Correction::On));
+        assert_eq!(rig.ctl.next_deadline(), Some(at(3.0)), "then the decision");
+        // HDR again before the hold ends: nothing was decided, and nothing is ahead any more.
+        set(&mut rig, ColorSpace::RGB_FULL_G2084_NONE_P2020, at(2.5));
+        let left = rig.tick(at(2.5)).remove(LEFT).unwrap();
+        assert_eq!((left.pending, left.early, left.changed), (None, None, false));
+
+        // Each such moment is timed afresh: two short ones do not add up to a start.
+        set(&mut rig, ColorSpace::RGB_FULL_G22_NONE_P709, at(4.0));
+        assert_eq!(rig.tick(at(4.0))[LEFT].early, None);
+        set(&mut rig, ColorSpace::RGB_FULL_G2084_NONE_P2020, at(4.6));
+        rig.tick(at(4.6));
+        set(&mut rig, ColorSpace::RGB_FULL_G22_NONE_P709, at(5.0));
+        assert_eq!(rig.tick(at(5.0))[LEFT].early, None);
+        assert_eq!(rig.tick(at(5.9))[LEFT].early, None, "0.9 s into the second");
+        assert_eq!(rig.tick(at(6.0))[LEFT].early, Some(Correction::On));
+
+        // The same app turning HDR on once its correction is on: at once.
+        assert_eq!(rig.changes(at(7.0)), HashSet::from([(LEFT, Correction::On)]));
+        set(&mut rig, ColorSpace::RGB_FULL_G2084_NONE_P2020, at(8.0));
+        let left = rig.tick(at(8.0)).remove(LEFT).unwrap();
+        assert_eq!((left.pending, left.early), (Some(Correction::Off), Some(Correction::Off)));
+        assert_eq!(rig.ctl.next_deadline(), Some(at(8.5)), "only the decision is waited for");
     }
 
     #[test]

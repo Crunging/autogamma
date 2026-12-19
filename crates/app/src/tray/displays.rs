@@ -20,6 +20,8 @@ impl App {
             drop(replica);
             if self.outage.should_release(Instant::now()) {
                 self.release_for_outage();
+            } else {
+                self.stand_by_decisions();
             }
             self.assessments.clear();
             self.refresh_shell_icon();
@@ -93,28 +95,47 @@ impl App {
 
     /// Starts a display's correction on its way before its decision is made. While a verdict that
     /// would change the decision waits out its hold, the correction fades toward what it becomes if
-    /// the verdict holds, and fades back from wherever it got to if the verdict does not.
+    /// the verdict holds, and fades back from wherever it got to if the verdict does not. When it
+    /// may start is the controller's call ([`Assessment::early`]).
     ///
-    /// The holds still make every decision, when they always did. What they no longer do is delay
-    /// what shows: a correction that used to jump a quarter of a second to two seconds after the
-    /// change in front of it now moves with that change, and a verdict that lasts only a moment
-    /// shows as a little of a fade and back, where a decision made that early would have jumped
-    /// both ways.
+    /// The holds still make every decision, when they always did. Most of them no longer delay
+    /// what shows: a correction that used to jump a quarter or half a second after the change in
+    /// front of it now moves with that change.
+    ///
+    /// This is also what asks again for a correction whose write failed, on its way or at the end
+    /// of a fade: the corrector no longer counts that one as asked for.
     fn lean(&mut self, a: &Assessment<DisplayId>) {
         let Some(issued) = self.controller.issued(&a.display) else { return };
-        let want = a.pending.unwrap_or(issued);
-        if self.corrector.asked(&a.display) == Some(want) {
+        self.head_for(&a.display, a.early.unwrap_or(issued));
+    }
+
+    /// The service is not answering, so nothing is known of what is in front: a correction that had
+    /// started toward a decision not yet made goes back to the last one that was. A display handed
+    /// back (paused, or the service gone too long) is asked for nothing and stays as it is.
+    fn stand_by_decisions(&mut self) {
+        for id in self.managed.clone() {
+            if let Some(issued) = self.controller.issued(&id)
+                && self.corrector.asked(&id).is_some_and(|asked| asked != issued)
+            {
+                self.head_for(&id, issued);
+            }
+        }
+    }
+
+    /// Sends `display`'s correction on its way to `want`, unless that is what it was last asked for.
+    fn head_for(&mut self, display: &DisplayId, want: Correction) {
+        if self.corrector.asked(display) == Some(want) {
             return;
         }
-        let Some(screen) = self.displays.iter().find(|d| d.id == a.display) else { return };
+        let Some(screen) = self.displays.iter().find(|d| d.id == *display) else { return };
         match self.corrector.fade_to(screen, want, Instant::now()) {
             Ok(fading) => {
-                tracing::debug!(display = screen.friendly_name, toward = %want, back = want == issued, "leaning");
+                tracing::debug!(display = screen.friendly_name, toward = %want, "heading");
                 if fading {
                     self.set_timer(TIMER_FADE, Some(FADE_STEP));
                 }
             }
-            Err(e) => tracing::debug!(display = screen.friendly_name, "leaning toward {want}: {e}"),
+            Err(e) => tracing::warn!(display = screen.friendly_name, "applying {want}: {e}"),
         }
     }
 
@@ -122,9 +143,10 @@ impl App {
     pub(super) fn fade_step(&mut self) {
         self.kill_timer(TIMER_FADE);
         let (failed, wait) = self.corrector.step(Instant::now());
+        // Asked for again at the next evaluation (see `lean`). The decision stands, so it is not
+        // issued again: that would log a decision nobody made.
         for (id, e) in failed {
             tracing::warn!(display = %id, "finishing a fade: {e}");
-            self.controller.reissue(&id);
         }
         if wait.is_none() {
             self.refresh_shell_icon();

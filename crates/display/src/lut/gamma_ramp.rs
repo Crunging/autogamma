@@ -87,41 +87,18 @@ impl GammaRamp {
     /// [`RAMP_MATCH_TOLERANCE`]: white levels are tried on a grid, which uses up to 70 counts of
     /// it, and a correction is thousands of counts from identity or a calibration curve.
     ///
-    /// A ramp part of the way from identity to one of those counts too: a correction fades on and
-    /// off through such ramps ([`GammaRamp::blend`]), and a run that is killed in the middle of a
-    /// fade leaves one behind. It has to lie within half of `tolerance` of the blend, and more than
-    /// `tolerance` from identity, where there is nothing worth clearing.
-    ///
     /// This builds up to 170 corrections (about 20 ms), so it is for a one-off check, not for
     /// every read-back.
     #[must_use]
     pub fn is_hdr_correction(&self, tolerance: u16) -> bool {
-        let apart = !self.matches(&Self::IDENTITY, tolerance);
         white_grid().any(|white| {
             [GammaTarget::Gamma22, GammaTarget::Gamma24].into_iter().any(|target| {
                 let lut = hdr_correction_lut(target, white);
-                [false, true].into_iter().any(|envelope| {
-                    let whole = Self::from_lut(&lut, envelope);
-                    whole.matches(self, tolerance) || (apart && self.is_part_of(&whole, tolerance / 2))
-                })
+                [false, true]
+                    .into_iter()
+                    .any(|envelope| Self::from_lut(&lut, envelope).matches(self, tolerance))
             })
         })
-    }
-
-    /// Whether this is, within `tolerance` counts, some blend of identity and `whole`: the one
-    /// whose weight fits every entry best.
-    fn is_part_of(&self, whole: &Self, tolerance: u16) -> bool {
-        let (mut along, mut reach) = (0.0, 0.0);
-        for ((ours, whole), identity) in
-            self.channels().into_iter().zip(whole.channels()).zip(Self::IDENTITY.channels())
-        {
-            for ((ours, whole), identity) in ours.iter().zip(whole).zip(identity) {
-                let span = f64::from(*whole) - f64::from(*identity);
-                along += (f64::from(*ours) - f64::from(*identity)) * span;
-                reach += span * span;
-            }
-        }
-        reach > 0.0 && Self::IDENTITY.blend(whole, along / reach).matches(self, tolerance)
     }
 
     /// The red, green and blue channels, in that order.
@@ -441,43 +418,13 @@ mod tests {
     }
 
     #[test]
-    fn recognizes_a_correction_part_of_the_way_through_a_fade() {
-        for target in [GammaTarget::Gamma22, GammaTarget::Gamma24] {
-            for white in [MIN_SDR_WHITE_NITS, 97.3, 203.0, 642.9, MAX_SDR_WHITE_NITS] {
-                let whole = GammaRamp::hdr_correction(target, white, true);
-                for weight in [0.05, 0.2, 0.35, 0.5, 0.65, 0.8, 0.95] {
-                    let mut partway = GammaRamp::IDENTITY.blend(&whole, weight);
-                    // Read back through a driver that keeps 10 bits per entry.
-                    for word in partway.red.iter_mut().chain(&mut partway.green).chain(&mut partway.blue) {
-                        *word &= !0x3f;
-                    }
-                    // So little of one that it is as good as identity is not worth clearing.
-                    let worth_clearing = !partway.matches(&GammaRamp::IDENTITY, RAMP_MATCH_TOLERANCE);
-                    assert_eq!(
-                        partway.is_hdr_correction(RAMP_MATCH_TOLERANCE),
-                        worth_clearing,
-                        "{target} @ {white}, {weight} of the way"
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
     fn does_not_take_other_ramps_for_ours() {
         let calibration = GammaRamp::from_lut(&[0.02, 0.95], false);
         let night_light = GammaRamp {
             blue: GammaRamp::from_lut(&[0.0, 0.6], false).blue,
             ..GammaRamp::hdr_correction(GammaTarget::Gamma22, 203.0, false)
         };
-        // Curves that darken the shadows as a correction does, but not along its shape: a plain
-        // gamma, and half a correction on one channel only.
-        let gamma: Vec<f64> = (0..=255_u8).map(|i| (f64::from(i) / 255.0).powf(1.08)).collect();
-        let gamma = GammaRamp::from_lut(&gamma, false);
-        let half =
-            GammaRamp::IDENTITY.blend(&GammaRamp::hdr_correction(GammaTarget::Gamma22, 203.0, false), 0.5);
-        let one_channel = GammaRamp { red: half.red, ..GammaRamp::IDENTITY };
-        for ramp in [GammaRamp::IDENTITY, calibration, night_light, gamma, one_channel] {
+        for ramp in [GammaRamp::IDENTITY, calibration, night_light] {
             assert!(!ramp.is_hdr_correction(RAMP_MATCH_TOLERANCE), "{ramp:?}");
         }
     }

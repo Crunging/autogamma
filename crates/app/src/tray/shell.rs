@@ -118,7 +118,11 @@ impl App {
                     // What the display actually shows, which a failed write, a pause or another
                     // program can keep from matching the decision.
                     let ramp = Ramp::of(&self.corrector, &a.display);
-                    let wanted = s.decision.correction == Correction::On && !self.config.paused;
+                    // Ahead of its decision, a display is asked for what the decision is about to
+                    // become: that, not a failure, is why it differs.
+                    let decided = s.decision.correction == Correction::On && !self.config.paused;
+                    let wanted =
+                        self.corrector.asked(&a.display).map_or(decided, |asked| asked == Correction::On);
                     let action = ramp.action(wanted);
                     let why = if s.decision.reason == Reason::AppOverride && ramp.follows(wanted) {
                         " (your choice)"

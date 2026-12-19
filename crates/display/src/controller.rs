@@ -660,6 +660,41 @@ impl<D: RampDevice> GammaController<D> {
         self.device.read(&display.gdi_name).is_ok_and(|shown| shown.matches(ramp, RAMP_MATCH_TOLERANCE))
     }
 
+    /// Whether `display` still shows the ramp it is guarded with, within [`RAMP_MATCH_TOLERANCE`]:
+    /// `Some(false)` once something else has replaced it (Windows resets the ramp under a game
+    /// that takes the display), or while a write of it has yet to show. A display that cannot be
+    /// read, or whose driver changes ramps on the way in, is taken to show it. `None` where
+    /// nothing is guarded.
+    pub fn holds(&mut self, display: &Display) -> Option<bool> {
+        let guard = self.guarded.get(&display.id)?;
+        if !guard.verifiable {
+            return Some(true);
+        }
+        match self.device.read(&display.gdi_name) {
+            Ok(shown) => Some(shown.matches(&guard.ramp, RAMP_MATCH_TOLERANCE)),
+            Err(_) => Some(true),
+        }
+    }
+
+    /// Puts `ramp` on `display` as one step on the way to another ramp, and guards it. Unlike
+    /// [`set`](Self::set), nothing is read before or after: the next step, or the `set` that ends
+    /// a fade, follows within moments, and a fade is some forty of these.
+    ///
+    /// If the write fails, the display is left unguarded and unsettled, as after `set`.
+    pub fn pass(&mut self, display: &Display, ramp: &GammaRamp) -> Result<(), RampError> {
+        let Display { id, gdi_name, .. } = display;
+        let verifiable =
+            self.guarded.get(id).is_none_or(|guard| guard.verifiable || guard.gdi_name != *gdi_name);
+        let earlier = self.take_owed(id, gdi_name);
+        if let Err(error) = self.device.write(gdi_name, ramp) {
+            self.unsettled.insert(id.clone(), earlier);
+            return Err(error);
+        }
+        let guard = Guard { gdi_name: gdi_name.clone(), ramp: ramp.clone(), verifiable, retry: None };
+        self.guarded.insert(id.clone(), guard);
+        Ok(())
+    }
+
     /// The ramp `id` is guarded with, once read-back has shown it there (or could not be read).
     /// `None` while a write of it that did not show is being retried: the display most likely
     /// still shows something else.
@@ -1119,13 +1154,43 @@ mod tests {
     }
 
     #[test]
-    fn clears_what_a_run_killed_in_the_middle_of_a_fade_left() {
+    fn says_whether_a_display_still_holds_its_ramp() {
+        let (mut ctl, d1) = (controller(), display(1));
+        assert_eq!(ctl.holds(&d1), None, "nothing is guarded there");
+        ctl.set(&d1, Some(&correction())).unwrap();
+        assert_eq!(ctl.holds(&d1), Some(true));
+        // Windows resets the ramp under a game that takes the display.
+        ctl.device.hardware.insert(d1.gdi_name.clone(), GammaRamp::IDENTITY);
+        assert_eq!(ctl.holds(&d1), Some(false));
+        ctl.device.unreadable = true;
+        assert_eq!(ctl.holds(&d1), Some(true), "a display that cannot be read is taken to");
+        assert_eq!(ctl.device.writes.len(), 1, "asking writes nothing");
+    }
+
+    #[test]
+    fn a_step_is_written_and_guarded_without_reading_the_display() {
         let (mut ctl, d1) = (controller(), display(1));
         let halfway = GammaRamp::IDENTITY.blend(&correction(), 0.5);
-        ctl.device.hardware.insert(d1.gdi_name.clone(), halfway);
-        assert!(ctl.release_if_ours(&d1).unwrap());
+        ctl.device.unreadable = true;
+        ctl.pass(&d1, &halfway).unwrap();
+        ctl.device.unreadable = false;
+        assert_eq!(ctl.device.on(&d1.gdi_name), &halfway);
+        assert_eq!(ctl.applied(&d1.id), Some(&halfway));
+        // It is ours to take off again, like any ramp written here.
+        assert!(ctl.owes_identity());
+        ctl.set(&d1, None).unwrap();
         assert!(ctl.device.on(&d1.gdi_name).is_identity());
         assert!(!ctl.owes_identity());
+
+        // A step that fails leaves the display to be put right, as a failed `set` does.
+        ctl.set(&d1, Some(&correction())).unwrap();
+        ctl.device.reject_writes = true;
+        assert!(ctl.pass(&d1, &halfway).is_err());
+        assert_eq!(ctl.applied(&d1.id), None);
+        assert!(ctl.owes_identity());
+        ctl.device.reject_writes = false;
+        assert!(ctl.release_all().is_empty());
+        assert!(ctl.device.on(&d1.gdi_name).is_identity());
     }
 
     #[test]
