@@ -397,7 +397,7 @@ mod tests {
     }
 
     #[test]
-    fn decoded_frames_are_reported_by_their_decoders_output_twice_a_second() {
+    fn possible_hdr_frames_are_reported_twice_a_second_and_8_bit_ones_not_at_all() {
         let hub = Hub::default();
         let rx = hub.subscribe();
         play(&hub, 104, 0); // P010
@@ -414,8 +414,8 @@ mod tests {
             .ingest(Stamped::new(at(6_000), Observation::ProcessStarted { pid: Pid(20), parent: Pid(1) }));
         play(&hub, 103, 6_000); // NV12
         let sent = reports(&rx);
-        assert_eq!(sent.len(), 3, "{sent:?}");
-        assert!(sent.iter().all(|r| r.depth == VideoDepth::EightBit), "{sent:?}");
+        assert!(sent.is_empty(), "{sent:?}");
+        assert_eq!(hub.lock().video.decoder_count(), 1);
     }
 
     #[test]

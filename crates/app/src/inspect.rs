@@ -15,7 +15,7 @@ use anyhow::{Context as _, bail};
 use autogamma_core::protocol::write_message;
 use autogamma_core::resolve::{Desktop as _, Evidence, Target, resolve};
 use autogamma_core::state::{History, SwapChain};
-use autogamma_core::video::{ProcessVideo, VideoActivity, VideoDepth};
+use autogamma_core::video::{ProcessVideo, VideoActivity};
 use autogamma_core::{MonoTime, Pid, PresentationState};
 
 use crate::desktop::{
@@ -163,13 +163,14 @@ impl Report {
             report.swapchain(sc, chosen.contains(&sc.key), desktop, now);
         }
 
-        // Only what was decoded since inspect connected: the service reports frames, not decoders.
+        // Only what was decoded since inspect connected: the service reports possible-HDR frames, not
+        // decoders.
         let decoding: Vec<(Pid, &ProcessVideo)> =
             tree.iter().filter_map(|&pid| Some((pid, video.process(pid)?))).collect();
         if decoding.is_empty() {
-            report.line("video decoded by the process tree: none", "video");
+            report.line("possible-HDR video decoded by the process tree: none", "video");
         } else {
-            report.line("video decoded by the process tree:", "video");
+            report.line("possible-HDR video decoded by the process tree:", "video");
         }
         for (pid, decoded) in decoding {
             report.decoding(pid, decoded, desktop, now);
@@ -211,14 +212,7 @@ impl Report {
     }
 
     fn decoding(&mut self, pid: Pid, decoded: &ProcessVideo, desktop: &Win32Desktop, now: MonoTime) {
-        let frames: Vec<String> =
-            [(VideoDepth::PossiblyHdr, decoded.possibly_hdr), (VideoDepth::EightBit, decoded.eight_bit)]
-                .into_iter()
-                .filter_map(|(depth, last)| {
-                    let age = now.saturating_since(last?).as_secs_f64();
-                    Some(format!("{}, last frame {age:.1}s ago", depth.label()))
-                })
-                .collect();
+        let age = now.saturating_since(decoded.possibly_hdr).as_secs_f64();
         let hdr_video = decoded.hdr_video(now);
         let verdict = if hdr_video {
             "shows HDR video: its HDR pages are browser HDR"
@@ -227,8 +221,8 @@ impl Report {
         };
         let exe = desktop.exe_name(pid).unwrap_or_default();
         self.line(
-            &format!("  {exe} pid {pid}: {}\n      -> {verdict}", frames.join("; ")),
-            &format!("{pid}|{}|{}|{hdr_video}", decoded.possibly_hdr.is_some(), decoded.eight_bit.is_some()),
+            &format!("  {exe} pid {pid}: last frame {age:.1}s ago\n      -> {verdict}"),
+            &format!("{pid}|{hdr_video}"),
         );
     }
 }
