@@ -28,7 +28,8 @@ impl HelperTask {
     fn arguments(&self) -> String {
         match self {
             Self::Install { .. } => "install".to_owned(),
-            // `autogamma.rs` runs this; `uninstall` alone is the whole uninstall, for Installed apps.
+            // Only the elevated half: `uninstall` alone is the whole uninstall, which Installed apps runs
+            // and which runs this.
             Self::Uninstall => "uninstall --elevated".to_owned(),
             // Windows paths cannot contain quotes, and `dir` does not end in a backslash.
             Self::Update { dir } => format!("update \"{}\"", dir.display()),
