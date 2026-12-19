@@ -405,17 +405,20 @@ impl App {
     /// The service has been gone for [`outage::GRACE`]: hand the displays back to Windows (see
     /// [`outage`]).
     pub(super) fn release_for_outage(&mut self) {
-        // Every display that may hold a ramp of ours, including one whose last write failed (no
-        // longer guarded, but possibly still showing the earlier correction). Failed restores stay
-        // releasing, so the heartbeat keeps retrying them.
         if self.corrector.owes_identity() {
             tracing::warn!(
                 "service unavailable for {}s; restoring default gamma until it is back",
                 outage::GRACE.as_secs()
             );
-            for (id, e) in self.corrector.release_all() {
-                tracing::warn!(display = %id, "restoring identity: {e}");
-            }
+        }
+        // Every display that may hold a ramp of ours, including one whose last write failed (no
+        // longer guarded, but possibly still showing the earlier correction), and a correction an
+        // earlier run left on a managed display: without the service from the start, nothing else
+        // would ever take that one off. Failed restores stay releasing, so the heartbeat keeps
+        // retrying them.
+        let managed = self.displays.iter().filter(|d| self.managed.contains(&d.id));
+        for (id, e) in self.corrector.release_all_and_leftovers(managed) {
+            tracing::warn!(display = %id, "restoring identity: {e}");
         }
         // Once the service is back, every display is decided afresh. A decision from before would be
         // written straight away, and its owner may have changed meanwhile, to a native HDR game say.
