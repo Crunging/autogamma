@@ -19,8 +19,6 @@ pub struct Replica {
     /// ([`VideoActivity::carry_over`]): a paused HDR video decodes nothing that would say so again.
     video: VideoActivity,
     synced: bool,
-    /// See [`Self::snapshots`].
-    snapshots: u64,
     /// See [`Self::process_changes`].
     process_changes: u64,
 }
@@ -39,7 +37,6 @@ impl Replica {
                 self.video.carry_over(&self.state, &state);
                 self.state = *state;
                 self.synced = true;
-                self.snapshots += 1;
                 self.process_changes += 1;
                 let unowned: Vec<Hwnd> =
                     self.state.window_links().filter(|l| l.owner.is_none()).map(|l| l.hwnd).collect();
@@ -96,13 +93,6 @@ impl Replica {
     /// until the next snapshot replaces the state, which keeps only the video evidence that still applies.
     pub fn reset(&mut self) {
         self.synced = false;
-    }
-
-    /// How many snapshots have replaced the state, counted across resets: a reader that sees the count
-    /// change knows every swapchain it knew of was replaced, even if it never saw the replica unsynced.
-    #[must_use]
-    pub const fn snapshots(&self) -> u64 {
-        self.snapshots
     }
 
     /// How many messages may have changed which processes are running, as far as deciding goes: every
@@ -267,17 +257,5 @@ mod tests {
         assert_eq!(replica.process_changes(), 5);
         replica.apply(event(Observation::SwapChainDestroyed { key: other }), |_| None);
         assert_eq!(replica.process_changes(), 5);
-    }
-
-    #[test]
-    fn snapshots_are_counted_across_resets() {
-        let mut replica = Replica::new();
-        assert_eq!(replica.snapshots(), 0);
-        replica.apply(ServerMessage::Snapshot(Box::default()), |_| None);
-        replica.reset();
-        assert!(!replica.synced());
-        assert_eq!(replica.snapshots(), 1);
-        replica.apply(ServerMessage::Snapshot(Box::default()), |_| None);
-        assert_eq!(replica.snapshots(), 2);
     }
 }

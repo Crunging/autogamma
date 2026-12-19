@@ -301,10 +301,6 @@ struct App {
     /// leaves it owed: that is no reason to keep correcting a display just excluded.
     recount: bool,
     controller: Controller<DisplayId>,
-    /// The replica's snapshot count the controller last ticked on. Compared rather than watching the
-    /// link go down: the UI thread reads the link's status when it gets to it, and a whole reconnect
-    /// can happen in between.
-    snapshots: u64,
     corrector: Corrector,
     config_file: Option<ConfigFile>,
     config: Config,
@@ -372,7 +368,6 @@ impl App {
             managed,
             recount: false,
             controller: Controller::default(),
-            snapshots: 0,
             config_file,
             config,
             config_error,
