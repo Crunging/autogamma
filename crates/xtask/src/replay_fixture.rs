@@ -8,7 +8,9 @@
 //!
 //! Presents are thinned to one per [`PRESENT_SPACING_MS`] per swapchain. The last present before every
 //! longer gap is kept, so when each swapchain went idle stays exact. A `SetColorSpace1` that repeats the
-//! swapchain's current color space (Chromium sets it every frame) changes nothing and is dropped.
+//! swapchain's current color space (Chromium sets it every frame) is dropped. It only moves the time the
+//! color space was set, which says whose it is where Auto HDR is attached, and a fixture does not say
+//! whether it is.
 //!
 //! A capture can go on after the window leaves the front, with other apps; `until` ends the fixture there.
 

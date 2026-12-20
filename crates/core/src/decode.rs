@@ -118,9 +118,10 @@ pub mod dxgi {
     /// `DXGI_PRESENT_TEST` in `Present_Start`'s `Flags`: the call shows nothing. Apps make it to ask
     /// whether their window is visible (or still fullscreen) before presenting for real.
     pub const PRESENT_TEST: u32 = 0x1;
-    /// Auto HDR in `EffectsEnabledMask`: bit 1, as its `CreateEffect` event has `EffectType` 1. Recorded
-    /// as 0x2 on a game's swapchains with Auto HDR on (an 8-bit one presented as scRGB, a 10-bit one as
-    /// HDR10), and as 0 with it off, on a game presenting HDR10 itself, and on DWM's own swapchain.
+    /// Auto HDR in `EffectsEnabledMask`. Microsoft documents neither the mask nor its bits, so this is
+    /// what was recorded: 0x2 on a game's swapchains with Auto HDR on (an 8-bit one presented as scRGB, a
+    /// 10-bit one as HDR10), and 0 with it off, on a game presenting HDR10 itself, and on DWM's own
+    /// swapchain. Auto HDR's `CreateEffect` event has `EffectType` 1, which fits a mask of a bit per type.
     pub const EFFECT_AUTO_HDR: u32 = 0x2;
 }
 
@@ -308,6 +309,12 @@ fn swapchain_desc(r: &mut Reader<'_>) -> Result<(u64, SwapChainDesc), Problem> {
 /// the fence value, `counts` bytes of buffer counts and swap effect, then seven 32-bit fields
 /// (`HybridPresentMode`, `ScanoutEligible`, `CrossAdapterTierSupport`, `CASOFallbackReason` and the proxy
 /// width, height and format) and the mask. `None` if the payload ends before the mask does.
+///
+/// The mask is there from Windows 11 24H2 on. Every event here is version 0 in every build, so only a
+/// payload's length tells the layouts apart, and that is enough: in the `dxgi.dll` of 150 builds from
+/// Windows 10 1507 to Windows 11 26H1 the swapchain template only ever grew at its end, and so did the
+/// resize template from Windows 10 1607 on (the two builds before it had one more array of handles and
+/// ended long before the mask). A payload long enough to hold the mask holds it here.
 fn effects(r: &mut Reader<'_>, lead: usize, handles: usize, counts: usize) -> Option<bool> {
     r.skip(lead).ok()?;
     r.skip_ptrs(handles).ok()?;
@@ -728,11 +735,17 @@ mod tests {
         }
     }
 
+    fn push_u32s(d: &mut Vec<u8>, values: &[u32]) {
+        for v in values {
+            d.extend(v.to_le_bytes());
+        }
+    }
+
     /// A swapchain start as the manifest template lays it out, from a process with `width` pointers.
     fn swapchain_start(width: PointerSize, buffers: u8, effects: u32) -> Vec<u8> {
         let mut d = Vec::new();
         let ptrs = |d: &mut Vec<u8>, count: u8| (0..count).for_each(|_| push_ptr(d, width, 0xA));
-        let u32s = |d: &mut Vec<u8>, values: &[u32]| values.iter().for_each(|v| d.extend(v.to_le_bytes()));
+        let u32s = push_u32s;
         ptrs(&mut d, 4); // swapchain, factory, device, output
         d.extend([buffers, buffers]); // UserBackbufferCount, BackbufferCount
         ptrs(&mut d, buffers + 2); // ppBackBuffers, pPrimary, pProxyPrimary
@@ -749,24 +762,56 @@ mod tests {
         d
     }
 
+    /// A `ResizeBuffers` stop as the manifest template lays it out, from a process with `width` pointers.
+    fn resize_buffers(width: PointerSize, buffers: u8, effects: u32) -> Vec<u8> {
+        let mut d = Vec::new();
+        let ptrs = |d: &mut Vec<u8>, count: u8| (0..count).for_each(|_| push_ptr(d, width, 0xA));
+        ptrs(&mut d, 1); // swapchain
+        push_u32s(&mut d, &[0]); // HResult
+        d.extend([buffers, buffers]); // NewUserBackbufferCount, NewBackbufferCount
+        ptrs(&mut d, buffers + 2); // ppNewBackBuffers, pNewPrimary, pNewProxyPrimary
+        push_u32s(&mut d, &[1920, 1080, 24, 0x800, 1]); // NewWidth to NewRedirected
+        d.extend([0; 8]); // NewLogicalSurfaceHandle
+        ptrs(&mut d, buffers + 1); // NewBackbufferHandles, NewFenceHandle
+        d.extend([0; 8]); // NewFenceValue
+        d.extend([buffers, buffers]); // NewActualbufferCount, NewWinFlipProxyBufferCount
+        push_u32s(&mut d, &[0, 0, 0, 0, 1920, 1080, 24, effects]); // four more, the proxy's size and format
+        d
+    }
+
     #[test]
     fn the_effects_mask_is_found_whatever_the_pointer_width_and_buffer_count() {
+        let ten_bit = Format::R10G10B10A2_UNORM;
         for width in [PointerSize::Four, PointerSize::Eight] {
+            let decoded = |id, data: &[u8]| match decode(&RawEvent {
+                pointer_size: width,
+                ..event(Provider::Dxgi, id, 0, data)
+            }) {
+                Ok(Some(Decoded::Observation(observation))) => observation,
+                _ => panic!("does not decode"),
+            };
             for buffers in 1..=8 {
-                // Auto HDR is bit 1. The other bits are other effects.
+                // Only bit 1 says Auto HDR. The other bits are other effects.
                 for (effects, auto_hdr) in [(0x2, true), (0x3, true), (0x0, false), (0x5, false)] {
-                    let data = swapchain_start(width, buffers, effects);
-                    let ev = RawEvent {
-                        pointer_size: width,
-                        ..event(Provider::Dxgi, dxgi::SWAPCHAIN_START, 0, &data)
-                    };
-                    let Ok(Some(Decoded::Observation(Observation::SwapChainCreated { desc, .. }))) =
-                        decode(&ev)
+                    let what = format!("{width:?}, {buffers} buffers, mask {effects:#x}");
+                    let start = swapchain_start(width, buffers, effects);
+                    let Observation::SwapChainCreated { desc, .. } = decoded(dxgi::SWAPCHAIN_START, &start)
                     else {
-                        panic!("does not decode")
+                        panic!("not a start")
                     };
-                    assert_eq!((desc.format, desc.flags), (Format::R10G10B10A2_UNORM, 0x800));
-                    assert_eq!(desc.auto_hdr, auto_hdr, "{width:?}, {buffers} buffers, mask {effects:#x}");
+                    assert_eq!(
+                        (desc.format, desc.flags, desc.auto_hdr),
+                        (ten_bit, 0x800, auto_hdr),
+                        "{what}"
+                    );
+
+                    let resize = resize_buffers(width, buffers, effects);
+                    let Observation::BuffersResized { format, auto_hdr: resized, .. } =
+                        decoded(dxgi::RESIZE_BUFFERS_STOP, &resize)
+                    else {
+                        panic!("not a resize")
+                    };
+                    assert_eq!((format, resized), (ten_bit, Some(auto_hdr)), "resize, {what}");
                 }
             }
         }

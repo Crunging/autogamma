@@ -6,11 +6,12 @@
 //! little-endian `u32` length followed by a postcard body.
 //!
 //! Postcard is positional: a field added to any type in a message would shift everything after it. New
-//! information goes in a new variant at the end of [`ServerMessage`], so recordings of older streams
-//! still decode, and [`PROTOCOL_VERSION`] goes up, so an older client meeting a newer service stops at
-//! the greeting instead of failing on the first message it has no variant for. Protocol 3 removed
-//! fields and protocol 4 added some to a swapchain, so recordings (`inspect --record`) made before it
-//! do not decode.
+//! information that can stand alone goes in a new variant at the end of [`ServerMessage`], so recordings
+//! of older streams (`inspect --record`) still decode, and [`PROTOCOL_VERSION`] goes up, so an older
+//! client meeting a newer service stops at the greeting instead of failing on the first message it has
+//! no variant for. What belongs in a type already there cannot: protocol 3 removed fields, and protocol
+//! 4 added some to a swapchain's start, to a resize and to the state kept for a swapchain, so recordings
+//! made with an earlier protocol do not decode.
 
 use std::io::{self, Read, Write};
 
