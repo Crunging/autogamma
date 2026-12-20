@@ -39,18 +39,6 @@ pub trait Environment: Desktop {
 /// that started at once would darken an HDR video every time it is sought.
 const EARLY_ON_WAIT: Duration = Duration::from_secs(1);
 
-/// The same for a correction about to come off under that app.
-///
-/// A browser window about to play HDR video can read as HDR for a moment, as SDR for the next half
-/// second, then as HDR for good (recorded in Brave as RTX Video HDR took up a video: 115 ms). A
-/// correction that started off at once would dip, come back and go off again. Events reach the tray in
-/// batches a tenth of a second apart, so such a moment can read as up to 200 ms: this is the least
-/// that rides it out.
-///
-/// With [`FADE`](crate::corrector::FADE) after it, the correction is off as the 0.5 s hold on entering
-/// HDR ends (see [`autogamma_core::stabilizer`]).
-const EARLY_OFF_WAIT: Duration = Duration::from_millis(200);
-
 /// One managed display after a tick.
 #[derive(Clone, Debug)]
 pub struct Assessment<D> {
@@ -73,7 +61,14 @@ pub struct Assessment<D> {
     ///
     /// Another app coming to the front starts at once. Under the app the decision rests on, a
     /// correction about to come on waits [`EARLY_ON_WAIT`], which rides out the moments of SDR an HDR app
-    /// passes through, and one about to come off waits [`EARLY_OFF_WAIT`], which rides out a moment of HDR.
+    /// passes through.
+    ///
+    /// One about to come off under that app never starts ahead of its decision. A browser starting a
+    /// video shows it as HDR in spells with SDR between them before it stays HDR (recorded in Chrome as
+    /// RTX Video HDR took up a video: HDR for 445 ms, SDR for 502 ms, HDR for 372 ms, SDR for 260 ms, then
+    /// HDR for good; in Brave one spell of 115 ms). A correction that started off in a spell would dip,
+    /// come back and go off again, once for each. The spells are about as long as the hold on entering HDR
+    /// (see [`autogamma_core::stabilizer`]), so no wait shorter than the hold rides them out.
     pub early: Option<Correction>,
 }
 
@@ -126,7 +121,7 @@ impl Slot {
         let same_app = self.stabilizer.stable().is_some_and(|(stable, _)| stable == owner);
         let due = match (same_app, want) {
             (true, Correction::On) => since + EARLY_ON_WAIT,
-            (true, Correction::Off) => since + EARLY_OFF_WAIT,
+            (true, Correction::Off) => return None,
             (false, _) => since,
         };
         self.early_due = (now < due).then_some(due);
@@ -578,15 +573,14 @@ mod tests {
         assert_eq!(rig.tick(at(5.9))[LEFT].early, None, "0.9 s into the second");
         assert_eq!(rig.tick(at(6.0))[LEFT].early, Some(Correction::On));
 
-        // The same app turning HDR on once its correction is on: not for a fifth of a second.
+        // The same app turning HDR on once its correction is on: not ahead of the decision.
         assert_eq!(rig.changes(at(7.0)), HashSet::from([(LEFT, Correction::On)]));
         set(&mut rig, ColorSpace::RGB_FULL_G2084_NONE_P2020, at(8.0));
         let left = rig.tick(at(8.0)).remove(LEFT).unwrap();
         assert_eq!((left.pending, left.early), (Some(Correction::Off), None));
-        assert_eq!(rig.ctl.next_deadline(), Some(at(8.2)), "the early start, ahead of the decision");
-        assert_eq!(rig.tick(at(8.1))[LEFT].early, None);
-        assert_eq!(rig.tick(at(8.2))[LEFT].early, Some(Correction::Off));
-        assert_eq!(rig.ctl.next_deadline(), Some(at(8.5)), "then the decision");
+        assert_eq!(rig.ctl.next_deadline(), Some(at(8.5)), "the decision, and no early start before it");
+        assert_eq!(rig.tick(at(8.4))[LEFT].early, None);
+        assert_eq!(rig.changes(at(8.5)), HashSet::from([(LEFT, Correction::Off)]));
 
         // The second is counted from when the app in front began to look like SDR, not from a glance
         // at another app just before: it comes back with its swapchain rebuilt, which reads as SDR.
@@ -601,10 +595,10 @@ mod tests {
         assert_eq!(rig.tick(at(2.2))[LEFT].early, Some(Correction::On));
     }
 
-    /// Recorded in a Brave window as RTX Video HDR took up a video: HDR10 for 115 ms, SDR for the next
-    /// half second, then HDR10 for good.
+    /// Recorded in a Chrome window as RTX Video HDR took up a video: HDR10 for 445 ms, SDR for 502 ms,
+    /// HDR10 for 372 ms, SDR for 260 ms, then HDR10 for good.
     #[test]
-    fn a_moment_of_hdr_shorter_than_the_wait_never_starts_the_correction_off() {
+    fn a_video_that_turns_hdr_in_spells_takes_the_correction_off_once() {
         let set = |rig: &mut Rig, color_space, t| {
             let key = swapchain_of(GAME);
             rig.state.apply(&Stamped::new(t, Observation::ColorSpaceSet { key, color_space }));
@@ -616,22 +610,25 @@ mod tests {
         rig.tick(at(0.3));
         assert_eq!(rig.ctl.issued(&LEFT), Some(Correction::On));
 
-        set(&mut rig, ColorSpace::RGB_FULL_G2084_NONE_P2020, at(1.0));
-        let left = rig.tick(at(1.0)).remove(LEFT).unwrap();
-        assert_eq!((left.pending, left.early), (Some(Correction::Off), None));
-        assert_eq!(rig.ctl.next_deadline(), Some(at(1.2)), "it would start after the moment is over");
-        set(&mut rig, ColorSpace::RGB_FULL_G22_NONE_P709, at(1.115));
-        let left = rig.tick(at(1.115)).remove(LEFT).unwrap();
-        assert_eq!((left.pending, left.early), (None, None), "SDR again, and nothing was started");
-        assert_eq!(rig.ctl.next_deadline(), None, "nor is anything about to be");
-        assert_eq!(rig.tick(at(1.3))[LEFT].early, None, "past the end of the first moment's wait");
-
-        // For good: the wait is counted afresh, and the decision follows at the end of its hold.
-        set(&mut rig, ColorSpace::RGB_FULL_G2084_NONE_P2020, at(1.66));
-        assert_eq!(rig.tick(at(1.66))[LEFT].early, None);
-        assert_eq!(rig.tick(at(1.85))[LEFT].early, None);
-        assert_eq!(rig.tick(at(1.86))[LEFT].early, Some(Correction::Off));
-        assert_eq!(rig.changes(at(2.16)), HashSet::from([(LEFT, Correction::Off)]));
+        // What the correction is on its way to at every hundredth of a second: only ever what was decided.
+        let hdr = ColorSpace::RGB_FULL_G2084_NONE_P2020;
+        let sdr = ColorSpace::RGB_FULL_G22_NONE_P709;
+        let spells = [(1000, hdr), (1445, sdr), (1947, hdr), (2319, sdr), (2579, hdr)];
+        let mut decided = Vec::new();
+        for ms in 1000..=4000 {
+            let now = at(f64::from(ms) / 1000.0);
+            if let Some(&(_, color_space)) = spells.iter().find(|&&(t, _)| t == ms) {
+                set(&mut rig, color_space, now);
+            } else if ms % 10 != 0 {
+                continue;
+            }
+            let left = rig.tick(now).remove(LEFT).unwrap();
+            assert_eq!(left.early, None, "{ms} ms: nothing starts ahead of the decision");
+            if left.changed {
+                decided.push((ms, left.stable.unwrap().decision.correction));
+            }
+        }
+        assert_eq!(decided, [(3080, Correction::Off)], "off once, as the last spell outlasts its hold");
     }
 
     #[test]
