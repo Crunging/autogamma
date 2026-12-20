@@ -56,8 +56,8 @@ pub struct Assessment<D> {
     pub pending: Option<Correction>,
     /// What the correction should be on its way to already, ahead of the decision: [`pending`](Self::pending),
     /// once it may show before its verdict has held. `None`: what was decided. A caller that fades the
-    /// correction can start there and turn back if the verdict does not hold, so the holds decide as they
-    /// always did without delaying what shows.
+    /// correction can start there and turn back if the verdict does not hold, so where this is set a hold
+    /// does not delay what shows.
     ///
     /// Another app coming to the front starts at once. Under the app the decision rests on, a
     /// correction about to come on waits [`EARLY_ON_WAIT`], which rides out the moments of SDR an HDR app
@@ -67,8 +67,9 @@ pub struct Assessment<D> {
     /// video shows it as HDR in spells with SDR between them before it stays HDR (recorded in Chrome as
     /// RTX Video HDR took up a video: HDR for 445 ms, SDR for 502 ms, HDR for 372 ms, SDR for 260 ms, then
     /// HDR for good; in Brave one spell of 115 ms). A correction that started off in a spell would dip,
-    /// come back and go off again, once for each. The spells are about as long as the hold on entering HDR
-    /// (see [`autogamma_core::stabilizer`]), so no wait shorter than the hold rides them out.
+    /// come back and go off again, once for each. The spells come close to the hold on entering HDR (see
+    /// [`autogamma_core::stabilizer`]) or outlast it, so only a wait about as long as the hold would ride
+    /// them out, and the hold already does.
     pub early: Option<Correction>,
 }
 
@@ -595,40 +596,53 @@ mod tests {
         assert_eq!(rig.tick(at(2.2))[LEFT].early, Some(Correction::On));
     }
 
-    /// Recorded in a Chrome window as RTX Video HDR took up a video: HDR10 for 445 ms, SDR for 502 ms,
-    /// HDR10 for 372 ms, SDR for 260 ms, then HDR10 for good.
+    /// Recorded in a Chrome window as RTX Video HDR took up a video, twice: HDR10 for 445 ms, SDR for
+    /// 502 ms, HDR10 for 372 ms, SDR for 260 ms, then HDR10 for good; and HDR10 for 561 ms, SDR for 635 ms,
+    /// then HDR10 for good.
     #[test]
     fn a_video_that_turns_hdr_in_spells_takes_the_correction_off_once() {
         let set = |rig: &mut Rig, color_space, t| {
             let key = swapchain_of(GAME);
             rig.state.apply(&Stamped::new(t, Observation::ColorSpaceSet { key, color_space }));
         };
-        let mut rig = Rig::new();
-        rig.env.focus(GAME, LEFT);
-        rig.present(GAME, Format::R10G10B10A2_UNORM, Some(ColorSpace::RGB_FULL_G22_NONE_P709), at(0.0));
-        rig.tick(at(0.0));
-        rig.tick(at(0.3));
-        assert_eq!(rig.ctl.issued(&LEFT), Some(Correction::On));
-
-        // What the correction is on its way to at every hundredth of a second: only ever what was decided.
         let hdr = ColorSpace::RGB_FULL_G2084_NONE_P2020;
         let sdr = ColorSpace::RGB_FULL_G22_NONE_P709;
-        let spells = [(1000, hdr), (1445, sdr), (1947, hdr), (2319, sdr), (2579, hdr)];
-        let mut decided = Vec::new();
-        for ms in 1000..=4000 {
-            let now = at(f64::from(ms) / 1000.0);
-            if let Some(&(_, color_space)) = spells.iter().find(|&&(t, _)| t == ms) {
-                set(&mut rig, color_space, now);
-            } else if ms % 10 != 0 {
-                continue;
+        // The second start's first spell outlasts the hold: the decision is made in it, and the SDR that
+        // follows is shorter than a correction about to come on waits.
+        let starts: [(&[(u32, ColorSpace)], u32); 2] = [
+            (&[(1000, hdr), (1445, sdr), (1947, hdr), (2319, sdr), (2579, hdr)], 3080),
+            (&[(1000, hdr), (1561, sdr), (2196, hdr)], 1500),
+        ];
+        for (spells, off_at) in starts {
+            let mut rig = Rig::new();
+            rig.env.focus(GAME, LEFT);
+            rig.present(GAME, Format::R10G10B10A2_UNORM, Some(sdr), at(0.0));
+            rig.tick(at(0.0));
+            rig.tick(at(0.3));
+            assert_eq!(rig.ctl.issued(&LEFT), Some(Correction::On));
+
+            // At every hundredth of a second, the correction is on its way only to what was decided.
+            let mut showing = sdr;
+            let mut decided = Vec::new();
+            for ms in 1000..=4000 {
+                let now = at(f64::from(ms) / 1000.0);
+                if let Some(&(_, color_space)) = spells.iter().find(|&&(t, _)| t == ms) {
+                    showing = color_space;
+                    set(&mut rig, color_space, now);
+                } else if ms % 10 != 0 {
+                    continue;
+                }
+                let left = rig.tick(now).remove(LEFT).unwrap();
+                let wants = if showing == hdr { Correction::Off } else { Correction::On };
+                let pending = (rig.ctl.issued(&LEFT) != Some(wants)).then_some(wants);
+                assert_eq!(left.pending, pending, "{ms} ms: what the spell in front would make it");
+                assert_eq!(left.early, None, "{ms} ms: nothing starts ahead of the decision");
+                if left.changed {
+                    decided.push((ms, left.stable.unwrap().decision.correction));
+                }
             }
-            let left = rig.tick(now).remove(LEFT).unwrap();
-            assert_eq!(left.early, None, "{ms} ms: nothing starts ahead of the decision");
-            if left.changed {
-                decided.push((ms, left.stable.unwrap().decision.correction));
-            }
+            assert_eq!(decided, [(off_at, Correction::Off)], "off once");
         }
-        assert_eq!(decided, [(3080, Correction::Off)], "off once, as the last spell outlasts its hold");
     }
 
     #[test]
