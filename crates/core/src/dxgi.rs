@@ -16,11 +16,15 @@ pub enum PresentationMode {
     ScRgb,
     /// Hybrid log-gamma (video only in practice).
     Hlg,
-    /// Windows Auto HDR: the app presents SDR and DXGI upgrades it to FP16 scRGB behind its back.
+    /// Windows Auto HDR: the app presents SDR and DXGI converts it to HDR behind its back, to FP16 scRGB
+    /// for an 8-bit swapchain and to HDR10 for a 10-bit one.
     ///
-    /// Signature: `SetColorSpace1(G10)` on a swapchain whose own format is 8- or 10-bit (DXGI emits it
-    /// inside `CreateSwapChain`, before the `SwapChain` start event), while DWM composes an FP16/G10
-    /// surface for the window.
+    /// Signature: DXGI says Auto HDR is attached to the swapchain
+    /// ([`SwapChainDesc::auto_hdr`](crate::SwapChainDesc::auto_hdr)) and the app has not set an HDR color
+    /// space of its own (see [`SwapChain::definitive_mode`](crate::state::SwapChain::definitive_mode)).
+    /// Where DXGI's events do not say: `SetColorSpace1(G10)` on a swapchain whose own format is 8- or
+    /// 10-bit (DXGI emits it inside `CreateSwapChain`, before the `SwapChain` start event), while DWM
+    /// composes an FP16/G10 surface for the window.
     AutoHdr,
     /// An HDR swapchain presented for the app by a browser-style compositor in a child process
     /// (Chromium's GPU process) while that process shows possible-HDR video (see [`crate::video`]).

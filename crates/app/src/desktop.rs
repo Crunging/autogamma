@@ -531,7 +531,7 @@ mod tests {
     /// A swapchain of 1920x1080, bound to `hwnd` or (`None`) a browser's composition swapchain.
     fn create(replica: &mut Replica, pid: u32, hwnd: Option<Hwnd>, format: Format) -> SwapChainKey {
         let key = SwapChainKey::new(pid, 0xA);
-        let desc = SwapChainDesc { hwnd, format, width: 1920, height: 1080, flags: 0 };
+        let desc = SwapChainDesc { hwnd, format, width: 1920, height: 1080, ..SwapChainDesc::UNKNOWN };
         event(replica, Observation::SwapChainCreated { key, desc, rundown: false });
         key
     }

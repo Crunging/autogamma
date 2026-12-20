@@ -30,6 +30,12 @@ pub struct SwapChain {
     pub key: SwapChainKey,
     pub desc: SwapChainDesc,
     pub color_space: Option<ColorSpace>,
+    /// When [`color_space`](Self::color_space) was set. The newest one holds, whatever order the events
+    /// arrive in.
+    pub color_space_at: Option<MonoTime>,
+    /// When the start event was logged, if it has been seen: the newest one's, where an address was used
+    /// again. A rundown is not one.
+    pub started: Option<MonoTime>,
     pub history: History,
     pub first_seen: MonoTime,
     pub last_present: Option<MonoTime>,
@@ -42,6 +48,8 @@ impl SwapChain {
             key,
             desc: SwapChainDesc::UNKNOWN,
             color_space: None,
+            color_space_at: None,
+            started: None,
             history: History::PreSession,
             first_seen: t,
             last_present: None,
@@ -60,7 +68,7 @@ impl SwapChain {
     ///
     /// Anything stamped at `t` or later is the new swapchain's, delivered ahead of its start: an
     /// address is only reused once the swapchain at it is gone. So is a placeholder that an early
-    /// `SetColorSpace1` made with no present before `t`: Auto HDR sets G10 inside `CreateSwapChain`,
+    /// `SetColorSpace1` made with no present before `t`: Auto HDR sets one inside `CreateSwapChain`,
     /// just before the start event is logged.
     fn predates(&self, t: MonoTime) -> bool {
         (!self.is_placeholder() && self.first_seen < t) || self.last_present.is_some_and(|p| p < t)
@@ -69,16 +77,88 @@ impl SwapChain {
     /// The mode DXGI is certain of, or `None` when the color space may have been set before we watched.
     #[must_use]
     pub fn definitive_mode(&self) -> Option<PresentationMode> {
-        match (self.color_space, self.history) {
-            (Some(cs), _) => Some(cs.mode().refine(self.desc.format)),
-            (None, History::PreSession) => None,
+        let mode = match (self.color_space, self.history) {
+            (Some(cs), _) => cs.mode().refine(self.desc.format),
+            (None, History::PreSession) => return None,
             // Never called SetColorSpace1: DXGI's default is G10 for FP16 swapchains, G22 otherwise.
-            (None, History::Complete) => Some(if self.desc.format.kind() == FormatKind::Fp16 {
+            (None, History::Complete) if self.desc.format.kind() == FormatKind::Fp16 => {
                 PresentationMode::ScRgb
-            } else {
-                PresentationMode::Sdr
-            }),
+            }
+            (None, History::Complete) => PresentationMode::Sdr,
+        };
+        Some(if self.auto_hdr_converts(mode) { PresentationMode::AutoHdr } else { mode })
+    }
+
+    /// Whether Auto HDR is what makes this swapchain's output HDR, given the `mode` its color space says.
+    ///
+    /// DXGI attaches Auto HDR when the swapchain is created and sets the color space the conversion
+    /// presents in: G10 for an 8-bit swapchain, which no app could mean, but HDR10 for a 10-bit one, which
+    /// is what a game presenting HDR10 itself sets too. With Auto HDR attached the output is the
+    /// conversion's, unless the app has said it presents HDR itself:
+    ///
+    /// - by setting an HDR color space of its own. Whether DXGI goes on converting then has not been
+    ///   recorded: an app that asks for HDR is taken at its word, as it is where DXGI's events say nothing.
+    /// - by its format. An FP16 swapchain is scRGB with no call for the app to make, so nothing would show
+    ///   that it presents HDR itself.
+    fn auto_hdr_converts(&self, mode: PresentationMode) -> bool {
+        let own_hdr = self.own_color_space() && mode.is_native_hdr();
+        self.desc.auto_hdr && !own_hdr && self.desc.format.kind() != FormatKind::Fp16
+    }
+
+    /// Takes in what a start event logged at `t` says of the swapchain, or a rundown's event.
+    fn describe(&mut self, desc: SwapChainDesc, rundown: bool, t: MonoTime) -> Effect {
+        if self.is_of_one_before(t) {
+            return Effect::Ignored;
         }
+        // A new swapchain at the address of one whose destroy event was lost: nothing the old one did
+        // says anything about it (see `predates`), but for a color space set after this start.
+        if !rundown && self.predates(t) {
+            let (color_space, color_space_at) = self.color_space_after(t).unzip();
+            *self = Self {
+                desc,
+                color_space,
+                color_space_at,
+                started: Some(t),
+                history: History::Complete,
+                ..Self::placeholder(self.key, t)
+            };
+            return Effect::Changed;
+        }
+        let before = (self.desc, self.history, self.own_color_space());
+        if !rundown {
+            // A placeholder made by an earlier SetColorSpace1 or Present (Auto HDR sets its color space
+            // inside CreateSwapChain, before the start event): a real start means we saw the whole life.
+            if self.is_placeholder() {
+                self.history = History::Complete;
+            }
+            self.started = Some(t);
+        }
+        self.desc = desc;
+        Effect::changed_if((self.desc, self.history, self.own_color_space()) != before)
+    }
+
+    /// Whether an event stamped `t` is of the swapchain that was at this address before the one held,
+    /// delivered late: its start, rundown, resize or destroy. One of the held swapchain's own comes after
+    /// its start.
+    fn is_of_one_before(&self, t: MonoTime) -> bool {
+        self.started.is_some_and(|started| t < started)
+    }
+
+    /// The color space held and when it was set, if that was after `t`. The swapchain that was here at `t`
+    /// is known to be gone, so it is one the app set on the next at this address, delivered ahead of that
+    /// one's start.
+    fn color_space_after(&self, t: MonoTime) -> Option<(ColorSpace, MonoTime)> {
+        self.color_space.zip(self.color_space_at).filter(|&(_, set)| set > t)
+    }
+
+    /// Whether the app set [`color_space`](Self::color_space) itself.
+    ///
+    /// DXGI sets Auto HDR's inside `CreateSwapChain`, so before it logs the start event, and the app can
+    /// only set one after. The events' own times say which: they arrive in either order. A swapchain
+    /// known only from a rundown was created before anything seen, so a color space seen set on it is the
+    /// app's.
+    fn own_color_space(&self) -> bool {
+        self.color_space_at.is_some_and(|set| self.started.is_none_or(|started| set > started))
     }
 
     /// Best guess from the format alone, for swapchains that predate the session.
@@ -122,6 +202,12 @@ impl fmt::Display for SwapChain {
         write!(f, " {}x{}", self.desc.width, self.desc.height)?;
         if self.desc.flags != 0 {
             write!(f, " flags={:#x}", self.desc.flags)?;
+        }
+        if self.desc.auto_hdr {
+            f.write_str(" auto-hdr")?;
+            if self.color_space.is_some() {
+                f.write_str(if self.own_color_space() { " cs-by=app" } else { " cs-by=dxgi" })?;
+            }
         }
         match self.desc.hwnd {
             Some(hwnd) => write!(f, " hwnd={hwnd}"),
@@ -185,47 +271,45 @@ impl PresentationState {
     pub fn apply(&mut self, stamped: &Stamped) -> Effect {
         let t = stamped.time;
         match stamped.observation {
-            Observation::SwapChainCreated { key, desc, rundown } => match self.swapchains.entry(key) {
-                Entry::Vacant(v) => {
-                    let history = if rundown { History::PreSession } else { History::Complete };
-                    v.insert(SwapChain { desc, history, ..SwapChain::placeholder(key, t) });
-                    Effect::Changed
-                }
-                Entry::Occupied(o) => {
-                    let sc = o.into_mut();
-                    // A new swapchain at the address of one whose destroy event was lost: nothing the old
-                    // one did says anything about it (see `predates`).
-                    if !rundown && sc.predates(t) {
-                        *sc =
-                            SwapChain { desc, history: History::Complete, ..SwapChain::placeholder(key, t) };
-                        return Effect::Changed;
-                    }
-                    let mut changed = sc.desc != desc;
-                    // A placeholder made by an earlier SetColorSpace1 or Present (Auto HDR sets G10 inside
-                    // CreateSwapChain, before the start event): a real start means we saw the whole life.
-                    if !rundown && sc.is_placeholder() {
-                        sc.history = History::Complete;
-                        changed = true;
-                    }
-                    sc.desc = desc;
-                    Effect::changed_if(changed)
-                }
-            },
+            Observation::SwapChainCreated { key, desc, rundown } => {
+                let (sc, inserted) = self.swapchain_or_placeholder(key, t);
+                let effect = sc.describe(desc, rundown, t);
+                if inserted { Effect::Changed } else { effect }
+            }
             Observation::SwapChainDestroyed { key } => {
-                if self.swapchains.remove(&key).is_some() {
-                    Effect::Changed
-                } else {
-                    Effect::Ignored
+                let Entry::Occupied(mut held) = self.swapchains.entry(key) else {
+                    return Effect::Ignored;
+                };
+                let sc = held.get_mut();
+                if sc.is_of_one_before(t) {
+                    return Effect::Ignored;
                 }
+                match sc.color_space_after(t) {
+                    Some((color_space, set)) => {
+                        *sc = SwapChain {
+                            color_space: Some(color_space),
+                            color_space_at: Some(set),
+                            ..SwapChain::placeholder(key, set)
+                        };
+                    }
+                    None => drop(held.remove()),
+                }
+                Effect::Changed
             }
             Observation::ColorSpaceSet { key, color_space } => {
                 let (sc, inserted) = self.swapchain_or_placeholder(key, t);
-                let changed = inserted || sc.color_space != Some(color_space);
+                // One set before the one held, delivered after it.
+                if sc.color_space_at.is_some_and(|held| t < held) {
+                    return Effect::Ignored;
+                }
+                let before = (sc.color_space, sc.own_color_space());
                 sc.color_space = Some(color_space);
-                Effect::changed_if(changed)
+                sc.color_space_at = Some(t);
+                Effect::changed_if(inserted || (sc.color_space, sc.own_color_space()) != before)
             }
-            Observation::BuffersResized { key, format, width, height } => {
-                let Some(sc) = self.swapchains.get_mut(&key) else {
+            Observation::BuffersResized { key, format, width, height, auto_hdr } => {
+                // One delivered ahead of its swapchain's start is lost: the start's description replaces it.
+                let Some(sc) = self.swapchains.get_mut(&key).filter(|sc| !sc.is_of_one_before(t)) else {
                     return Effect::Ignored;
                 };
                 let before = sc.desc;
@@ -237,6 +321,9 @@ impl PresentationState {
                 }
                 if height != 0 {
                     sc.desc.height = height;
+                }
+                if let Some(auto_hdr) = auto_hdr {
+                    sc.desc.auto_hdr = auto_hdr;
                 }
                 Effect::changed_if(sc.desc != before)
             }
@@ -378,6 +465,10 @@ mod tests {
         T0 + Duration::from_secs(secs)
     }
 
+    fn ms(millis: u64) -> MonoTime {
+        T0 + Duration::from_millis(millis)
+    }
+
     fn created(format: Format, rundown: bool) -> Observation {
         let desc = SwapChainDesc { format, width: 3440, height: 1440, ..SwapChainDesc::UNKNOWN };
         Observation::SwapChainCreated { key: KEY, desc, rundown }
@@ -385,6 +476,243 @@ mod tests {
 
     fn apply(s: &mut PresentationState, t: MonoTime, o: Observation) -> Effect {
         s.apply(&Stamped::new(t, o))
+    }
+
+    /// A swapchain start with Auto HDR attached or not, as DXGI reports it.
+    fn started(format: Format, auto_hdr: bool) -> Observation {
+        let desc = SwapChainDesc { format, width: 3440, height: 1440, auto_hdr, ..SwapChainDesc::UNKNOWN };
+        Observation::SwapChainCreated { key: KEY, desc, rundown: false }
+    }
+
+    fn color_space(color_space: u32) -> Observation {
+        Observation::ColorSpaceSet { key: KEY, color_space: ColorSpace(color_space) }
+    }
+
+    fn mode(s: &PresentationState) -> Option<PresentationMode> {
+        s.swapchain(KEY).unwrap().definitive_mode()
+    }
+
+    /// The mode after `events` arrive in each possible order: ETW delivers what was logged within one
+    /// flush in any order.
+    fn modes_in_every_order(events: &[(MonoTime, Observation)]) -> Vec<Option<PresentationMode>> {
+        fn orders(n: usize) -> Vec<Vec<usize>> {
+            if n == 0 {
+                return vec![Vec::new()];
+            }
+            let shorter = orders(n - 1);
+            (0..n)
+                .flat_map(|at| {
+                    shorter.iter().map(move |o| {
+                        let mut o = o.clone();
+                        o.insert(at, n - 1);
+                        o
+                    })
+                })
+                .collect()
+        }
+        orders(events.len())
+            .iter()
+            .map(|order| {
+                let mut s = PresentationState::new();
+                for &i in order {
+                    apply(&mut s, events[i].0, events[i].1);
+                }
+                mode(&s)
+            })
+            .collect()
+    }
+
+    const TEN_BIT: Format = Format::R10G10B10A2_UNORM;
+
+    /// Recorded from a game under Auto HDR: DXGI sets HDR10 inside `CreateSwapChain`, then logs the start
+    /// of a 10-bit swapchain with Auto HDR attached. In everything else it reads like a game presenting
+    /// HDR10 itself.
+    fn auto_hdr_ten_bit() -> PresentationState {
+        let mut s = PresentationState::new();
+        apply(&mut s, T0, color_space(12));
+        apply(&mut s, T0 + Duration::from_millis(3), started(TEN_BIT, true));
+        s
+    }
+
+    #[test]
+    fn auto_hdr_presenting_as_hdr10_is_auto_hdr() {
+        let s = auto_hdr_ten_bit();
+        assert!(!s.swapchain(KEY).unwrap().own_color_space());
+        assert_eq!(mode(&s), Some(PresentationMode::AutoHdr));
+        assert!(s.swapchain(KEY).unwrap().to_string().contains(" auto-hdr cs-by=dxgi "), "inspect shows it");
+
+        // The same events from a Windows whose start event does not say: HDR10, as before.
+        let mut s = PresentationState::new();
+        apply(&mut s, T0, color_space(12));
+        apply(&mut s, T0 + Duration::from_millis(3), started(TEN_BIT, false));
+        assert_eq!(mode(&s), Some(PresentationMode::Hdr10));
+    }
+
+    #[test]
+    fn a_game_that_sets_hdr10_itself_is_native() {
+        // Recorded from a game presenting HDR10 with Auto HDR on in Windows: the start says nothing is
+        // attached, and the game sets the color space 35 ms later.
+        let mut s = PresentationState::new();
+        apply(&mut s, T0, started(TEN_BIT, false));
+        apply(&mut s, T0 + Duration::from_millis(35), color_space(12));
+        assert!(s.swapchain(KEY).unwrap().own_color_space());
+        assert_eq!(mode(&s), Some(PresentationMode::Hdr10));
+
+        // A game Auto HDR is attached to that then sets an HDR color space of its own is taken at its
+        // word, in either encoding.
+        for (own, native) in [(12, PresentationMode::Hdr10), (18, PresentationMode::Hlg)] {
+            let mut s = auto_hdr_ten_bit();
+            assert_eq!(apply(&mut s, at(30), color_space(own)), Effect::Changed);
+            assert_eq!(mode(&s), Some(native));
+            assert!(s.swapchain(KEY).unwrap().to_string().contains(" auto-hdr cs-by=app "));
+        }
+    }
+
+    #[test]
+    fn whose_color_space_it_is_goes_by_when_it_was_set_not_when_it_arrived() {
+        let start = at(1);
+        let created = (start, started(TEN_BIT, true));
+        let dxgis = (start - Duration::from_millis(3), color_space(12));
+        let apps = |cs| (start + Duration::from_millis(35), color_space(cs));
+
+        // DXGI's own alone is the conversion, also when it arrives after the start.
+        assert_eq!(modes_in_every_order(&[created, dxgis]), [Some(PresentationMode::AutoHdr); 2]);
+        // The app's alone is the app presenting HDR, also when it arrives ahead of the start.
+        assert_eq!(modes_in_every_order(&[created, apps(12)]), [Some(PresentationMode::Hdr10); 2]);
+        // With both, the app's is the newer and holds, also when DXGI's arrives last.
+        assert_eq!(modes_in_every_order(&[created, dxgis, apps(18)]), [Some(PresentationMode::Hlg); 6]);
+        assert_eq!(modes_in_every_order(&[created, dxgis, apps(12)]), [Some(PresentationMode::Hdr10); 6]);
+
+        let mut s = PresentationState::new();
+        apply(&mut s, apps(18).0, apps(18).1);
+        assert_eq!(apply(&mut s, dxgis.0, dxgis.1), Effect::Ignored, "an older one changes nothing");
+        assert_eq!(s.swapchain(KEY).unwrap().color_space, Some(ColorSpace(18)));
+
+        // A session that starts as the swapchain is created sees its start and its rundown.
+        let Observation::SwapChainCreated { desc, .. } = created.1 else { unreachable!() };
+        let rundown = (
+            start + Duration::from_millis(5),
+            Observation::SwapChainCreated { desc, key: KEY, rundown: true },
+        );
+        assert_eq!(modes_in_every_order(&[created, dxgis, rundown]), [Some(PresentationMode::AutoHdr); 6]);
+        // Until the start arrives the color space reads as the app's, so its arrival is a change.
+        let mut s = PresentationState::new();
+        apply(&mut s, rundown.0, rundown.1);
+        apply(&mut s, dxgis.0, dxgis.1);
+        assert_eq!(mode(&s), Some(PresentationMode::Hdr10));
+        assert_eq!(apply(&mut s, created.0, created.1), Effect::Changed);
+        assert_eq!(mode(&s), Some(PresentationMode::AutoHdr));
+    }
+
+    #[test]
+    fn what_the_swapchain_that_was_at_an_address_before_did_changes_nothing_when_it_arrives_late() {
+        // Its start, rundown, resize and destroy. Not a color space it set: that is stamped before the next
+        // one's start, as DXGI's own for the next one is, so times do not tell them apart.
+        let presented = Observation::Presented { key: KEY };
+        // Auto HDR was attached to the first swapchain. The one created at its address presents HDR itself.
+        let (dxgis, first) = ((ms(0), color_space(12)), (ms(3), started(TEN_BIT, true)));
+
+        // The first one's destroy event was lost, and the second is scRGB.
+        let second = (ms(60), started(Format::R16G16B16A16_FLOAT, false));
+        let modes = modes_in_every_order(&[dxgis, first, (ms(10), presented), second, (ms(70), presented)]);
+        assert!(modes.iter().all(|m| m.is_some_and(PresentationMode::is_native_hdr)), "{modes:?}");
+
+        // It was seen, and the app set HDR10 on the second.
+        let destroyed = (ms(40), Observation::SwapChainDestroyed { key: KEY });
+        let (second, apps) = ((ms(60), started(TEN_BIT, false)), (ms(95), color_space(12)));
+        let modes = modes_in_every_order(&[dxgis, first, destroyed, second, apps]);
+        assert_eq!(modes, [Some(PresentationMode::Hdr10); 120]);
+
+        // The first one resized, and the second is scRGB.
+        let resized = Observation::BuffersResized {
+            key: KEY,
+            format: TEN_BIT,
+            width: 0,
+            height: 0,
+            auto_hdr: Some(true),
+        };
+        let scrgb = (ms(60), started(Format::R16G16B16A16_FLOAT, false));
+        let modes = modes_in_every_order(&[dxgis, first, (ms(37), resized), destroyed, scrgb]);
+        assert!(modes.iter().all(|m| m.is_some_and(PresentationMode::is_native_hdr)), "{modes:?}");
+
+        // The first one was there when the session started, so it is known from its rundown.
+        let desc = SwapChainDesc { format: TEN_BIT, auto_hdr: true, ..SwapChainDesc::UNKNOWN };
+        let rundown = (ms(5), Observation::SwapChainCreated { key: KEY, desc, rundown: true });
+        assert_eq!(modes_in_every_order(&[rundown, destroyed, scrgb]), [Some(PresentationMode::ScRgb); 6]);
+
+        let mut s = PresentationState::new();
+        apply(&mut s, second.0, second.1);
+        assert_eq!(apply(&mut s, first.0, first.1), Effect::Ignored);
+        assert_eq!(apply(&mut s, destroyed.0, destroyed.1), Effect::Ignored);
+        assert_eq!(s.swapchain(KEY).unwrap().desc.format, TEN_BIT);
+        // The first one's end leaves what the app has already set on the second.
+        let mut s = PresentationState::new();
+        apply(&mut s, first.0, first.1);
+        apply(&mut s, apps.0, apps.1);
+        assert_eq!(apply(&mut s, destroyed.0, destroyed.1), Effect::Changed);
+        let sc = s.swapchain(KEY).unwrap();
+        assert_eq!(
+            (sc.color_space, sc.desc, sc.started),
+            (Some(ColorSpace(12)), SwapChainDesc::UNKNOWN, None)
+        );
+    }
+
+    #[test]
+    fn an_sdr_color_space_of_the_apps_own_leaves_auto_hdr_converting() {
+        let mut s = auto_hdr_ten_bit();
+        apply(&mut s, at(30), color_space(0));
+        assert!(s.swapchain(KEY).unwrap().own_color_space());
+        assert_eq!(mode(&s), Some(PresentationMode::AutoHdr));
+        // And one never set at all (the event with DXGI's own was lost).
+        let mut s = PresentationState::new();
+        apply(&mut s, T0, started(TEN_BIT, true));
+        assert_eq!(mode(&s), Some(PresentationMode::AutoHdr));
+    }
+
+    #[test]
+    fn an_fp16_swapchain_is_native_scrgb_whatever_is_attached() {
+        let mut s = PresentationState::new();
+        apply(&mut s, T0, started(Format::R16G16B16A16_FLOAT, true));
+        assert_eq!(mode(&s), Some(PresentationMode::ScRgb));
+        apply(&mut s, at(1), color_space(1));
+        assert_eq!(mode(&s), Some(PresentationMode::ScRgb));
+    }
+
+    #[test]
+    fn a_resize_says_whether_auto_hdr_is_still_attached() {
+        let resize = |auto_hdr| Observation::BuffersResized {
+            key: KEY,
+            format: TEN_BIT,
+            width: 0,
+            height: 0,
+            auto_hdr,
+        };
+        let mut s = auto_hdr_ten_bit();
+        assert_eq!(apply(&mut s, at(1), resize(None)), Effect::Refreshed, "an event that does not say");
+        assert_eq!(mode(&s), Some(PresentationMode::AutoHdr));
+        assert_eq!(apply(&mut s, at(2), resize(Some(true))), Effect::Refreshed);
+        assert_eq!(apply(&mut s, at(3), resize(Some(false))), Effect::Changed);
+        assert_eq!(mode(&s), Some(PresentationMode::Hdr10));
+        assert_eq!(apply(&mut s, at(4), resize(Some(true))), Effect::Changed);
+        assert_eq!(mode(&s), Some(PresentationMode::AutoHdr));
+    }
+
+    #[test]
+    fn a_swapchain_from_before_the_session_is_not_auto_hdr_on_dxgis_word_alone() {
+        // Who set its color space is not known, so it is left to the evidence that decided before.
+        let mut s = PresentationState::new();
+        let desc = SwapChainDesc { format: TEN_BIT, auto_hdr: true, ..SwapChainDesc::UNKNOWN };
+        apply(&mut s, T0, Observation::SwapChainCreated { key: KEY, desc, rundown: true });
+        let sc = s.swapchain(KEY).unwrap();
+        assert_eq!((sc.definitive_mode(), sc.tentative_mode()), (None, PresentationMode::Unknown));
+        // A color space seen set on it is the app's own, also when it arrives ahead of the rundown.
+        let rundown = (at(1), Observation::SwapChainCreated { key: KEY, desc, rundown: true });
+        let presented = (at(1) + Duration::from_millis(5), Observation::Presented { key: KEY });
+        let apps = (at(1) + Duration::from_millis(10), color_space(12));
+        assert_eq!(modes_in_every_order(&[rundown, presented, apps]), [Some(PresentationMode::Hdr10); 6]);
+        // Also one set before the rundown was logged: the rundown is asked for seconds into the session.
+        let earlier = (at(1) - Duration::from_secs(2), color_space(12));
+        assert_eq!(modes_in_every_order(&[rundown, earlier]), [Some(PresentationMode::Hdr10); 2]);
     }
 
     #[test]
@@ -431,6 +759,20 @@ mod tests {
         let desc = SwapChainDesc { format: Format::B8G8R8A8_UNORM, ..SwapChainDesc::UNKNOWN };
         apply(&mut s, at(5), Observation::SwapChainCreated { key: other, desc, rundown: false });
         assert_eq!(s.swapchain(other).unwrap().color_space, None);
+    }
+
+    #[test]
+    fn a_color_space_the_app_set_on_the_new_swapchain_at_a_recycled_address_is_kept() {
+        // The old swapchain's destroy event was lost, and the HDR10 the app set on the new one arrived
+        // ahead of the new one's start.
+        let mut s = PresentationState::new();
+        apply(&mut s, T0, started(Format::B8G8R8A8_UNORM, false));
+        apply(&mut s, at(1), Observation::Presented { key: KEY });
+        apply(&mut s, at(5) + Duration::from_millis(35), color_space(12));
+        assert_eq!(apply(&mut s, at(5), started(TEN_BIT, true)), Effect::Changed);
+        let sc = s.swapchain(KEY).unwrap();
+        assert_eq!((sc.first_seen, sc.last_present, sc.presents), (at(5), None, 0));
+        assert_eq!(sc.definitive_mode(), Some(PresentationMode::Hdr10));
     }
 
     #[test]
@@ -509,7 +851,13 @@ mod tests {
     fn resize_keeps_unspecified_fields() {
         let mut s = PresentationState::new();
         apply(&mut s, T0, created(Format::B8G8R8A8_UNORM, false));
-        let resize = |format, width, height| Observation::BuffersResized { key: KEY, format, width, height };
+        let resize = |format, width, height| Observation::BuffersResized {
+            key: KEY,
+            format,
+            width,
+            height,
+            auto_hdr: None,
+        };
         assert_eq!(apply(&mut s, T0, resize(Format::R16G16B16A16_FLOAT, 0, 0)), Effect::Changed);
         assert_eq!(apply(&mut s, T0, resize(Format::UNKNOWN, 1920, 1080)), Effect::Changed);
         let desc = s.swapchain(KEY).unwrap().desc;

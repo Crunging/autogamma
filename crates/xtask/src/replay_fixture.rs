@@ -8,7 +8,9 @@
 //!
 //! Presents are thinned to one per [`PRESENT_SPACING_MS`] per swapchain. The last present before every
 //! longer gap is kept, so when each swapchain went idle stays exact. A `SetColorSpace1` that repeats the
-//! swapchain's current color space (Chromium sets it every frame) changes nothing and is dropped.
+//! swapchain's current color space (Chromium sets it every frame) is dropped. The service forwards a
+//! swapchain's color spaces in the order they were set, so a repeat only moves the time the one held was
+//! set. That says whose it is where Auto HDR is attached, and a fixture does not say whether it is.
 //!
 //! A capture can go on after the window leaves the front, with other apps; `until` ends the fixture there.
 
@@ -224,7 +226,7 @@ impl Writer<'_> {
                         writeln!(self.out, "{t} color-space {} {}", self.ids.swapchain(key), color_space.0)?;
                     }
                 }
-                Observation::BuffersResized { key, format, width, height } if ours(key) => {
+                Observation::BuffersResized { key, format, width, height, .. } if ours(key) => {
                     writeln!(
                         self.out,
                         "{t} resize {} {} {width}x{height}",
@@ -304,8 +306,12 @@ mod tests {
     /// either side of the cut.
     fn reduced(until: Option<u64>) -> Vec<String> {
         let key = SwapChainKey::new(GPU.0, 0xA);
-        let desc =
-            SwapChainDesc { hwnd: None, format: Format::B8G8R8A8_UNORM, width: 1930, height: 1187, flags: 0 };
+        let desc = SwapChainDesc {
+            format: Format::B8G8R8A8_UNORM,
+            width: 1930,
+            height: 1187,
+            ..SwapChainDesc::UNKNOWN
+        };
         let events = vec![
             Stamped::new(at(0), Observation::SwapChainCreated { key, desc, rundown: false }),
             Stamped::new(at(1), Observation::Presented { key }),

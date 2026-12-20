@@ -134,8 +134,13 @@ fn parse(text: &str) -> Fixture {
                         let (width, height) = size(args[2]);
                         let flags =
                             u32::from_str_radix(args[3].trim_start_matches("flags=0x"), 16).expect("flags");
-                        let desc =
-                            SwapChainDesc { hwnd: None, format: Format(num(args[1])), width, height, flags };
+                        let desc = SwapChainDesc {
+                            format: Format(num(args[1])),
+                            width,
+                            height,
+                            flags,
+                            ..SwapChainDesc::UNKNOWN
+                        };
                         Observation::SwapChainCreated { key: key(), desc, rundown: args[4] == "pre-session" }
                     }
                     ("color-space", 2) => {
@@ -149,6 +154,7 @@ fn parse(text: &str) -> Fixture {
                             format: Format(num(args[1])),
                             width,
                             height,
+                            auto_hdr: None,
                         }
                     }
                     ("destroy", 1) => Observation::SwapChainDestroyed { key: key() },
