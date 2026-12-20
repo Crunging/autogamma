@@ -315,7 +315,7 @@ fn swapchain_desc(r: &mut Reader<'_>) -> Result<(u64, SwapChainDesc), Problem> {
 /// Windows 10 1507 to Windows 11 26H1 the swapchain template only ever grew at its end, and so did the
 /// resize template from Windows 10 1607 on. A payload long enough to hold the mask holds it here. (The
 /// resize of Windows 10 1507 and 1511 had one more array of handles, so a long one of theirs would be
-/// misread. Those have no HDR.)
+/// misread. autogamma needs Windows 11.)
 fn effects(r: &mut Reader<'_>, lead: usize, handles: usize, counts: usize) -> Option<bool> {
     r.skip(lead).ok()?;
     r.skip_ptrs(handles).ok()?;

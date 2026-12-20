@@ -107,8 +107,7 @@ impl SwapChain {
 
     /// Takes in what a start event logged at `t` says of the swapchain, or a rundown's event.
     fn describe(&mut self, desc: SwapChainDesc, rundown: bool, t: MonoTime) -> Effect {
-        // The start of the swapchain that was at this address before the one held, delivered late.
-        if !rundown && self.started.is_some_and(|held| t < held) {
+        if self.is_of_one_before(t) {
             return Effect::Ignored;
         }
         // A new swapchain at the address of one whose destroy event was lost: nothing the old one did
@@ -136,6 +135,13 @@ impl SwapChain {
         }
         self.desc = desc;
         Effect::changed_if((self.desc, self.history, self.own_color_space()) != before)
+    }
+
+    /// Whether an event stamped `t` is of the swapchain that was at this address before the one held,
+    /// delivered late: its start, rundown, resize or destroy. One of the held swapchain's own comes after
+    /// its start.
+    fn is_of_one_before(&self, t: MonoTime) -> bool {
+        self.started.is_some_and(|started| t < started)
     }
 
     /// The color space held and when it was set, if that was after `t`. The swapchain that was here at `t`
@@ -275,8 +281,7 @@ impl PresentationState {
                     return Effect::Ignored;
                 };
                 let sc = held.get_mut();
-                // The end of the swapchain that was at this address before the one held, delivered late.
-                if sc.started.is_some_and(|started| t < started) {
+                if sc.is_of_one_before(t) {
                     return Effect::Ignored;
                 }
                 match sc.color_space_after(t) {
@@ -304,7 +309,7 @@ impl PresentationState {
             }
             Observation::BuffersResized { key, format, width, height, auto_hdr } => {
                 // One delivered ahead of its swapchain's start is lost: the start's description replaces it.
-                let Some(sc) = self.swapchains.get_mut(&key) else {
+                let Some(sc) = self.swapchains.get_mut(&key).filter(|sc| !sc.is_of_one_before(t)) else {
                     return Effect::Ignored;
                 };
                 let before = sc.desc;
@@ -601,6 +606,8 @@ mod tests {
 
     #[test]
     fn what_the_swapchain_that_was_at_an_address_before_did_changes_nothing_when_it_arrives_late() {
+        // Its start, rundown, resize and destroy. Not a color space it set: that is stamped before the next
+        // one's start, as DXGI's own for the next one is, so times do not tell them apart.
         let presented = Observation::Presented { key: KEY };
         // Auto HDR was attached to the first swapchain. The one created at its address presents HDR itself.
         let (dxgis, first) = ((ms(0), color_space(12)), (ms(3), started(TEN_BIT, true)));
@@ -615,6 +622,23 @@ mod tests {
         let (second, apps) = ((ms(60), started(TEN_BIT, false)), (ms(95), color_space(12)));
         let modes = modes_in_every_order(&[dxgis, first, destroyed, second, apps]);
         assert_eq!(modes, [Some(PresentationMode::Hdr10); 120]);
+
+        // The first one resized, and the second is scRGB.
+        let resized = Observation::BuffersResized {
+            key: KEY,
+            format: TEN_BIT,
+            width: 0,
+            height: 0,
+            auto_hdr: Some(true),
+        };
+        let scrgb = (ms(60), started(Format::R16G16B16A16_FLOAT, false));
+        let modes = modes_in_every_order(&[dxgis, first, (ms(37), resized), destroyed, scrgb]);
+        assert!(modes.iter().all(|m| m.is_some_and(PresentationMode::is_native_hdr)), "{modes:?}");
+
+        // The first one was there when the session started, so it is known from its rundown.
+        let desc = SwapChainDesc { format: TEN_BIT, auto_hdr: true, ..SwapChainDesc::UNKNOWN };
+        let rundown = (ms(5), Observation::SwapChainCreated { key: KEY, desc, rundown: true });
+        assert_eq!(modes_in_every_order(&[rundown, destroyed, scrgb]), [Some(PresentationMode::ScRgb); 6]);
 
         let mut s = PresentationState::new();
         apply(&mut s, second.0, second.1);
