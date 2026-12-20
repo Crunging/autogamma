@@ -722,7 +722,7 @@ impl<D: RampDevice> GammaController<D> {
 
     /// Puts `ramp` on `display` as one step of a fade between identity and `whole`, and guards it.
     /// Unlike [`set`](Self::set), nothing is read before or after: the next step, or the `set`
-    /// that ends a fade, follows within moments, and a fade is some forty of these.
+    /// that ends a fade, follows within moments, and a fade is some thirty of these.
     ///
     /// A display can drop writes part of the way through, the identity that ends the fade among
     /// them, and then shows a step that was written earlier. `whole` is what tells that step from
