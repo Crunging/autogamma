@@ -33,7 +33,8 @@ pub struct SwapChain {
     /// When [`color_space`](Self::color_space) was set. The newest one holds, whatever order the events
     /// arrive in.
     pub color_space_at: Option<MonoTime>,
-    /// When the start event was logged, if it has been seen. A rundown is not one.
+    /// When the start event was logged, if it has been seen: the newest one's, where an address was used
+    /// again. A rundown is not one.
     pub started: Option<MonoTime>,
     pub history: History,
     pub first_seen: MonoTime,
@@ -67,7 +68,7 @@ impl SwapChain {
     ///
     /// Anything stamped at `t` or later is the new swapchain's, delivered ahead of its start: an
     /// address is only reused once the swapchain at it is gone. So is a placeholder that an early
-    /// `SetColorSpace1` made with no present before `t`: Auto HDR sets G10 inside `CreateSwapChain`,
+    /// `SetColorSpace1` made with no present before `t`: Auto HDR sets one inside `CreateSwapChain`,
     /// just before the start event is logged.
     fn predates(&self, t: MonoTime) -> bool {
         (!self.is_placeholder() && self.first_seen < t) || self.last_present.is_some_and(|p| p < t)
@@ -106,12 +107,14 @@ impl SwapChain {
 
     /// Takes in what a start event logged at `t` says of the swapchain, or a rundown's event.
     fn describe(&mut self, desc: SwapChainDesc, rundown: bool, t: MonoTime) -> Effect {
+        // The start of the swapchain that was at this address before the one held, delivered late.
+        if !rundown && self.started.is_some_and(|held| t < held) {
+            return Effect::Ignored;
+        }
         // A new swapchain at the address of one whose destroy event was lost: nothing the old one did
-        // says anything about it (see `predates`). A color space stamped after this start is the new
-        // one's, set by the app and delivered ahead of the start.
+        // says anything about it (see `predates`), but for a color space set after this start.
         if !rundown && self.predates(t) {
-            let color_space_at = self.color_space_at.filter(|&set| set > t);
-            let color_space = color_space_at.and(self.color_space);
+            let (color_space, color_space_at) = self.color_space_after(t).unzip();
             *self = Self {
                 desc,
                 color_space,
@@ -133,6 +136,13 @@ impl SwapChain {
         }
         self.desc = desc;
         Effect::changed_if((self.desc, self.history, self.own_color_space()) != before)
+    }
+
+    /// The color space held and when it was set, if that was after `t`. The swapchain that was here at `t`
+    /// is known to be gone, so it is one the app set on the next at this address, delivered ahead of that
+    /// one's start.
+    fn color_space_after(&self, t: MonoTime) -> Option<(ColorSpace, MonoTime)> {
+        self.color_space.zip(self.color_space_at).filter(|&(_, set)| set > t)
     }
 
     /// Whether the app set [`color_space`](Self::color_space) itself.
@@ -261,11 +271,25 @@ impl PresentationState {
                 if inserted { Effect::Changed } else { effect }
             }
             Observation::SwapChainDestroyed { key } => {
-                if self.swapchains.remove(&key).is_some() {
-                    Effect::Changed
-                } else {
-                    Effect::Ignored
+                let Entry::Occupied(mut held) = self.swapchains.entry(key) else {
+                    return Effect::Ignored;
+                };
+                let sc = held.get_mut();
+                // The end of the swapchain that was at this address before the one held, delivered late.
+                if sc.started.is_some_and(|started| t < started) {
+                    return Effect::Ignored;
                 }
+                match sc.color_space_after(t) {
+                    Some((color_space, set)) => {
+                        *sc = SwapChain {
+                            color_space: Some(color_space),
+                            color_space_at: Some(set),
+                            ..SwapChain::placeholder(key, set)
+                        };
+                    }
+                    None => drop(held.remove()),
+                }
+                Effect::Changed
             }
             Observation::ColorSpaceSet { key, color_space } => {
                 let (sc, inserted) = self.swapchain_or_placeholder(key, t);
@@ -279,6 +303,7 @@ impl PresentationState {
                 Effect::changed_if(inserted || (sc.color_space, sc.own_color_space()) != before)
             }
             Observation::BuffersResized { key, format, width, height, auto_hdr } => {
+                // One delivered ahead of its swapchain's start is lost: the start's description replaces it.
                 let Some(sc) = self.swapchains.get_mut(&key) else {
                     return Effect::Ignored;
                 };
@@ -435,6 +460,10 @@ mod tests {
         T0 + Duration::from_secs(secs)
     }
 
+    fn ms(millis: u64) -> MonoTime {
+        T0 + Duration::from_millis(millis)
+    }
+
     fn created(format: Format, rundown: bool) -> Observation {
         let desc = SwapChainDesc { format, width: 3440, height: 1440, ..SwapChainDesc::UNKNOWN };
         Observation::SwapChainCreated { key: KEY, desc, rundown }
@@ -553,6 +582,55 @@ mod tests {
         apply(&mut s, apps(18).0, apps(18).1);
         assert_eq!(apply(&mut s, dxgis.0, dxgis.1), Effect::Ignored, "an older one changes nothing");
         assert_eq!(s.swapchain(KEY).unwrap().color_space, Some(ColorSpace(18)));
+
+        // A session that starts as the swapchain is created sees its start and its rundown.
+        let Observation::SwapChainCreated { desc, .. } = created.1 else { unreachable!() };
+        let rundown = (
+            start + Duration::from_millis(5),
+            Observation::SwapChainCreated { desc, key: KEY, rundown: true },
+        );
+        assert_eq!(modes_in_every_order(&[created, dxgis, rundown]), [Some(PresentationMode::AutoHdr); 6]);
+        // Until the start arrives the color space reads as the app's, so its arrival is a change.
+        let mut s = PresentationState::new();
+        apply(&mut s, rundown.0, rundown.1);
+        apply(&mut s, dxgis.0, dxgis.1);
+        assert_eq!(mode(&s), Some(PresentationMode::Hdr10));
+        assert_eq!(apply(&mut s, created.0, created.1), Effect::Changed);
+        assert_eq!(mode(&s), Some(PresentationMode::AutoHdr));
+    }
+
+    #[test]
+    fn what_the_swapchain_that_was_at_an_address_before_did_changes_nothing_when_it_arrives_late() {
+        let presented = Observation::Presented { key: KEY };
+        // Auto HDR was attached to the first swapchain. The one created at its address presents HDR itself.
+        let (dxgis, first) = ((ms(0), color_space(12)), (ms(3), started(TEN_BIT, true)));
+
+        // The first one's destroy event was lost, and the second is scRGB.
+        let second = (ms(60), started(Format::R16G16B16A16_FLOAT, false));
+        let modes = modes_in_every_order(&[dxgis, first, (ms(10), presented), second, (ms(70), presented)]);
+        assert!(modes.iter().all(|m| m.is_some_and(PresentationMode::is_native_hdr)), "{modes:?}");
+
+        // It was seen, and the app set HDR10 on the second.
+        let destroyed = (ms(40), Observation::SwapChainDestroyed { key: KEY });
+        let (second, apps) = ((ms(60), started(TEN_BIT, false)), (ms(95), color_space(12)));
+        let modes = modes_in_every_order(&[dxgis, first, destroyed, second, apps]);
+        assert_eq!(modes, [Some(PresentationMode::Hdr10); 120]);
+
+        let mut s = PresentationState::new();
+        apply(&mut s, second.0, second.1);
+        assert_eq!(apply(&mut s, first.0, first.1), Effect::Ignored);
+        assert_eq!(apply(&mut s, destroyed.0, destroyed.1), Effect::Ignored);
+        assert_eq!(s.swapchain(KEY).unwrap().desc.format, TEN_BIT);
+        // The first one's end leaves what the app has already set on the second.
+        let mut s = PresentationState::new();
+        apply(&mut s, first.0, first.1);
+        apply(&mut s, apps.0, apps.1);
+        assert_eq!(apply(&mut s, destroyed.0, destroyed.1), Effect::Changed);
+        let sc = s.swapchain(KEY).unwrap();
+        assert_eq!(
+            (sc.color_space, sc.desc, sc.started),
+            (Some(ColorSpace(12)), SwapChainDesc::UNKNOWN, None)
+        );
     }
 
     #[test]
@@ -608,6 +686,9 @@ mod tests {
         let presented = (at(1) + Duration::from_millis(5), Observation::Presented { key: KEY });
         let apps = (at(1) + Duration::from_millis(10), color_space(12));
         assert_eq!(modes_in_every_order(&[rundown, presented, apps]), [Some(PresentationMode::Hdr10); 6]);
+        // Also one set before the rundown was logged: the rundown is asked for seconds into the session.
+        let earlier = (at(1) - Duration::from_secs(2), color_space(12));
+        assert_eq!(modes_in_every_order(&[rundown, earlier]), [Some(PresentationMode::Hdr10); 2]);
     }
 
     #[test]
