@@ -552,7 +552,13 @@ mod tests {
         tray.observe(T0, Observation::ColorSpaceSet { key, color_space: ColorSpace(12) });
         tray.observe(
             T0,
-            Observation::BuffersResized { key, format: Format::R10G10B10A2_UNORM, width: 0, height: 0 },
+            Observation::BuffersResized {
+                key,
+                format: Format::R10G10B10A2_UNORM,
+                width: 0,
+                height: 0,
+                auto_hdr: None,
+            },
         );
         tray.decoding(GPU, 0.0..1.0);
         assert!(tray.hdr_video(GPU, at(60.0)), "an HDR10 page counts too");
@@ -650,7 +656,13 @@ mod tests {
         };
         let created = |rundown| Observation::SwapChainCreated { key, desc, rundown };
         let destroyed = Observation::SwapChainDestroyed { key };
-        let sdr = Observation::BuffersResized { key, format: Format::B8G8R8A8_UNORM, width: 0, height: 0 };
+        let sdr = Observation::BuffersResized {
+            key,
+            format: Format::B8G8R8A8_UNORM,
+            width: 0,
+            height: 0,
+            auto_hdr: None,
+        };
         let exited = Observation::ProcessExited { pid: GPU };
         let started = Observation::ProcessStarted { pid: GPU };
         // What happened while the link was down, and whether the service restarted meanwhile.

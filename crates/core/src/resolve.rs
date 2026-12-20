@@ -474,8 +474,13 @@ mod tests {
             (width, height): (u32, u32),
             t: MonoTime,
         ) -> &mut Self {
-            let desc =
-                SwapChainDesc { hwnd: (hwnd != 0).then_some(Hwnd(hwnd)), format, width, height, flags: 0 };
+            let desc = SwapChainDesc {
+                hwnd: (hwnd != 0).then_some(Hwnd(hwnd)),
+                format,
+                width,
+                height,
+                ..SwapChainDesc::UNKNOWN
+            };
             self.at(t, Observation::SwapChainCreated { key: SwapChainKey::new(pid, ptr), desc, rundown })
         }
 
@@ -488,8 +493,13 @@ mod tests {
             (width, height): (u32, u32),
             t: MonoTime,
         ) -> &mut Self {
-            let desc =
-                SwapChainDesc { hwnd: None, format, width, height, flags: SwapChainDesc::FULLSCREEN_VIDEO };
+            let desc = SwapChainDesc {
+                format,
+                width,
+                height,
+                flags: SwapChainDesc::FULLSCREEN_VIDEO,
+                ..SwapChainDesc::UNKNOWN
+            };
             self.at(
                 t,
                 Observation::SwapChainCreated { key: SwapChainKey::new(pid, ptr), desc, rundown: false },
@@ -673,9 +683,10 @@ mod tests {
         let mut w = World::new();
         w.create(100, 0xA, B8G8R8A8, false, 0, T0);
         let key = SwapChainKey::new(100, 0xA);
-        w.at(T0, Observation::BuffersResized { key, format: FP16, width: 0, height: 0 });
+        w.at(T0, Observation::BuffersResized { key, format: FP16, width: 0, height: 0, auto_hdr: None });
         assert_eq!(w.resolve(1, 100, T0).mode, ScRgb);
-        w.at(T0, Observation::BuffersResized { key, format: Format::UNKNOWN, width: 1920, height: 1080 });
+        let (format, width, height) = (Format::UNKNOWN, 1920, 1080);
+        w.at(T0, Observation::BuffersResized { key, format, width, height, auto_hdr: None });
         assert_eq!(w.resolve(1, 100, T0).mode, ScRgb);
     }
 
@@ -728,6 +739,26 @@ mod tests {
     }
 
     #[test]
+    fn auto_hdr_presenting_as_hdr10_outranks_the_hdr10_surface_dwm_sees() {
+        // Recorded from a game under Auto HDR on a 10-bit swapchain: DWM composes HDR10 for its window.
+        let mut w = World::new();
+        let desc = SwapChainDesc {
+            hwnd: Some(Hwnd(0x500)),
+            format: R10G10B10A2,
+            width: 3440,
+            height: 1440,
+            flags: 0x842,
+            auto_hdr: true,
+        };
+        let created =
+            Observation::SwapChainCreated { key: SwapChainKey::new(100, 0xA), desc, rundown: false };
+        w.color_space(100, 0xA, 12, T0).at(T0, created).dwm(0x500, 0x77, R10G10B10A2, 12, T0);
+        let v = w.resolve(0x500, 100, T0);
+        assert_eq!((v.mode, v.source), (AutoHdr, Source::Dxgi));
+        assert_eq!(v.others, [(Source::Dwm, Hdr10)]);
+    }
+
+    #[test]
     fn native_fp16_scrgb_is_not_auto_hdr() {
         let mut w = World::new();
         w.create(100, 0xA, FP16, false, 0x500, T0).color_space(100, 0xA, 1, T0);
@@ -741,7 +772,8 @@ mod tests {
         assert_eq!(w.resolve(0x500, 100, T0).mode, AutoHdr);
         let key = SwapChainKey::new(100, 0xA);
         w.color_space(100, 0xA, 0, at(30.0));
-        w.at(at(30.0), Observation::BuffersResized { key, format: R10G10B10A2, width: 3440, height: 1440 });
+        let (format, width, height) = (R10G10B10A2, 3440, 1440);
+        w.at(at(30.0), Observation::BuffersResized { key, format, width, height, auto_hdr: None });
         w.color_space(100, 0xA, 12, at(30.0));
         assert_eq!(w.resolve(0x500, 100, at(31.0)).mode, Hdr10);
     }
@@ -1002,6 +1034,7 @@ mod tests {
                 width: 640,
                 height: 360,
                 flags: SwapChainDesc::FULLSCREEN_VIDEO,
+                auto_hdr: false,
             };
             let key = SwapChainKey::new(10, 2);
             w.at(T0, Observation::SwapChainCreated { key, desc, rundown: false });

@@ -224,7 +224,7 @@ impl Writer<'_> {
                         writeln!(self.out, "{t} color-space {} {}", self.ids.swapchain(key), color_space.0)?;
                     }
                 }
-                Observation::BuffersResized { key, format, width, height } if ours(key) => {
+                Observation::BuffersResized { key, format, width, height, .. } if ours(key) => {
                     writeln!(
                         self.out,
                         "{t} resize {} {} {width}x{height}",
@@ -304,8 +304,12 @@ mod tests {
     /// either side of the cut.
     fn reduced(until: Option<u64>) -> Vec<String> {
         let key = SwapChainKey::new(GPU.0, 0xA);
-        let desc =
-            SwapChainDesc { hwnd: None, format: Format::B8G8R8A8_UNORM, width: 1930, height: 1187, flags: 0 };
+        let desc = SwapChainDesc {
+            format: Format::B8G8R8A8_UNORM,
+            width: 1930,
+            height: 1187,
+            ..SwapChainDesc::UNKNOWN
+        };
         let events = vec![
             Stamped::new(at(0), Observation::SwapChainCreated { key, desc, rundown: false }),
             Stamped::new(at(1), Observation::Presented { key }),

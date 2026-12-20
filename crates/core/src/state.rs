@@ -30,6 +30,9 @@ pub struct SwapChain {
     pub key: SwapChainKey,
     pub desc: SwapChainDesc,
     pub color_space: Option<ColorSpace>,
+    /// Whether the app set [`color_space`](Self::color_space): it did if the swapchain's start or rundown
+    /// had been seen by then. Auto HDR sets one inside `CreateSwapChain`, before the start event is logged.
+    pub own_color_space: bool,
     pub history: History,
     pub first_seen: MonoTime,
     pub last_present: Option<MonoTime>,
@@ -42,6 +45,7 @@ impl SwapChain {
             key,
             desc: SwapChainDesc::UNKNOWN,
             color_space: None,
+            own_color_space: false,
             history: History::PreSession,
             first_seen: t,
             last_present: None,
@@ -69,16 +73,32 @@ impl SwapChain {
     /// The mode DXGI is certain of, or `None` when the color space may have been set before we watched.
     #[must_use]
     pub fn definitive_mode(&self) -> Option<PresentationMode> {
-        match (self.color_space, self.history) {
-            (Some(cs), _) => Some(cs.mode().refine(self.desc.format)),
-            (None, History::PreSession) => None,
+        let mode = match (self.color_space, self.history) {
+            (Some(cs), _) => cs.mode().refine(self.desc.format),
+            (None, History::PreSession) => return None,
             // Never called SetColorSpace1: DXGI's default is G10 for FP16 swapchains, G22 otherwise.
-            (None, History::Complete) => Some(if self.desc.format.kind() == FormatKind::Fp16 {
+            (None, History::Complete) if self.desc.format.kind() == FormatKind::Fp16 => {
                 PresentationMode::ScRgb
-            } else {
-                PresentationMode::Sdr
-            }),
-        }
+            }
+            (None, History::Complete) => PresentationMode::Sdr,
+        };
+        Some(if self.auto_hdr_converts(mode) { PresentationMode::AutoHdr } else { mode })
+    }
+
+    /// Whether Auto HDR is what makes this swapchain's output HDR, given the `mode` its color space says.
+    ///
+    /// DXGI attaches Auto HDR when the swapchain is created and sets the color space the conversion
+    /// presents in: G10 for an 8-bit swapchain, which no app could mean, but HDR10 for a 10-bit one, which
+    /// is what a game presenting HDR10 itself sets too. With Auto HDR attached the output is the
+    /// conversion's, unless the app has said it presents HDR itself:
+    ///
+    /// - by setting an HDR color space of its own. A game on which Auto HDR was attached and which is then
+    ///   switched to HDR in its settings does that, and from then on it is native.
+    /// - by its format. An FP16 swapchain is scRGB with no call for the app to make, so nothing would show
+    ///   that it presents HDR itself.
+    fn auto_hdr_converts(&self, mode: PresentationMode) -> bool {
+        let own_hdr = self.own_color_space && mode.is_native_hdr();
+        self.desc.auto_hdr && !own_hdr && self.desc.format.kind() != FormatKind::Fp16
     }
 
     /// Best guess from the format alone, for swapchains that predate the session.
@@ -122,6 +142,9 @@ impl fmt::Display for SwapChain {
         write!(f, " {}x{}", self.desc.width, self.desc.height)?;
         if self.desc.flags != 0 {
             write!(f, " flags={:#x}", self.desc.flags)?;
+        }
+        if self.desc.auto_hdr {
+            f.write_str(" auto-hdr")?;
         }
         match self.desc.hwnd {
             Some(hwnd) => write!(f, " hwnd={hwnd}"),
@@ -220,11 +243,13 @@ impl PresentationState {
             }
             Observation::ColorSpaceSet { key, color_space } => {
                 let (sc, inserted) = self.swapchain_or_placeholder(key, t);
-                let changed = inserted || sc.color_space != Some(color_space);
+                let own = !sc.is_placeholder();
+                let changed = inserted || sc.color_space != Some(color_space) || sc.own_color_space != own;
                 sc.color_space = Some(color_space);
+                sc.own_color_space = own;
                 Effect::changed_if(changed)
             }
-            Observation::BuffersResized { key, format, width, height } => {
+            Observation::BuffersResized { key, format, width, height, auto_hdr } => {
                 let Some(sc) = self.swapchains.get_mut(&key) else {
                     return Effect::Ignored;
                 };
@@ -237,6 +262,9 @@ impl PresentationState {
                 }
                 if height != 0 {
                     sc.desc.height = height;
+                }
+                if let Some(auto_hdr) = auto_hdr {
+                    sc.desc.auto_hdr = auto_hdr;
                 }
                 Effect::changed_if(sc.desc != before)
             }
@@ -387,6 +415,118 @@ mod tests {
         s.apply(&Stamped::new(t, o))
     }
 
+    /// A swapchain start with Auto HDR attached or not, as DXGI reports it.
+    fn started(format: Format, auto_hdr: bool) -> Observation {
+        let desc = SwapChainDesc { format, width: 3440, height: 1440, auto_hdr, ..SwapChainDesc::UNKNOWN };
+        Observation::SwapChainCreated { key: KEY, desc, rundown: false }
+    }
+
+    fn color_space(color_space: u32) -> Observation {
+        Observation::ColorSpaceSet { key: KEY, color_space: ColorSpace(color_space) }
+    }
+
+    fn mode(s: &PresentationState) -> Option<PresentationMode> {
+        s.swapchain(KEY).unwrap().definitive_mode()
+    }
+
+    const TEN_BIT: Format = Format::R10G10B10A2_UNORM;
+
+    /// Recorded from a game under Auto HDR: DXGI sets HDR10 inside `CreateSwapChain`, then logs the start
+    /// of a 10-bit swapchain with Auto HDR attached. In everything else it reads like a game presenting
+    /// HDR10 itself.
+    fn auto_hdr_ten_bit() -> PresentationState {
+        let mut s = PresentationState::new();
+        apply(&mut s, T0, color_space(12));
+        apply(&mut s, T0 + Duration::from_millis(3), started(TEN_BIT, true));
+        s
+    }
+
+    #[test]
+    fn auto_hdr_presenting_as_hdr10_is_auto_hdr() {
+        let s = auto_hdr_ten_bit();
+        assert!(!s.swapchain(KEY).unwrap().own_color_space);
+        assert_eq!(mode(&s), Some(PresentationMode::AutoHdr));
+        assert!(s.swapchain(KEY).unwrap().to_string().contains(" auto-hdr "), "inspect shows it");
+
+        // The same events from a Windows whose start event does not say: HDR10, as before.
+        let mut s = PresentationState::new();
+        apply(&mut s, T0, color_space(12));
+        apply(&mut s, T0 + Duration::from_millis(3), started(TEN_BIT, false));
+        assert_eq!(mode(&s), Some(PresentationMode::Hdr10));
+    }
+
+    #[test]
+    fn a_game_that_sets_hdr10_itself_is_native() {
+        // Recorded from a game presenting HDR10 with Auto HDR on in Windows: the start says nothing is
+        // attached, and the game sets the color space 35 ms later.
+        let mut s = PresentationState::new();
+        apply(&mut s, T0, started(TEN_BIT, false));
+        apply(&mut s, T0 + Duration::from_millis(35), color_space(12));
+        assert!(s.swapchain(KEY).unwrap().own_color_space);
+        assert_eq!(mode(&s), Some(PresentationMode::Hdr10));
+
+        // A game Auto HDR was attached to, then switched to HDR in its settings: its own color space
+        // says it presents HDR itself, in either encoding.
+        for (own, native) in [(12, PresentationMode::Hdr10), (18, PresentationMode::Hlg)] {
+            let mut s = auto_hdr_ten_bit();
+            assert_eq!(apply(&mut s, at(30), color_space(own)), Effect::Changed);
+            assert_eq!(mode(&s), Some(native));
+        }
+    }
+
+    #[test]
+    fn an_sdr_color_space_of_the_apps_own_leaves_auto_hdr_converting() {
+        let mut s = auto_hdr_ten_bit();
+        apply(&mut s, at(30), color_space(0));
+        assert!(s.swapchain(KEY).unwrap().own_color_space);
+        assert_eq!(mode(&s), Some(PresentationMode::AutoHdr));
+        // And one never set at all (the event with DXGI's own was lost).
+        let mut s = PresentationState::new();
+        apply(&mut s, T0, started(TEN_BIT, true));
+        assert_eq!(mode(&s), Some(PresentationMode::AutoHdr));
+    }
+
+    #[test]
+    fn an_fp16_swapchain_is_native_scrgb_whatever_is_attached() {
+        let mut s = PresentationState::new();
+        apply(&mut s, T0, started(Format::R16G16B16A16_FLOAT, true));
+        assert_eq!(mode(&s), Some(PresentationMode::ScRgb));
+        apply(&mut s, at(1), color_space(1));
+        assert_eq!(mode(&s), Some(PresentationMode::ScRgb));
+    }
+
+    #[test]
+    fn a_resize_says_whether_auto_hdr_is_still_attached() {
+        let resize = |auto_hdr| Observation::BuffersResized {
+            key: KEY,
+            format: TEN_BIT,
+            width: 0,
+            height: 0,
+            auto_hdr,
+        };
+        let mut s = auto_hdr_ten_bit();
+        assert_eq!(apply(&mut s, at(1), resize(None)), Effect::Refreshed, "an event that does not say");
+        assert_eq!(mode(&s), Some(PresentationMode::AutoHdr));
+        assert_eq!(apply(&mut s, at(2), resize(Some(true))), Effect::Refreshed);
+        assert_eq!(apply(&mut s, at(3), resize(Some(false))), Effect::Changed);
+        assert_eq!(mode(&s), Some(PresentationMode::Hdr10));
+        assert_eq!(apply(&mut s, at(4), resize(Some(true))), Effect::Changed);
+        assert_eq!(mode(&s), Some(PresentationMode::AutoHdr));
+    }
+
+    #[test]
+    fn a_swapchain_from_before_the_session_is_not_auto_hdr_on_dxgis_word_alone() {
+        // Who set its color space is not known, so it is left to the evidence that decided before.
+        let mut s = PresentationState::new();
+        let desc = SwapChainDesc { format: TEN_BIT, auto_hdr: true, ..SwapChainDesc::UNKNOWN };
+        apply(&mut s, T0, Observation::SwapChainCreated { key: KEY, desc, rundown: true });
+        let sc = s.swapchain(KEY).unwrap();
+        assert_eq!((sc.definitive_mode(), sc.tentative_mode()), (None, PresentationMode::Unknown));
+        // A color space set from then on is the app's own.
+        apply(&mut s, at(1), color_space(12));
+        assert_eq!(mode(&s), Some(PresentationMode::Hdr10));
+    }
+
     #[test]
     fn placeholder_from_early_color_space_is_upgraded_by_real_start() {
         let mut s = PresentationState::new();
@@ -509,7 +649,13 @@ mod tests {
     fn resize_keeps_unspecified_fields() {
         let mut s = PresentationState::new();
         apply(&mut s, T0, created(Format::B8G8R8A8_UNORM, false));
-        let resize = |format, width, height| Observation::BuffersResized { key: KEY, format, width, height };
+        let resize = |format, width, height| Observation::BuffersResized {
+            key: KEY,
+            format,
+            width,
+            height,
+            auto_hdr: None,
+        };
         assert_eq!(apply(&mut s, T0, resize(Format::R16G16B16A16_FLOAT, 0, 0)), Effect::Changed);
         assert_eq!(apply(&mut s, T0, resize(Format::UNKNOWN, 1920, 1080)), Effect::Changed);
         let desc = s.swapchain(KEY).unwrap().desc;

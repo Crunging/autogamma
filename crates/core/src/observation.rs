@@ -13,11 +13,16 @@ pub struct SwapChainDesc {
     pub width: u32,
     pub height: u32,
     pub flags: u32,
+    /// DXGI has Windows' Auto HDR attached to the swapchain (`EffectsEnabledMask` in its events): what the
+    /// app presents is converted to HDR behind its back. False where the event does not say, as on a
+    /// Windows build whose events end before that field.
+    pub auto_hdr: bool,
 }
 
 impl SwapChainDesc {
     /// A swapchain we only know by pointer (first seen through `SetColorSpace1` or `Present`).
-    pub const UNKNOWN: Self = Self { hwnd: None, format: Format::UNKNOWN, width: 0, height: 0, flags: 0 };
+    pub const UNKNOWN: Self =
+        Self { hwnd: None, format: Format::UNKNOWN, width: 0, height: 0, flags: 0, auto_hdr: false };
 
     /// `DXGI_SWAP_CHAIN_FLAG_FULLSCREEN_VIDEO`, which Chromium and Firefox set on every video swapchain.
     pub const FULLSCREEN_VIDEO: u32 = 0x100;
@@ -44,12 +49,14 @@ pub enum Observation {
         key: SwapChainKey,
         color_space: ColorSpace,
     },
-    /// A successful `ResizeBuffers`. `Format::UNKNOWN` and zero sizes mean "unchanged".
+    /// A successful `ResizeBuffers`. `Format::UNKNOWN` and zero sizes mean "unchanged", and so does an
+    /// `auto_hdr` of `None`: the event did not say (see [`SwapChainDesc::auto_hdr`]).
     BuffersResized {
         key: SwapChainKey,
         format: Format,
         width: u32,
         height: u32,
+        auto_hdr: Option<bool>,
     },
     Presented {
         key: SwapChainKey,

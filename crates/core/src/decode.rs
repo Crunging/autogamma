@@ -118,6 +118,10 @@ pub mod dxgi {
     /// `DXGI_PRESENT_TEST` in `Present_Start`'s `Flags`: the call shows nothing. Apps make it to ask
     /// whether their window is visible (or still fullscreen) before presenting for real.
     pub const PRESENT_TEST: u32 = 0x1;
+    /// Auto HDR in `EffectsEnabledMask`: bit 1, as its `CreateEffect` event has `EffectType` 1. Recorded
+    /// as 0x2 on a game's swapchains with Auto HDR on (an 8-bit one presented as scRGB, a 10-bit one as
+    /// HDR10), and as 0 with it off, on a game presenting HDR10 itself, and on DWM's own swapchain.
+    pub const EFFECT_AUTO_HDR: u32 = 0x2;
 }
 
 pub mod dwm {
@@ -266,14 +270,18 @@ fn decode_dxgi(ev: &RawEvent<'_>, r: &mut Reader<'_>) -> Result<Option<Observati
             if hresult & 0x8000_0000 != 0 {
                 return Ok(None);
             }
-            Observation::BuffersResized { key: key(ptr), format, width, height }
+            // NewFlags, NewRedirected and NewLogicalSurfaceHandle; NewBackbufferHandles and NewFenceHandle;
+            // NewActualbufferCount and NewWinFlipProxyBufferCount.
+            let auto_hdr = effects(r, 4 + 4 + 8, buffers + 1, 1 + 1);
+            Observation::BuffersResized { key: key(ptr), format, width, height, auto_hdr }
         }
         _ => return Ok(None),
     }))
 }
 
-/// `SwapChain` start/stop/`DC_Start` share one template; everything we need precedes the second and
-/// third pointer arrays, so the tail is not required to be present.
+/// `SwapChain` start/stop/`DC_Start` share one template. Everything but `EffectsEnabledMask` precedes the
+/// second and third pointer arrays, and the events of a Windows build that ends them before that field
+/// decode without it.
 fn swapchain_desc(r: &mut Reader<'_>) -> Result<(u64, SwapChainDesc), Problem> {
     let ptr = r.ptr()?;
     r.skip_ptrs(3)?; // factory, device, output
@@ -289,7 +297,22 @@ fn swapchain_desc(r: &mut Reader<'_>) -> Result<(u64, SwapChainDesc), Problem> {
     r.skip(4 + 4)?; // Windowed, SwapEffect
     let flags = r.u32()?;
     let hwnd = (hwnd != 0).then_some(Hwnd::from_raw(hwnd));
-    Ok((ptr, SwapChainDesc { hwnd, format, width, height, flags }))
+    // Redirected, LogicalSurfaceHandle and BindId; BackbufferHandles, BackbufferEventHandles and
+    // FenceHandle; ActualBufferCount, ActualSwapEffect and WinFlipProxyBufferCount.
+    let auto_hdr = effects(r, 4 + 8 + 8, 2 * buffers + 1, 1 + 4 + 1) == Some(true);
+    Ok((ptr, SwapChainDesc { hwnd, format, width, height, flags, auto_hdr }))
+}
+
+/// Whether `EffectsEnabledMask` has Auto HDR, read from where the swapchain and resize templates stop
+/// differing in what they hold: `lead` bytes, `handles` pointers (the handle arrays and the fence handle),
+/// the fence value, `counts` bytes of buffer counts and swap effect, then seven 32-bit fields
+/// (`HybridPresentMode`, `ScanoutEligible`, `CrossAdapterTierSupport`, `CASOFallbackReason` and the proxy
+/// width, height and format) and the mask. `None` if the payload ends before the mask does.
+fn effects(r: &mut Reader<'_>, lead: usize, handles: usize, counts: usize) -> Option<bool> {
+    r.skip(lead).ok()?;
+    r.skip_ptrs(handles).ok()?;
+    r.skip(8 + counts + 7 * 4).ok()?;
+    Some(r.u32().ok()? & dxgi::EFFECT_AUTO_HDR != 0)
 }
 
 type DwmDecoder = fn(&mut Reader<'_>) -> Result<Observation, Problem>;
@@ -579,6 +602,176 @@ mod tests {
         );
     }
 
+    // Whole payloads recorded on Windows 11 26300: one game started with Auto HDR on and with it off, and
+    // another that presents HDR10 itself, started with Auto HDR on in Windows.
+
+    /// Auto HDR on, the game's first swapchain: 2x2, 8-bit, converted to FP16 (`ProxyFormat` 10).
+    const START_AUTO_HDR_EIGHT_BIT: &str = concat!(
+        "A08A33A60C020000A06ABAB00C02000080EAD4B00C02000000000000000000000202C8B934A60C02000058B937A6",
+        "0C02000000000000000000000000000000000000020000000200000000000000000000001C000000000000000000",
+        "0000010000000000000020000000BA0856000000000001000000000000000000000001000000D40B000000000000",
+        "0100000000000000B00B000000000000B40B00000000000000000000000000000000000000000000AC0B00000000",
+        "000000000000000000000204000000020000000000000000000000000000000002000000020000000A0000000200",
+        "00000100000001000000000000000001",
+    );
+    /// Auto HDR on, the swapchain the game plays in: 3440x1440, 10-bit, presented as HDR10.
+    const START_AUTO_HDR_TEN_BIT: &str = concat!(
+        "C01A55D80C0200006037BDB00C020000E0A21EA60C02000000000000000000000202C8943CD30C020000D8AC3CD3",
+        "0C02000000000000000000000000000000000000700D0000A0050000000000000000000018000000000000000000",
+        "0000010000000000000030000000A40765000000000001000000040000004208000001000000B411000000000000",
+        "0100000000000000FC13000000000000281100000000000000000000000000000000000000000000F81300000000",
+        "0000000000000000000002040000000200000000000000000000000000000000700D0000A0050000180000000200",
+        "00000100000001000000000000000001",
+    );
+    /// The same swapchain of the same game with Auto HDR off.
+    const START_AUTO_HDR_OFF: &str = concat!(
+        "30006C83B5010000803F8849B5010000707FCB4DB501000000000000000000000202B8A69483B501000048AE9483",
+        "B501000000000000000000000000000000000000700D0000A0050000000000000000000018000000000000000000",
+        "00000100000000000000300000008A0719000000000001000000040000004208000001000000D411000000000000",
+        "01000000000000000C12000000000000A81100000000000000000000000000000000000000000000981100000000",
+        "00000000000000000000020400000000000000000000000000000000000000000000000000000000000000000000",
+        "00000100000001000000000000000001",
+    );
+    /// A game that presents HDR10 itself, with Auto HDR on in Windows: 1280x720, 10-bit, six buffers.
+    const START_NATIVE_HDR: &str = concat!(
+        "2002CE5E1A00000050C7299800000000A035454D00000000000000000000000006068830AF6903000000782EAF69",
+        "030000006837AF69030000009816E25E1A000000881FE25E1A000000D81EE25E1A00000000000000000000000000",
+        "00000000000000050000D00200000000000000000000180000000000000000000000010000000000000020000000",
+        "060913000000000001000000040000004008000001000000A81C0000000000000100000000000000801C00000000",
+        "0000841C000000000000881C0000000000008C1C000000000000901C000000000000941C00000000000000000000",
+        "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000007C1C",
+        "00000000000000000000000000000604000000000000000000000000000000000000000000000000000000000000",
+        "0000000000000100000001000000000000000001",
+    );
+    /// The resize that followed [`START_AUTO_HDR_TEN_BIT`].
+    const RESIZE_AUTO_HDR: &str = concat!(
+        "C01A55D80C020000000000000202F8C63CD30C020000B8C93CD30C02000000000000000000000000000000000000",
+        "700D0000A0050000180000004208000001000000B411000000000000FC13000000000000F8130000000000002811",
+        "0000000000000000000000000000020200000000000000000000000000000000700D0000A0050000180000000200",
+        "0000",
+    );
+    /// The resize that followed [`START_AUTO_HDR_OFF`].
+    const RESIZE_AUTO_HDR_OFF: &str = concat!(
+        "30006C83B5010000000000000202C8A89483B501000078B49483B501000000000000000000000000000000000000",
+        "700D0000A0050000180000004208000001000000D411000000000000B814000000000000BC14000000000000B414",
+        "00000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000",
+        "0000",
+    );
+    /// The resize to 3440x1440 that followed [`START_NATIVE_HDR`].
+    const RESIZE_NATIVE_HDR: &str = concat!(
+        "2002CE5E1A000000000000000606C8DE8FB70000000018000F5F1A00000088F80E5F1A00000098FA0E5F1A000000",
+        "E8040F5F1A00000078010F5F1A00000000000000000000000000000000000000700D0000A0050000180000004008",
+        "000001000000A81C000000000000841E000000000000881E0000000000008C1E000000000000901E000000000000",
+        "941E000000000000981E000000000000801E00000000000000000000000000000600000000000000000000000000",
+        "0000000000000000000000000000000000000000",
+    );
+
+    fn started(payload: &str, id: u16) -> SwapChainDesc {
+        match run(Provider::Dxgi, id, 0, 1, &hex(payload)) {
+            Some(Observation::SwapChainCreated { desc, .. }) => desc,
+            other => panic!("not a swapchain: {other:?}"),
+        }
+    }
+
+    fn resized(payload: &[u8]) -> (Format, Option<bool>) {
+        match run(Provider::Dxgi, dxgi::RESIZE_BUFFERS_STOP, 0, 1, payload) {
+            Some(Observation::BuffersResized { format, auto_hdr, .. }) => (format, auto_hdr),
+            other => panic!("not a resize: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_swapchain_start_says_whether_auto_hdr_is_attached() {
+        let (eight, ten) = (Format::R8G8B8A8_UNORM, Format::R10G10B10A2_UNORM);
+        for (payload, size, format, flags, auto_hdr) in [
+            (START_AUTO_HDR_EIGHT_BIT, (2, 2), eight, 0, true),
+            (START_AUTO_HDR_TEN_BIT, (3440, 1440), ten, 0x842, true),
+            (START_AUTO_HDR_OFF, (3440, 1440), ten, 0x842, false),
+            (START_NATIVE_HDR, (1280, 720), ten, 0x840, false),
+        ] {
+            // The rundown of a swapchain made before the session has the same template.
+            for id in [dxgi::SWAPCHAIN_START, dxgi::SWAPCHAIN_DC_START] {
+                let desc = started(payload, id);
+                assert_eq!(((desc.width, desc.height), desc.format, desc.flags), (size, format, flags));
+                assert_eq!(desc.auto_hdr, auto_hdr, "{size:?} {format}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_resize_says_whether_auto_hdr_is_attached() {
+        for (payload, auto_hdr) in
+            [(RESIZE_AUTO_HDR, true), (RESIZE_AUTO_HDR_OFF, false), (RESIZE_NATIVE_HDR, false)]
+        {
+            assert_eq!(resized(&hex(payload)), (Format::R10G10B10A2_UNORM, Some(auto_hdr)));
+        }
+    }
+
+    #[test]
+    fn an_event_that_ends_before_the_effects_mask_decodes_without_it() {
+        // Wherever a shorter template may end between the last field read before and the mask's last byte.
+        let start = hex(START_AUTO_HDR_TEN_BIT);
+        let whole = started(START_AUTO_HDR_TEN_BIT, dxgi::SWAPCHAIN_START);
+        for len in 126..232 {
+            let ev = event(Provider::Dxgi, dxgi::SWAPCHAIN_START, 0, &start[..len]);
+            let Ok(Some(Decoded::Observation(Observation::SwapChainCreated { desc, .. }))) = decode(&ev)
+            else {
+                panic!("{len} bytes do not decode")
+            };
+            assert_eq!(desc, SwapChainDesc { auto_hdr: false, ..whole }, "{len} bytes");
+        }
+        assert!(started(&START_AUTO_HDR_TEN_BIT[..2 * 232], dxgi::SWAPCHAIN_START).auto_hdr);
+
+        let resize = hex(RESIZE_AUTO_HDR);
+        for len in 58..140 {
+            assert_eq!(resized(&resize[..len]), (Format::R10G10B10A2_UNORM, None), "{len} bytes");
+        }
+    }
+
+    /// A swapchain start as the manifest template lays it out, from a process with `width` pointers.
+    fn swapchain_start(width: PointerSize, buffers: u8, effects: u32) -> Vec<u8> {
+        let mut d = Vec::new();
+        let ptrs = |d: &mut Vec<u8>, count: u8| (0..count).for_each(|_| push_ptr(d, width, 0xA));
+        let u32s = |d: &mut Vec<u8>, values: &[u32]| values.iter().for_each(|v| d.extend(v.to_le_bytes()));
+        ptrs(&mut d, 4); // swapchain, factory, device, output
+        d.extend([buffers, buffers]); // UserBackbufferCount, BackbufferCount
+        ptrs(&mut d, buffers + 2); // ppBackBuffers, pPrimary, pProxyPrimary
+        u32s(&mut d, &[1920, 1080, 0, 0, 24, 0, 0, 1, 0, 0x20]); // Width to Usage
+        ptrs(&mut d, 1); // OutputWindow
+        u32s(&mut d, &[1, 4, 0x800, 1]); // Windowed, SwapEffect, Flags, Redirected
+        d.extend([0; 16]); // LogicalSurfaceHandle, BindId
+        ptrs(&mut d, 2 * buffers + 1); // BackbufferHandles, BackbufferEventHandles, FenceHandle
+        d.extend([0; 8]); // FenceValue
+        d.push(buffers); // ActualBufferCount
+        u32s(&mut d, &[4]); // ActualSwapEffect
+        d.push(buffers); // WinFlipProxyBufferCount
+        u32s(&mut d, &[0, 0, 0, 0, 1920, 1080, 24, effects, 1]); // HybridPresentMode to the upgrade reason
+        d
+    }
+
+    #[test]
+    fn the_effects_mask_is_found_whatever_the_pointer_width_and_buffer_count() {
+        for width in [PointerSize::Four, PointerSize::Eight] {
+            for buffers in 1..=8 {
+                // Auto HDR is bit 1. The other bits are other effects.
+                for (effects, auto_hdr) in [(0x2, true), (0x3, true), (0x0, false), (0x5, false)] {
+                    let data = swapchain_start(width, buffers, effects);
+                    let ev = RawEvent {
+                        pointer_size: width,
+                        ..event(Provider::Dxgi, dxgi::SWAPCHAIN_START, 0, &data)
+                    };
+                    let Ok(Some(Decoded::Observation(Observation::SwapChainCreated { desc, .. }))) =
+                        decode(&ev)
+                    else {
+                        panic!("does not decode")
+                    };
+                    assert_eq!((desc.format, desc.flags), (Format::R10G10B10A2_UNORM, 0x800));
+                    assert_eq!(desc.auto_hdr, auto_hdr, "{width:?}, {buffers} buffers, mask {effects:#x}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn dxgi_resize_buffers_with_six_buffers() {
         let data = hex(concat!(
@@ -595,6 +788,7 @@ mod tests {
                 format: Format::R10G10B10A2_UNORM,
                 width: 3440,
                 height: 1440,
+                auto_hdr: None,
             })
         );
     }

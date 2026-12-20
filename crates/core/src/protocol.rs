@@ -9,7 +9,8 @@
 //! information goes in a new variant at the end of [`ServerMessage`], so recordings of older streams
 //! still decode, and [`PROTOCOL_VERSION`] goes up, so an older client meeting a newer service stops at
 //! the greeting instead of failing on the first message it has no variant for. Protocol 3 removed
-//! fields, so recordings (`inspect --record`) made before it do not decode.
+//! fields and protocol 4 added some to a swapchain, so recordings (`inspect --record`) made before it
+//! do not decode.
 
 use std::io::{self, Read, Write};
 
@@ -20,7 +21,7 @@ use crate::video::VideoDecoded;
 use crate::{PresentationState, Stamped};
 
 /// Bumped on any incompatible change to [`ServerMessage`] or the types inside it.
-pub const PROTOCOL_VERSION: u16 = 3;
+pub const PROTOCOL_VERSION: u16 = 4;
 
 /// Snapshots are the largest messages; a few thousand objects is a few hundred KiB.
 const MAX_FRAME_LEN: usize = 16 << 20;
@@ -112,7 +113,7 @@ mod tests {
     }
 
     #[test]
-    fn variants_keep_their_places_so_recordings_from_protocol_3_on_still_decode() {
+    fn variants_keep_their_places_so_recordings_from_protocol_4_on_still_decode() {
         let tag = |m: &ServerMessage| postcard::to_stdvec(m).unwrap()[0];
         assert_eq!(tag(&ServerMessage::Hello { protocol: 1, service_version: String::new() }), 0);
         assert_eq!(tag(&ServerMessage::Snapshot(Box::default())), 1);
@@ -121,7 +122,7 @@ mod tests {
         assert_eq!(tag(&ServerMessage::Health), 3);
         let video = VideoDecoded { time: MonoTime::from_ticks(7), pid: Pid(8176) };
         assert_eq!(tag(&ServerMessage::Video(video)), 4);
-        // A protocol 3 frame, as `inspect --record` saves them: process 8176 decoded a frame that may be
+        // A protocol 4 frame, as `inspect --record` saves them: process 8176 decoded a frame that may be
         // HDR at tick 7.
         let recorded = [4u8, 7, 0xF0, 0x3F];
         assert_eq!(postcard::from_bytes::<ServerMessage>(&recorded).unwrap(), ServerMessage::Video(video));

@@ -975,6 +975,7 @@ mod tests {
             format: Format::B8G8R8A8_UNORM,
             width: 3440,
             height: 1440,
+            auto_hdr: None,
         };
         rig.state.apply(&Stamped::new(at(5.0), resized));
         let verdict = rig.tick(at(5.0)).remove(LEFT).unwrap().verdict;
