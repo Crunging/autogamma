@@ -10,8 +10,9 @@ use autogamma_display::{
 
 /// How long a correction takes to fade on or off a display: long enough to read as the picture
 /// easing over and not as a jump, short enough to be over by the time an app that has just come to
-/// the front is looked at.
-pub const FADE: Duration = Duration::from_millis(400);
+/// the front is looked at. A correction that waits 200 ms before it starts off under the app in front
+/// (`EARLY_OFF_WAIT` in the controller) is then off as the 0.5 s hold on entering HDR ends.
+pub const FADE: Duration = Duration::from_millis(300);
 
 /// How long between the ramps a fade writes. A window timer does not fire much more often.
 pub const FADE_STEP: Duration = Duration::from_millis(10);
@@ -722,14 +723,15 @@ mod tests {
         // The display takes the first half of the fade and then drops writes for a moment: the
         // steps after, and the identity the fade ends with once it finds its steps do not show.
         let ms = Duration::from_millis;
+        let half = u64::try_from(FADE.as_millis() / 2).unwrap();
         let mut b = bench();
         b.corrector.apply(&b.screen, Correction::On).unwrap();
         b.corrector.fade_to(&b.screen, Correction::Off, b.t0).unwrap();
-        for at in (10..=200).step_by(10) {
+        for at in (10..=half).step_by(10) {
             assert!(!b.step(ms(at)));
         }
         b.ramps.0.borrow_mut().ignore_writes = true;
-        for at in (210..=250).step_by(10) {
+        for at in (half + 10..=half + 50).step_by(10) {
             let _ = b.corrector.step(b.t0 + ms(at));
         }
         b.ramps.0.borrow_mut().ignore_writes = false;
@@ -747,9 +749,10 @@ mod tests {
         // A fade off loses its display after any step, for any length of time, while the guard
         // checks ten times a second.
         let ms = Duration::from_millis;
+        let fade = u64::try_from(FADE.as_millis()).unwrap();
         let mut worst = 0;
-        for last_shown in (10..400).step_by(30) {
-            for dropped in [10, 50, 100, 400] {
+        for last_shown in (10..fade).step_by(30) {
+            for dropped in [10, 50, 100, fade] {
                 let mut b = bench();
                 b.corrector.apply(&b.screen, Correction::On).unwrap();
                 b.corrector.fade_to(&b.screen, Correction::Off, b.t0).unwrap();
