@@ -10,9 +10,8 @@ use autogamma_display::{
 
 /// How long a correction takes to fade on or off a display: long enough to read as the picture
 /// easing over and not as a jump, short enough to be over by the time an app that has just come to
-/// the front is looked at. A correction that waits 200 ms before it starts off under the app in front
-/// (`EARLY_OFF_WAIT` in the controller) is then off as the 0.5 s hold on entering HDR ends.
-pub const FADE: Duration = Duration::from_millis(300);
+/// the front is looked at.
+pub const FADE: Duration = Duration::from_millis(400);
 
 /// How long between the ramps a fade writes. A window timer does not fire much more often.
 pub const FADE_STEP: Duration = Duration::from_millis(10);
