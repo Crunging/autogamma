@@ -19,10 +19,13 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, bail};
 use autogamma_release::Version;
 use windows::Win32::Foundation::{
-    ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, ERROR_SHARING_VIOLATION, ERROR_SUCCESS, GENERIC_WRITE, HANDLE,
+    ERROR_ACCESS_DENIED, ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, ERROR_SHARING_VIOLATION, ERROR_SUCCESS,
+    GENERIC_WRITE, HANDLE,
 };
+use windows::Win32::Security::SECURITY_ATTRIBUTES;
 use windows::Win32::Storage::FileSystem::{
-    DELETE, FILE_FLAG_DELETE_ON_CLOSE, FILE_SHARE_READ, MOVEFILE_DELAY_UNTIL_REBOOT, MoveFileExW,
+    CreateFileW, DELETE, FILE_FLAG_DELETE_ON_CLOSE, FILE_SHARE_NONE, FILE_SHARE_READ,
+    MOVEFILE_DELAY_UNTIL_REBOOT, MoveFileExW, OPEN_ALWAYS,
 };
 use windows::Win32::System::Registry::{
     HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
@@ -45,7 +48,7 @@ use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 
 use crate::config::{APP_DIR, rename_patiently};
 use crate::service::{DESCRIPTION, DISPLAY_NAME, SERVICE_NAME};
-use crate::win::{ComApartment, file_version, is_elevated, known_folder, size_u32, wide};
+use crate::win::{ComApartment, SecurityDescriptor, file_version, is_elevated, known_folder, size_u32, wide};
 
 /// The executables an installation consists of: the files a release ships.
 pub const BINARIES: &[&str] = autogamma_release::FILES;
@@ -291,11 +294,12 @@ fn transact(
                         // It may be running the new files still. Putting the previous ones back
                         // beneath it, or starting the previous service over it, would leave neither
                         // version whole; the new one is, for a repair to work on.
+                        tracing::error!("stopping the new version to put the previous one back: {stop:#}");
                         swapped.finish();
-                        return Err(e.context(format!(
-                            "and the new version could not be stopped to put the previous one back \
-                             ({stop:#}), so it was left in place. Restart Windows, then repair autogamma"
-                        )));
+                        return Err(anyhow::anyhow!(
+                            "{e:#}\n\nThe new version could not be stopped to put the previous one back, \
+                             so it was left in place. Restart Windows, then repair autogamma."
+                        ));
                     }
                     swapped.roll_back();
                 }
@@ -583,17 +587,18 @@ fn start_and_wait(service: &windows_service::service::Service) -> anyhow::Result
         .context("the service did not start; see %ProgramData%\\autogamma\\logs")
 }
 
-/// `path` with `suffix` appended to its file name (`autogamma.exe` → `autogamma.exe.new`).
+/// `path` with `suffix` appended to its file name (`autogamma.exe` → `autogamma.exe.staged`).
 fn sibling(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(suffix);
     PathBuf::from(name)
 }
 
-/// New files written beside the ones they replace (`autogamma.exe.new-<process ID>`), so a write that
-/// fails never leaves a half-written executable, and the binaries the payload leaves out, to be removed.
-/// Dropping it deletes whatever was not swapped in. A name of this attempt's own: a helper of an earlier
-/// version, which takes no [`SetupLock`], stages as `autogamma.exe.new`.
+/// New files written beside the ones they replace (`autogamma.exe.staged`), so a write that fails never
+/// leaves a half-written executable, and the binaries the payload leaves out, to be removed. Dropping it
+/// deletes whatever was not swapped in; the next attempt writes over what an interrupted one left. The
+/// [`SetupLock`] keeps helpers from staging at once, but not those of earlier versions, which take none:
+/// they stage as `autogamma.exe.new`.
 #[derive(Debug)]
 struct Staged {
     /// `(staged, target)` for every binary, in [`BINARIES`] order; no staged file removes the target.
@@ -608,7 +613,7 @@ impl Staged {
             let to = dir.join(name);
             let path = match payload.file(name) {
                 Some(bytes) => {
-                    let path = sibling(&to, &format!(".new-{}", std::process::id()));
+                    let path = sibling(&to, ".staged");
                     std::fs::write(&path, bytes).with_context(|| format!("writing {}", path.display()))?;
                     Some(path)
                 }
@@ -739,40 +744,74 @@ fn delete_at_reboot(path: &Path) {
 /// process.
 ///
 /// A file no one else may open while it is held, in the service's log folder, where only SYSTEM and
-/// Administrators can make one. It is deleted once let go of, so it is never there for a user who may
-/// read that folder to hold open in the next helper's way.
+/// Administrators can make one. It is deleted once let go of. One the deletion never reached (the PC
+/// lost power while it was held) lets only SYSTEM and Administrators open it, so a user who may read
+/// that folder cannot hold it open in every later helper's way.
 #[derive(Debug)]
 pub struct SetupLock {
-    _file: std::fs::File,
+    /// `None` without a folder safe to keep it in (see [`take`](Self::take)).
+    _file: Option<Owned<HANDLE>>,
 }
 
-/// How long a helper waits for another to finish: longer than a whole update, which can wait 20 s for
-/// the service to stop and as long for it to start.
-const LOCK_PATIENCE: Duration = Duration::from_mins(1);
+/// How long a helper waits for another to finish: longer than a whole update, which can take 80 s when
+/// it fails (20 s each for the new service to start and to stop, and for the previous one to stop and
+/// to start again).
+const LOCK_PATIENCE: Duration = Duration::from_mins(2);
+
+/// SYSTEM and Administrators only, not the folder's Users read: see [`SetupLock`].
+const LOCK_SDDL: &str = "D:P(A;;FA;;;SY)(A;;FA;;;BA)";
 
 impl SetupLock {
     /// Takes the lock, waiting a while for another helper to let go of it. Needs elevation.
+    ///
+    /// If the log folder cannot be made safe (someone got in the way), setup goes ahead without the
+    /// lock, as earlier versions always did: refusing would let whoever did it block setup, repair and
+    /// removal for good.
     pub fn take() -> anyhow::Result<Self> {
         if !is_elevated() {
             bail!("changing the installation needs administrator rights");
         }
-        Self::take_in(&crate::config::secure_service_log_dir()?, LOCK_PATIENCE)
+        match crate::config::secure_service_log_dir() {
+            Ok(dir) => Self::take_in(&dir, LOCK_PATIENCE),
+            Err(e) => {
+                tracing::warn!("{e:#}; going ahead without making sure no other setup is running");
+                Ok(Self { _file: None })
+            }
+        }
     }
 
     fn take_in(dir: &Path, patience: Duration) -> anyhow::Result<Self> {
         let path = dir.join("setup.lock");
+        let descriptor = SecurityDescriptor::from_sddl(LOCK_SDDL)?;
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: size_u32::<SECURITY_ATTRIBUTES>(),
+            lpSecurityDescriptor: descriptor.as_ptr().0,
+            bInheritHandle: false.into(),
+        };
         let deadline = Instant::now() + patience;
         loop {
-            let opened = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .access_mode(GENERIC_WRITE.0 | DELETE.0)
-                .share_mode(0)
-                .custom_flags(FILE_FLAG_DELETE_ON_CLOSE.0)
-                .open(&path);
+            // SAFETY: valid path; `attributes` and its descriptor outlive the call.
+            let opened = unsafe {
+                CreateFileW(
+                    &HSTRING::from(path.as_os_str()),
+                    GENERIC_WRITE.0 | DELETE.0,
+                    FILE_SHARE_NONE,
+                    Some(&raw const attributes),
+                    OPEN_ALWAYS,
+                    FILE_FLAG_DELETE_ON_CLOSE,
+                    None,
+                )
+            };
             match opened {
-                Ok(file) => return Ok(Self { _file: file }),
-                Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION.0.cast_signed()) => {
+                // SAFETY: a fresh handle we exclusively own.
+                Ok(handle) => return Ok(Self { _file: Some(unsafe { Owned::new(handle) }) }),
+                // Held by another helper, or let go of but not deleted yet, something else (antivirus,
+                // say) having it open still.
+                Err(e)
+                    if [ERROR_SHARING_VIOLATION, ERROR_ACCESS_DENIED]
+                        .iter()
+                        .any(|code| e.code() == code.to_hresult()) =>
+                {
                     if Instant::now() >= deadline {
                         bail!("another autogamma setup is still running. Try again once it has finished.");
                     }
@@ -975,6 +1014,8 @@ mod tests {
     fn an_update_swaps_every_file_and_leaves_nothing_behind() {
         let dir = Scratch::new("update-ok");
         installed(&dir);
+        // Left by an attempt that was cut short.
+        std::fs::write(dir.0.join("autogamma.exe.staged"), b"half").unwrap();
         let mut scm = FakeScm { installed: Some(true), ..FakeScm::default() };
         transact(Some(&new_release()), &dir.0, &mut scm, rename_patiently).unwrap();
         assert_eq!(versions(&dir), ["new", "new"]);
@@ -995,12 +1036,11 @@ mod tests {
     fn a_staging_failure_changes_nothing() {
         let dir = Scratch::new("update-stage");
         installed(&dir);
-        let staged = format!("autogamma-cli.exe.new-{}", std::process::id());
-        std::fs::create_dir(dir.0.join(&staged)).unwrap(); // cannot be written
+        std::fs::create_dir(dir.0.join("autogamma-cli.exe.staged")).unwrap(); // cannot be written
         let mut scm = FakeScm { installed: Some(true), ..FakeScm::default() };
         transact(Some(&new_release()), &dir.0, &mut scm, rename_patiently).unwrap_err();
         assert_eq!(versions(&dir), ["old", "old"]);
-        assert_eq!(dir.names(), ["autogamma-cli.exe", &staged, "autogamma.exe"]);
+        assert_eq!(dir.names(), ["autogamma-cli.exe", "autogamma-cli.exe.staged", "autogamma.exe"]);
         assert!(scm.log.is_empty(), "the service was never stopped");
     }
 
@@ -1274,6 +1314,13 @@ mod tests {
         let first = SetupLock::take_in(&dir.0, Duration::ZERO).unwrap();
         let busy = SetupLock::take_in(&dir.0, Duration::from_millis(300)).unwrap_err();
         assert!(format!("{busy:#}").contains("another autogamma setup"), "{busy:#}");
+        // Should it outlast its helper (the PC losing power), only SYSTEM and Administrators may open it.
+        match crate::protected_dir::security_of(&dir.0.join("setup.lock")) {
+            // Elevated, as setup is.
+            Ok((_, dacl)) => assert_eq!(dacl, LOCK_SDDL),
+            // Not, as a standard user is not: not even for its security, which no share mode refuses.
+            Err(e) => assert!(!is_elevated(), "{e}"),
+        }
 
         // The first finishes (or is cancelled, or crashes: its process lets go all the same) while the
         // second waits.

@@ -96,35 +96,52 @@ pub fn download(offer: &Offer) -> anyhow::Result<PathBuf> {
 /// the installed tray executable.
 pub fn install_staged(dir: &Path) -> anyhow::Result<PathBuf> {
     let lock = install::SetupLock::take()?;
+    let target = install::install_dir()?;
     // Looked at under the lock: the installation may have been updated since this copy started, or
     // since its tray offered the release.
-    let installed = baseline(install::installed_version(&install::install_dir()?), current_version())?;
-    let (version, payload) = load_staged(dir, RELEASE_PUBLIC_KEY, installed)?;
-    tracing::info!(from = %installed, to = %version, "installing update");
-    install::deploy(Some(&payload), &lock)
+    let installed = install::installed_version(&target);
+    match staged_update(dir, RELEASE_PUBLIC_KEY, installed, current_version())? {
+        Some(payload) => install::deploy(Some(&payload), &lock),
+        None => Ok(target.join("autogamma.exe")),
+    }
 }
 
-/// What a staged release must be newer than: the version `installed` now, or with nothing installed,
-/// the version `running` this helper. An installed copy whose version cannot be read is not updated
-/// over, which might go back a version: that is for a deliberate repair (`install`).
-fn baseline(installed: io::Result<Option<Version>>, running: Version) -> anyhow::Result<Version> {
+/// What to install from the release staged in `dir`, given the version `installed` now. `None` if it
+/// is installed already, or a newer one is: another update got there first (another user's, while
+/// this one waited for it), or this one did, then failed to start it. The tray then hands over to it
+/// as after any update. With nothing installed, the release must be newer than the version `running`
+/// this helper. An installed copy whose version cannot be read is not updated over, which might go
+/// back a version: that is for a deliberate repair (`install`).
+fn staged_update(
+    dir: &Path,
+    public_key: &str,
+    installed: io::Result<Option<Version>>,
+    running: Version,
+) -> anyhow::Result<Option<Payload>> {
     let installed = installed.context("the installed autogamma's version cannot be read")?;
-    Ok(installed.unwrap_or(running))
+    let (version, payload) = load_staged(dir, public_key)?;
+    match installed {
+        Some(installed) if version <= installed => {
+            tracing::info!(%version, %installed, "the update is installed already");
+            Ok(None)
+        }
+        installed => {
+            let from = installed.unwrap_or(running);
+            ensure!(version > from, "autogamma {version} is not newer than {from}");
+            tracing::info!(%from, to = %version, "installing update");
+            Ok(Some(payload))
+        }
+    }
 }
 
 /// Reads and checks a staged release. `dir` is writable by the unelevated user, so nothing in it is
-/// trusted: the manifest must carry a valid signature, the release must be newer than `installed`,
-/// and each file must match the manifest. The bytes checked are the bytes returned.
-fn load_staged(dir: &Path, public_key: &str, installed: Version) -> anyhow::Result<(Version, Payload)> {
+/// trusted: the manifest must carry a valid signature, and each file must match the manifest. The
+/// bytes checked are the bytes returned.
+fn load_staged(dir: &Path, public_key: &str) -> anyhow::Result<(Version, Payload)> {
     let manifest_bytes = read_capped(&dir.join(MANIFEST_NAME), MAX_MANIFEST_SIZE)?;
     let signature = String::from_utf8(read_capped(&dir.join(SIGNATURE_NAME), MAX_MANIFEST_SIZE)?)
         .context("the release signature is not text")?;
     let manifest = Manifest::verify(&manifest_bytes, &signature, public_key)?;
-    ensure!(
-        manifest.version > installed,
-        "autogamma {} is not newer than the installed {installed}",
-        manifest.version
-    );
     let mut payload = Payload::default();
     for &name in BINARIES {
         let Some(entry) = manifest.file(name) else { continue };
@@ -193,47 +210,50 @@ mod tests {
     fn a_staged_release_loads_exactly_what_was_signed() {
         let dir = Scratch::new("staged-ok");
         let key = stage(&dir.0, "0.3.0", RELEASE);
-        let (version, payload) = load_staged(&dir.0, &key, "0.2.0".parse().unwrap()).unwrap();
+        let (version, payload) = load_staged(&dir.0, &key).unwrap();
         assert_eq!(version.to_string(), "0.3.0");
         assert_eq!(payload.files().collect::<Vec<_>>(), RELEASE);
     }
 
     #[test]
     fn a_staged_release_is_refused_if_anything_is_off() {
-        let installed = "0.2.0".parse().unwrap();
-
         let dir = Scratch::new("staged-tampered");
         let key = stage(&dir.0, "0.3.0", RELEASE);
         std::fs::write(dir.0.join("autogamma.exe"), b"evil").unwrap();
-        assert!(load_staged(&dir.0, &key, installed).is_err(), "a file swapped after download");
+        assert!(load_staged(&dir.0, &key).is_err(), "a file swapped after download");
 
         let dir = Scratch::new("staged-other-key");
         stage(&dir.0, "0.3.0", RELEASE);
         let stranger = minisign::KeyPair::generate_unencrypted_keypair().unwrap().pk.to_base64();
-        assert!(load_staged(&dir.0, &stranger, installed).is_err(), "signed by another key");
-
-        let dir = Scratch::new("staged-old");
-        let key = stage(&dir.0, "0.2.0", RELEASE);
-        assert!(load_staged(&dir.0, &key, installed).is_err(), "not newer");
+        assert!(load_staged(&dir.0, &stranger).is_err(), "signed by another key");
 
         let dir = Scratch::new("staged-missing");
         let key = stage(&dir.0, "0.3.0", RELEASE);
         std::fs::remove_file(dir.0.join("autogamma-cli.exe")).unwrap();
-        assert!(load_staged(&dir.0, &key, installed).is_err(), "a listed file is missing");
+        assert!(load_staged(&dir.0, &key).is_err(), "a listed file is missing");
     }
 
     #[test]
-    fn a_staged_release_must_be_newer_than_what_is_installed_now() {
-        let (running, staged, installed) = ("0.3.0".parse().unwrap(), "0.4.0", "0.5.0".parse().unwrap());
-        let dir = Scratch::new("staged-behind");
-        let key = stage(&dir.0, staged, RELEASE);
-        // The tray offered 0.4.0 to its own 0.3.0, but 0.5.0 was installed meanwhile.
-        let installed = baseline(Ok(Some(installed)), running).unwrap();
-        assert!(load_staged(&dir.0, &key, installed).is_err(), "would go back a version");
-        // Nothing installed: newer than this helper is enough.
-        assert!(load_staged(&dir.0, &key, baseline(Ok(None), running).unwrap()).is_ok());
+    fn an_update_installs_over_an_older_version_and_leaves_one_as_new_for_the_tray_to_start() {
+        let version = |text: &str| text.parse::<Version>().unwrap();
+        let dir = Scratch::new("staged-update");
+        let key = stage(&dir.0, "0.4.0", RELEASE);
+        // The tray offered 0.4.0 to its own 0.3.0.
+        let update = |installed: io::Result<Option<&str>>| {
+            staged_update(&dir.0, &key, installed.map(|v| v.map(version)), version("0.3.0"))
+        };
+        assert!(update(Ok(Some("0.3.0"))).unwrap().is_some());
+        // Another user's update installed it while this one waited, or a newer one was: nothing to do
+        // but start it, not an error that every retry would repeat.
+        assert!(update(Ok(Some("0.4.0"))).unwrap().is_none());
+        assert!(update(Ok(Some("0.5.0"))).unwrap().is_none(), "never back a version");
+        // Nothing installed: newer than this helper is enough, and needed.
+        assert!(update(Ok(None)).unwrap().is_some());
+        let old = Scratch::new("staged-old");
+        let old_key = stage(&old.0, "0.2.0", RELEASE);
+        assert!(staged_update(&old.0, &old_key, Ok(None), version("0.3.0")).is_err());
         // An installed version that cannot be read is not guessed at.
-        let unreadable = baseline(Err(io::Error::from(io::ErrorKind::InvalidData)), running).unwrap_err();
+        let unreadable = update(Err(io::ErrorKind::InvalidData.into())).unwrap_err();
         assert!(format!("{unreadable:#}").contains("cannot be read"), "{unreadable:#}");
     }
 
