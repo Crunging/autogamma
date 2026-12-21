@@ -302,6 +302,9 @@ struct App {
     /// finds. A settings change asks for it (an exclusion added or removed), and a scan that fails
     /// leaves it owed: that is no reason to keep correcting a display just excluded.
     recount: bool,
+    /// Why the last display scan failed, as they all do while the session is disconnected: each
+    /// failure is logged once, and its end.
+    display_error: Option<String>,
     controller: Controller<DisplayId>,
     corrector: Corrector,
     config_file: Option<ConfigFile>,
@@ -355,7 +358,9 @@ impl App {
                 (None, Config::default())
             }
         };
-        let displays = active_displays().unwrap_or_else(|e| {
+        let displays = active_displays();
+        let display_error = displays.as_ref().err().map(ToString::to_string);
+        let displays = displays.unwrap_or_else(|e| {
             tracing::error!("enumerating displays: {e}");
             Vec::new()
         });
@@ -363,7 +368,7 @@ impl App {
             .inspect_err(|e| tracing::warn!("no place to remember announced updates: {e}"))
             .ok();
         let parts = Self::from_parts(hwnd, config_file, config, displays, Updates::new(announced));
-        Self { instance_mutex: Some(instance), config_error, ..parts }
+        Self { instance_mutex: Some(instance), config_error, display_error, ..parts }
     }
 
     /// The app on these settings, displays and updates, as [`Self::new`] reads them, before it
@@ -391,6 +396,7 @@ impl App {
             displays,
             managed,
             recount: false,
+            display_error: None,
             controller: Controller::default(),
             config_file,
             config,

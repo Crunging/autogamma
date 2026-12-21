@@ -42,7 +42,15 @@ pub fn run(opts: &InspectOptions) -> anyhow::Result<()> {
     let mut link = Link::connect().context("connecting to the autogamma service")?;
     println!("connected to the autogamma service {}. Ctrl+C to stop.", link.service_version);
     let mut record = match &opts.record {
-        Some(path) => Some(File::create(path).with_context(|| format!("creating {}", path.display()))?),
+        Some(path) => {
+            let file = File::create(path).with_context(|| format!("creating {}", path.display()))?;
+            eprintln!(
+                "recording to {}. --exe only filters what is printed: the recording holds every app's \
+                 swapchains, windows and process ids, so don't post it publicly.",
+                path.display()
+            );
+            Some(file)
+        }
         None => None,
     };
     let (tx, rx) = mpsc::channel();

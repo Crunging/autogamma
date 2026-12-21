@@ -26,7 +26,8 @@ enum Command {
         /// Stop after this many seconds.
         #[arg(long)]
         seconds: Option<u64>,
-        /// Also save every message from the service to this file (the pipe's own framing), for replay.
+        /// Also save every message from the service to this file (the pipe's own framing), for replay. It
+        /// holds every app's swapchains, windows and process ids, even with --exe: don't post it publicly.
         #[arg(long)]
         record: Option<PathBuf>,
     },
