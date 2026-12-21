@@ -38,9 +38,9 @@ use windows_service::service::{
 };
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 
-use crate::config::APP_DIR;
+use crate::config::{APP_DIR, rename_patiently};
 use crate::service::{DESCRIPTION, DISPLAY_NAME, SERVICE_NAME};
-use crate::win::{file_version, is_elevated, known_folder, size_u32, wide};
+use crate::win::{ComApartment, file_version, is_elevated, known_folder, size_u32, wide};
 
 /// The executables an installation consists of: the files a release ships.
 pub const BINARIES: &[&str] = autogamma_release::FILES;
@@ -620,22 +620,6 @@ impl Swapped {
     }
 }
 
-/// Renames, retrying for about two seconds: antivirus often holds a freshly written executable open
-/// while it scans it.
-fn rename_patiently(from: &Path, to: &Path) -> io::Result<()> {
-    let mut retries = 10;
-    loop {
-        match std::fs::rename(from, to) {
-            Err(e) if retries > 0 => {
-                tracing::debug!("moving {} into place: {e}; retrying", from.display());
-                retries -= 1;
-                std::thread::sleep(Duration::from_millis(200));
-            }
-            result => return result,
-        }
-    }
-}
-
 fn remove_file(path: &Path) {
     if path.exists() && std::fs::remove_file(path).is_err() {
         delete_at_reboot(path);
@@ -693,8 +677,13 @@ pub fn run_elevated(arguments: &str) -> anyhow::Result<Option<u32>> {
         nShow: SW_HIDE.0,
         ..Default::default()
     };
-    // SAFETY: `info` is initialized with cbSize, and its strings outlive the call.
-    if let Err(e) = unsafe { ShellExecuteExW(&raw mut info) } {
+    let started = {
+        // Over when the call returns: SEE_MASK_NOASYNC waits for whatever it starts through COM.
+        let _com = ComApartment::sta();
+        // SAFETY: `info` is initialized with cbSize, and its strings outlive the call.
+        unsafe { ShellExecuteExW(&raw mut info) }
+    };
+    if let Err(e) = started {
         if e.code() == ERROR_CANCELLED.to_hresult() {
             return Ok(None);
         }

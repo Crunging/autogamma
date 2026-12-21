@@ -13,6 +13,7 @@ use windows::core::{PCWSTR, w};
 use super::link::LinkStatus;
 use super::modal::{Dialog, FollowUp};
 use super::{App, Done, claim, claim_instance, close_running, message_box};
+use crate::config;
 use crate::install::{self, autostart};
 
 /// What the elevated helper (this executable, run as administrator) is asked to do.
@@ -82,9 +83,7 @@ impl HelperOutcome {
     pub(super) fn failure(&self) -> Option<String> {
         match self {
             Self::Exited(0) | Self::Declined | Self::Busy => None,
-            Self::Exited(_) => {
-                Some(install::last_helper_error().unwrap_or_else(|| "See the log folder.".into()))
-            }
+            Self::Exited(_) => Some(install::last_helper_error().unwrap_or_else(see_setup_log)),
             Self::FailedToRun(e) => Some(e.clone()),
         }
     }
@@ -223,6 +222,15 @@ fn keep_autostart(installed: &Path, first_install: bool) {
         && let Err(e) = autostart::enable(installed)
     {
         tracing::warn!("enabling Start with Windows: {e}");
+    }
+}
+
+/// For a helper that failed without saying why. Its log is the service's, not the tray's, which the
+/// menu's "Open log folder" opens.
+fn see_setup_log() -> String {
+    match config::service_log_dir() {
+        Ok(dir) => format!("The setup log in {} has the details.", dir.display()),
+        Err(_) => "The setup log has the details.".into(),
     }
 }
 

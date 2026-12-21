@@ -63,6 +63,11 @@ fn run_helper(verb: &str, task: impl FnOnce() -> anyhow::Result<()>) -> ExitCode
     let logs = secure_service_log_dir().ok();
     let _log = logs.as_deref().and_then(|dir| logging::to_files(dir, "setup").ok());
     tracing::info!(verb, version = autogamma::VERSION, "setup helper");
+    // Nothing has failed yet: a failure an earlier run left is not this one's, and a run that ends
+    // before it can say why (a panic) would pass it off as its own.
+    if let Some(logs) = &logs {
+        install::record_helper_result(logs, &Ok(()));
+    }
     let result = task();
     if let Err(e) = &result {
         tracing::error!("{verb} failed: {e:#}");
