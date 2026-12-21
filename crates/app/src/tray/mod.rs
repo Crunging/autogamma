@@ -311,6 +311,10 @@ struct App {
     /// Why the last display scan failed, as they all do while the session is disconnected: each
     /// failure is logged once, and its end.
     display_error: Option<String>,
+    /// The displays the last refresh kept as they were known, though it could not read them: the
+    /// next refresh does not keep them again while no display event is on its way (see
+    /// `displays::carry_over`).
+    carried: Vec<DisplayId>,
     controller: Controller<DisplayId>,
     corrector: Corrector,
     config_file: Option<ConfigFile>,
@@ -364,12 +368,17 @@ impl App {
                 (None, Config::default())
             }
         };
-        let displays = active_displays();
-        let display_error = displays.as_ref().err().map(ToString::to_string);
-        let displays = displays.unwrap_or_else(|e| {
-            tracing::error!("enumerating displays: {e}");
-            Vec::new()
-        });
+        let scanned = active_displays(&[]);
+        let display_error = displays::scan_error(&scanned);
+        if let Some(e) = &display_error {
+            // Those not read in full are read again by the heartbeat, which logs when they are.
+            if scanned.is_ok() {
+                tracing::warn!("enumerating displays: {e}");
+            } else {
+                tracing::error!("enumerating displays: {e}");
+            }
+        }
+        let displays = scanned.map_or_else(|_| Vec::new(), |(displays, _)| displays);
         let announced = updates::announced_file()
             .inspect_err(|e| tracing::warn!("no place to remember announced updates: {e}"))
             .ok();
@@ -403,6 +412,7 @@ impl App {
             managed,
             recount: false,
             display_error: None,
+            carried: Vec::new(),
             controller: Controller::default(),
             config_file,
             config,
@@ -586,7 +596,9 @@ impl App {
         if old.check_for_updates != self.config.check_for_updates {
             self.update_checks_changed();
         }
-        self.controller.reissue_all();
+        if redecides(&old, &self.config) {
+            self.controller.reissue_all();
+        }
         self.evaluate();
     }
 
@@ -773,9 +785,11 @@ impl App {
     /// Idempotent.
     ///
     /// Identity goes wherever a correction of ours may show: where this run wrote one, and where an
-    /// earlier run left one on a managed display.
+    /// earlier run left one on a managed display. The displays are read again first: a GDI name may
+    /// have passed to another display since the last scan.
     fn shutdown(&mut self, tries: u32) {
         self.leaving = true;
+        self.follow_displays();
         let managed: Vec<Display> =
             self.displays.iter().filter(|d| self.managed.contains(&d.id)).cloned().collect();
         for (id, e) in self.corrector.release_for_good(&managed, tries, EXIT_RETRY) {
@@ -791,6 +805,14 @@ impl App {
         // SAFETY: our window. A dialog it owns goes with it.
         let _ = unsafe { DestroyWindow(self.hwnd) };
     }
+}
+
+/// Whether going from settings `old` to `new` changes what the decisions made write, so each is
+/// made again: a new curve, or resuming. What the policy decides is decided again at every
+/// evaluation anyway, a change of excluded displays makes them again once the displays are read
+/// (see [`App::refresh_displays`]), and the other settings write nothing.
+fn redecides(old: &Config, new: &Config) -> bool {
+    old.gamma != new.gamma || old.paused != new.paused
 }
 
 /// A menu or dialog, ready to open.
@@ -1037,5 +1059,18 @@ mod tests {
         app.reload_config_if_changed();
         assert!(!says_unsaved(&app), "{:?}", app.status_lines());
         assert_eq!(app.config, Config { gamma: Gamma::G24, ..Config::default() });
+    }
+
+    #[test]
+    fn only_settings_that_change_what_is_written_decide_everything_again() {
+        let old = Config::default();
+        assert!(!redecides(&old, &old.clone()), "a reload that changes nothing");
+        assert!(!redecides(&old, &Config { check_for_updates: false, ..old.clone() }));
+        let mut policy = old.clone();
+        policy.policy.set_app_override("game.exe", Some(Correction::Off));
+        assert!(!redecides(&old, &policy), "decided again at every evaluation");
+        assert!(redecides(&old, &Config { gamma: Gamma::G24, ..old.clone() }));
+        assert!(redecides(&old, &Config { paused: true, ..old.clone() }));
+        assert!(redecides(&Config { paused: true, ..old.clone() }, &old));
     }
 }

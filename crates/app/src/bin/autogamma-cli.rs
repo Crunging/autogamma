@@ -55,7 +55,11 @@ fn main() -> ExitCode {
 }
 
 fn list_displays() -> anyhow::Result<()> {
-    for d in active_displays()? {
+    let (displays, complete) = active_displays(&[])?;
+    if !complete {
+        eprintln!("warning: some displays could not be read in full; listing the rest");
+    }
+    for d in displays {
         let hdr =
             if d.hdr { format!("HDR on, SDR white {:.0} nits", d.sdr_white_nits) } else { "SDR".into() };
         let ramp = match read_ramp(&d.gdi_name) {

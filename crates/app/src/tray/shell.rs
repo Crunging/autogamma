@@ -249,11 +249,16 @@ fn notify(message: NOTIFY_ICON_MESSAGE, data: &NOTIFYICONDATAW) -> bool {
 }
 
 /// The status line for when no display is managed, if none is. With none managed, every display in HDR
-/// is one the settings exclude (see [`crate::config::Config::managed_ids`]), and the line says so:
-/// "No HDR displays" would send the user looking for a fault in Windows' HDR settings.
+/// is one the settings exclude or one duplicated to an SDR display, which the correction would wreck
+/// (see [`crate::config::Config::managed_ids`]), and the line says so: "No HDR displays" would send
+/// the user looking for a fault in Windows' HDR settings.
 fn unmanaged_line(displays: &[Display], managed: &[DisplayId]) -> Option<&'static str> {
     if !managed.is_empty() {
         return None;
+    }
+    let sdr_clone = |hdr: &Display| displays.iter().any(|d| !d.hdr && d.gdi_name == hdr.gdi_name);
+    if displays.iter().any(|d| d.hdr && sdr_clone(d)) {
+        return Some("HDR display duplicated to an SDR one: nothing to correct");
     }
     Some(match displays.iter().filter(|d| d.hdr).count() {
         0 => "No HDR displays: nothing to correct",
@@ -377,6 +382,10 @@ mod tests {
         assert_eq!(unmanaged_line(&none, &[]), Some("No HDR displays: nothing to correct"));
         let one = [hdr.clone(), sdr.clone()];
         assert_eq!(unmanaged_line(&one, &[]), Some("HDR display excluded: nothing to correct"));
+        let mirror = Display { id: DisplayId(r"\\?\DISPLAY#M".to_owned()), hdr: false, ..hdr.clone() };
+        let duplicated = [hdr.clone(), mirror];
+        let line = Some("HDR display duplicated to an SDR one: nothing to correct");
+        assert_eq!(unmanaged_line(&duplicated, &[]), line);
         let both = [hdr.clone(), other, sdr];
         assert_eq!(unmanaged_line(&both, &[]), Some("All HDR displays excluded: nothing to correct"));
         assert_eq!(unmanaged_line(&both, &[hdr.id]), None, "one is managed");

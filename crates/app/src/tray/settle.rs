@@ -50,6 +50,11 @@ impl Settle {
         self.since.is_some()
     }
 
+    /// When the first event still waiting came in, if one is.
+    pub(super) const fn since(&self) -> Option<Instant> {
+        self.since
+    }
+
     /// The settle timer fired. Returns whether the events since the last one call for writing every
     /// guarded ramp again: a driver may have dropped one without read-back showing it.
     pub(super) fn settled(&mut self) -> bool {

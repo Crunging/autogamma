@@ -80,6 +80,16 @@ impl Watch {
         self.quiet_until = None;
     }
 
+    /// The displays settled after events that began at `since`, and were all read: what the notice
+    /// of a monitor's settings change before then was about shows by now, so a ramp found replaced
+    /// may be put back again. A notice since then is still waited out: the read may have come too
+    /// soon after it to show a display leaving HDR.
+    pub(super) fn settled(&mut self, since: Instant) {
+        if self.quiet_until.is_some_and(|until| until <= since + QUIET) {
+            self.quiet_until = None;
+        }
+    }
+
     /// Whether a ramp found replaced may be put back at `now`: not just after a monitor's settings
     /// changed, while that may still be a display leaving HDR. The same notice comes then, before the
     /// display says so, and the correction put back would land on an SDR signal.
@@ -250,6 +260,25 @@ mod tests {
         assert!(!watch.may_restore(t0 + CLOSE * 2));
         watch.level_followed();
         assert!(watch.may_restore(t0 + CLOSE * 2));
+    }
+
+    #[test]
+    fn the_displays_settling_ends_the_wait_after_a_notice_that_came_before_them() {
+        let ms = Duration::from_millis;
+        let (mut watch, t0) = (Watch::default(), Instant::now());
+        // A notice, then display events from 100 ms, settled and read at 600 ms.
+        watch.follow(t0);
+        watch.settled(t0 + ms(100));
+        assert!(watch.may_restore(t0 + ms(600)));
+
+        // Display events from 0 ms, a notice at 450 ms, settled at 500 ms: the display the notice
+        // is about may still say it is in HDR, so the notice is waited out all the same.
+        let mut watch = Watch::default();
+        watch.follow(t0 + ms(450));
+        watch.settled(t0);
+        assert!(!watch.may_restore(t0 + ms(500)));
+        assert!(!watch.may_restore(t0 + ms(1449)));
+        assert!(watch.may_restore(t0 + ms(1450)));
     }
 
     #[test]

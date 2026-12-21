@@ -68,20 +68,20 @@ impl Config {
         })
     }
 
-    /// Displays autogamma manages: HDR on, not excluded, and one per GDI source (clones share a ramp).
+    /// Displays autogamma manages: HDR on, not excluded, and one per GDI source, the first (the one
+    /// windows on it are found on). Clones share a source, and with it a ramp: a source is managed
+    /// only if every display on it is HDR and none is excluded.
     #[must_use]
     pub fn managed_ids(&self, displays: &[Display]) -> Vec<DisplayId> {
-        let mut sources: Vec<&str> = Vec::new();
-        displays
-            .iter()
-            .filter(|d| d.hdr && !self.excludes(d))
-            .filter(|d| {
-                let first = !sources.contains(&d.gdi_name.as_str());
-                sources.push(&d.gdi_name);
-                first
-            })
-            .map(|d| d.id.clone())
-            .collect()
+        let mut managed: Vec<DisplayId> = Vec::new();
+        for (index, display) in displays.iter().enumerate() {
+            let same_source = |other: &&Display| other.gdi_name == display.gdi_name;
+            let first = !displays[..index].iter().any(|other| same_source(&other));
+            if first && displays.iter().filter(same_source).all(|d| d.hdr && !self.excludes(d)) {
+                managed.push(display.id.clone());
+            }
+        }
+        managed
     }
 }
 
@@ -315,6 +315,49 @@ mod tests {
 
     use super::*;
     use crate::scratch::Scratch;
+
+    fn display(id: &str, source: u8, hdr: bool) -> Display {
+        Display {
+            id: DisplayId(format!(r"\\?\DISPLAY#{id}")),
+            gdi_name: format!(r"\\.\DISPLAY{source}"),
+            friendly_name: id.to_owned(),
+            hmonitor: isize::from(source),
+            rect: autogamma_display::Rect::default(),
+            hdr,
+            sdr_white_nits: 203.0,
+        }
+    }
+
+    fn managed(config: &Config, displays: &[Display]) -> Vec<String> {
+        config
+            .managed_ids(displays)
+            .iter()
+            .map(|id| id.as_str().trim_start_matches(r"\\?\DISPLAY#").to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn hdr_displays_are_managed_unless_excluded() {
+        let displays = [display("A", 1, true), display("B", 2, false), display("C", 3, true)];
+        assert_eq!(managed(&Config::default(), &displays), ["A", "C"]);
+        let config = Config { exclude_displays: vec!["c".into()], ..Config::default() };
+        assert_eq!(managed(&config, &displays), ["A"]);
+    }
+
+    #[test]
+    fn a_source_cloned_to_several_displays_is_managed_once_and_only_if_all_of_them_may_be() {
+        // Clones share one ramp, and windows on them are found on the first.
+        let both_hdr = [display("A", 1, true), display("B", 1, true)];
+        assert_eq!(managed(&Config::default(), &both_hdr), ["A"]);
+        // A correction there would reach the SDR clone too, whichever comes first.
+        let mixed = [display("A", 1, false), display("B", 1, true), display("C", 2, true)];
+        assert_eq!(managed(&Config::default(), &mixed), ["C"]);
+        let mixed = [display("A", 1, true), display("B", 1, false)];
+        assert_eq!(managed(&Config::default(), &mixed), Vec::<String>::new());
+        // And the excluded one.
+        let config = Config { exclude_displays: vec!["B".into()], ..Config::default() };
+        assert_eq!(managed(&config, &both_hdr), Vec::<String>::new());
+    }
 
     #[test]
     fn round_trips_through_toml() {

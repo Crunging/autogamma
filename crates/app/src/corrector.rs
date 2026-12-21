@@ -24,6 +24,12 @@ pub struct Corrector<D = GdiRamps> {
     /// What each display was last asked to show, whether or not it shows it yet. A display that
     /// was handed back, or never asked for anything, has no entry.
     asked: HashMap<DisplayId, Correction>,
+    /// The displays the last scan did not show where they were known to be (the same identity at
+    /// the same GDI name), or could not read: their GDI name may point at another display now (a
+    /// dock or a KVM switch hands names on). No correction is put on one until a scan shows it
+    /// again, and one on its way there waits where it is. Identity, which harms no display, is
+    /// written at once.
+    unconfirmed: Vec<DisplayId>,
 }
 
 /// A correction on its way on or off a display.
@@ -34,8 +40,9 @@ struct Fade {
     /// How much of the correction shows: none of it at 0, all of it at 1.
     level: f64,
     toward: Correction,
-    /// When `level` was last moved on.
-    moved: Instant,
+    /// When `level` was last moved on: `None` while the fade waits on an unconfirmed display, so
+    /// that it goes on from where it stopped and not from where the time since would have taken it.
+    moved: Option<Instant>,
     started: Instant,
     steps: u32,
 }
@@ -56,7 +63,13 @@ impl Corrector {
     #[must_use]
     pub fn new(target: GammaTarget) -> Self {
         tracing::debug!(%target, "gamma corrector ready");
-        Self { gamma: GammaController::new(), target, fades: Vec::new(), asked: HashMap::new() }
+        Self {
+            gamma: GammaController::new(),
+            target,
+            fades: Vec::new(),
+            asked: HashMap::new(),
+            unconfirmed: Vec::new(),
+        }
     }
 }
 
@@ -79,12 +92,22 @@ impl<D: RampDevice> Corrector<D> {
     ///
     /// Off where a correction is still coming off writes nothing: the guard writes identity there
     /// at every check until it shows, and another write now would only fail again and say so.
+    ///
+    /// On an unconfirmed display (see [`set_unconfirmed`](Self::set_unconfirmed)), Off is put
+    /// there at once, with no fade. On is not put there at all, nor counted as asked for: whoever
+    /// asked asks again.
     pub fn fade_to(
         &mut self,
         display: &Display,
         correction: Correction,
         now: Instant,
     ) -> Result<bool, RampError> {
+        if self.unconfirmed.contains(&display.id) {
+            return match correction {
+                Correction::Off => self.apply(display, correction).map(|()| false),
+                Correction::On => Ok(false),
+            };
+        }
         if let Some(fade) = self.fades.iter_mut().find(|fade| fade.display.id == display.id) {
             fade.display = display.clone();
             fade.toward = correction;
@@ -96,8 +119,14 @@ impl<D: RampDevice> Corrector<D> {
             return Ok(false);
         }
         let level = if self.shows_correction(display, correction) { 1.0 } else { 0.0 };
-        let fade =
-            Fade { display: display.clone(), level, toward: correction, moved: now, started: now, steps: 0 };
+        let fade = Fade {
+            display: display.clone(),
+            level,
+            toward: correction,
+            moved: Some(now),
+            started: now,
+            steps: 0,
+        };
         if fade.arrived() {
             return self.finish(display, correction).map(|()| false);
         }
@@ -137,17 +166,29 @@ impl<D: RampDevice> Corrector<D> {
     ///
     /// A fade whose step fails is not carried on through more failing writes: it is finished at
     /// once, and reported if that fails too.
+    ///
+    /// On an unconfirmed display (see [`set_unconfirmed`](Self::set_unconfirmed)), a correction on
+    /// its way off is taken off at once, and one on its way on waits where it is, writing nothing,
+    /// with no step due for it.
     pub fn step(&mut self, now: Instant) -> (Vec<(DisplayId, RampError)>, Option<Duration>) {
         let mut failed = Vec::new();
         for mut fade in std::mem::take(&mut self.fades) {
-            let part = now.saturating_duration_since(fade.moved).as_secs_f64() / FADE.as_secs_f64();
-            fade.moved = now;
+            let unconfirmed = self.unconfirmed.contains(&fade.display.id);
+            if unconfirmed && fade.toward == Correction::On {
+                fade.moved = None;
+                self.fades.push(fade);
+                continue;
+            }
+            let part = fade
+                .moved
+                .map_or(0.0, |moved| now.saturating_duration_since(moved).as_secs_f64() / FADE.as_secs_f64());
+            fade.moved = Some(now);
             fade.steps += 1;
             fade.level = match fade.toward {
                 Correction::On => (fade.level + part).min(1.0),
                 Correction::Off => (fade.level - part).max(0.0),
             };
-            if !fade.arrived() && self.carry_on(&fade) {
+            if !unconfirmed && !fade.arrived() && self.carry_on(&fade) {
                 self.fades.push(fade);
                 continue;
             }
@@ -162,7 +203,8 @@ impl<D: RampDevice> Corrector<D> {
                 failed.push((fade.display.id, error));
             }
         }
-        (failed, (!self.fades.is_empty()).then_some(FADE_STEP))
+        let moving = self.fades.iter().any(|fade| !self.unconfirmed.contains(&fade.display.id));
+        (failed, moving.then_some(FADE_STEP))
     }
 
     /// Writes the ramp for where `fade` stands. Returns whether the fade goes on from there.
@@ -205,24 +247,36 @@ impl<D: RampDevice> Corrector<D> {
     }
 
     /// Re-asserts ramps something else overwrote (fullscreen games, driver resets, other tools),
-    /// but not on a display `held` names. A correction that would not come off is retried on every
-    /// display, held or not.
+    /// but not on a display `held` names, nor on an unconfirmed one (see
+    /// [`set_unconfirmed`](Self::set_unconfirmed)). A correction that would not come off is
+    /// retried on every display, held or not.
     ///
     /// Nor on a display that is fading: its next step writes it again within moments, and a
     /// correction on its way off must not be put back.
     pub fn verify_and_restore(&mut self, held: impl Fn(&DisplayId) -> bool) -> usize {
-        let fades = &self.fades;
-        let held = |id: &DisplayId| held(id) || fades.iter().any(|fade| fade.display.id == *id);
+        let (fades, unconfirmed) = (&self.fades, &self.unconfirmed);
+        let held = |id: &DisplayId| {
+            held(id) || unconfirmed.contains(id) || fades.iter().any(|fade| fade.display.id == *id)
+        };
         self.gamma.verify_and_restore_unless(Instant::now(), held)
     }
 
     /// Writes every correction again, for after a wake, an unlock or a display powering on, when
     /// a driver may have dropped a ramp without read-back showing it. On a display `held` names,
-    /// or one that is fading, it is written at the first check where it is neither.
+    /// an unconfirmed one, or one that is fading, it is written at the first check where it is
+    /// none of these.
     pub fn reassert(&mut self, held: impl Fn(&DisplayId) -> bool) -> usize {
-        let fades = &self.fades;
-        let held = |id: &DisplayId| held(id) || fades.iter().any(|fade| fade.display.id == *id);
+        let (fades, unconfirmed) = (&self.fades, &self.unconfirmed);
+        let held = |id: &DisplayId| {
+            held(id) || unconfirmed.contains(id) || fades.iter().any(|fade| fade.display.id == *id)
+        };
         self.gamma.reassert(Instant::now(), held)
+    }
+
+    /// Names the displays the last scan did not show where they were known to be, in place of
+    /// those named before: until a scan shows a display again, no correction is put on it.
+    pub fn set_unconfirmed(&mut self, displays: Vec<DisplayId>) {
+        self.unconfirmed = displays;
     }
 
     /// Starts the pacing of pending rewrites over, for once display events settle: a display
@@ -439,6 +493,7 @@ mod tests {
             target: GammaTarget::Gamma22,
             fades: Vec::new(),
             asked: HashMap::new(),
+            unconfirmed: Vec::new(),
         };
         Bench { corrector, ramps, screen: display(200.0), t0: Instant::now() }
     }
@@ -652,6 +707,83 @@ mod tests {
         b.corrector.verify_and_restore(|_| false);
         assert!(b.shown().is_identity());
         assert!(!b.corrector.owes_identity());
+    }
+
+    #[test]
+    fn a_fade_on_an_unconfirmed_display_waits_where_it_is_with_no_step_due() {
+        let mut b = bench();
+        b.corrector.fade_to(&b.screen, Correction::On, b.t0).unwrap();
+        assert!(!b.step(FADE / 4));
+        let a_quarter = b.depth();
+        let written = b.written();
+        // The display's GDI name may point at another display for now.
+        b.corrector.set_unconfirmed(vec![b.screen.id.clone()]);
+        let (failed, wait) = b.corrector.step(b.t0 + FADE / 2);
+        assert_eq!((failed.len(), wait), (0, None), "no timer runs for it");
+        assert!(b.corrector.is_fading());
+        assert_eq!(b.written(), written, "nothing is written while it waits");
+        // Confirmed long after, it carries on from a quarter of the way, not from where the time
+        // would have taken it.
+        b.corrector.set_unconfirmed(Vec::new());
+        assert!(!b.step(FADE * 10));
+        assert_eq!(b.depth(), a_quarter);
+        assert!(!b.step(FADE * 10 + FADE / 4));
+        assert!(b.depth() > a_quarter && b.depth() < full_depth());
+        assert!(b.step(FADE * 10 + FADE * 3 / 4));
+        assert_eq!(b.shown(), full(200.0));
+    }
+
+    #[test]
+    fn on_an_unconfirmed_display_a_correction_comes_off_at_once_and_goes_on_once_it_is_confirmed() {
+        let mut b = bench();
+        b.corrector.apply(&b.screen, Correction::On).unwrap();
+        b.corrector.set_unconfirmed(vec![b.screen.id.clone()]);
+        // Identity harms whichever display the GDI name points at now. A correction might.
+        assert!(!b.corrector.fade_to(&b.screen, Correction::Off, b.t0).unwrap());
+        assert!(b.shown().is_identity(), "off with no fade");
+        let written = b.written();
+        assert!(!b.corrector.fade_to(&b.screen, Correction::On, b.t0).unwrap());
+        assert_eq!(b.written(), written, "nothing is put on it");
+        assert_eq!(b.corrector.asked(&b.screen.id), Some(Correction::Off), "so On is asked for again");
+
+        b.corrector.set_unconfirmed(Vec::new());
+        assert!(b.corrector.fade_to(&b.screen, Correction::On, b.t0).unwrap());
+        assert!(b.step(FADE));
+        assert_eq!(b.shown(), full(200.0));
+
+        // One on its way off comes off at the next step.
+        b.corrector.fade_to(&b.screen, Correction::Off, b.t0 + FADE).unwrap();
+        assert!(!b.step(FADE * 5 / 4));
+        b.corrector.set_unconfirmed(vec![b.screen.id.clone()]);
+        assert!(b.step(FADE * 3 / 2));
+        assert!(b.shown().is_identity());
+    }
+
+    #[test]
+    fn a_correction_coming_off_a_display_just_unconfirmed_is_not_turned_round() {
+        let mut b = bench();
+        b.corrector.apply(&b.screen, Correction::On).unwrap();
+        b.corrector.fade_to(&b.screen, Correction::Off, b.t0).unwrap();
+        assert!(!b.step(FADE / 4));
+        b.corrector.set_unconfirmed(vec![b.screen.id.clone()]);
+        // On again before the next step: what is part way off is not held there.
+        assert!(!b.corrector.fade_to(&b.screen, Correction::On, b.t0 + FADE / 4).unwrap());
+        assert!(b.step(FADE / 2));
+        assert!(b.shown().is_identity());
+    }
+
+    #[test]
+    fn a_correction_is_not_put_back_on_an_unconfirmed_display() {
+        let mut b = bench();
+        b.corrector.apply(&b.screen, Correction::On).unwrap();
+        b.leave(GammaRamp::IDENTITY);
+        b.corrector.set_unconfirmed(vec![b.screen.id.clone()]);
+        assert_eq!(b.corrector.verify_and_restore(|_| false), 0);
+        assert_eq!(b.corrector.reassert(|_| false), 0);
+        assert!(b.shown().is_identity());
+        b.corrector.set_unconfirmed(Vec::new());
+        assert_eq!(b.corrector.verify_and_restore(|_| false), 1);
+        assert_eq!(b.shown(), full(200.0));
     }
 
     #[test]
