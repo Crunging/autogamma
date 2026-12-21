@@ -9,8 +9,9 @@
 //!   scRGB), or a page whose video moves between the browser's surface and its own, does not start it
 //!   over.
 //! - So does an app turning Auto HDR, or a page turning wide color, from SDR. Both are corrected by
-//!   default, so this changes nothing then; it keeps the `auto_hdr = "off"` and `wide_color = "off"`
-//!   escape hatches as quick as HDR.
+//!   default, so entering them changes nothing on screen then (leaving them for HDR video is a change of
+//!   kind, which waits the full hold); it keeps the `auto_hdr = "off"` and `wide_color = "off"` escape
+//!   hatches as quick as HDR.
 //! - Any other change by the same owner must hold for longer: rides out swapchain re-creation, loading
 //!   screens that briefly drop to SDR, and Chromium rebuilding a video's swapchain on play, seek or a
 //!   player resize (0.3 to 0.8 s of SDR in recordings).
