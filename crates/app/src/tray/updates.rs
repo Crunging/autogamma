@@ -243,7 +243,10 @@ impl App {
         }
         let job = match &self.updates.phase {
             Phase::Available(offer) if offer.version() == version => offer.clone(),
-            _ => return,
+            _ => {
+                tracing::info!(%version, "not updating: no longer the update on offer");
+                return;
+            }
         };
         let started = self.spawn_work("update-download", move || {
             let result = update::download(&job);
