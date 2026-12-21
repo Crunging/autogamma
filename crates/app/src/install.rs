@@ -48,7 +48,8 @@ use windows_service::service::{
 };
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 
-use crate::config::{APP_DIR, rename_patiently};
+use crate::config::APP_DIR;
+use crate::fs::rename_patiently;
 use crate::service::{DESCRIPTION, DISPLAY_NAME, SERVICE_NAME};
 use crate::win::{ComApartment, SecurityDescriptor, file_version, is_elevated, known_folder, size_u32, wide};
 

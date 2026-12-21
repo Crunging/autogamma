@@ -11,6 +11,7 @@ pub mod config;
 pub mod controller;
 pub mod corrector;
 pub mod desktop;
+mod fs;
 pub mod http;
 pub mod inspect;
 pub mod install;
