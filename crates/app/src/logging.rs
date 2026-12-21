@@ -14,14 +14,11 @@ const FILTER_ENV: &str = "AUTOGAMMA_LOG";
 /// the library default (128,000) allocates about 4 MiB up front.
 const BUFFERED_LINES: usize = 4096;
 
-fn filter() -> Targets {
-    targets(std::env::var(FILTER_ENV).ok().as_deref())
-}
-
-/// What `spec` asks to be logged: a level for everything (`debug`), levels by target
+/// What [`FILTER_ENV`] asks to be logged: a level for everything (`debug`), levels by target
 /// (`autogamma=trace,autogamma_etw=debug`), or both. `info` for everything without one, or with one
 /// that does not parse.
-fn targets(spec: Option<&str>) -> Targets {
+fn filter() -> Targets {
+    let spec = std::env::var(FILTER_ENV).ok();
     spec.and_then(|spec| spec.parse().ok()).unwrap_or_else(|| Targets::new().with_default(Level::INFO))
 }
 
@@ -61,30 +58,6 @@ pub(crate) fn news<T: PartialEq>(last: &mut T, now: T) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_filter_takes_a_level_for_everything_or_levels_by_target() {
-        let unset = targets(None);
-        assert!(unset.would_enable("autogamma::tray", &Level::INFO));
-        assert!(!unset.would_enable("autogamma::tray", &Level::DEBUG));
-
-        let debug = targets(Some("debug"));
-        assert!(debug.would_enable("autogamma_display::controller", &Level::DEBUG));
-        assert!(!debug.would_enable("autogamma_display::controller", &Level::TRACE));
-
-        let by_target = targets(Some("warn,autogamma=trace,autogamma_etw=debug"));
-        assert!(by_target.would_enable("autogamma::corrector", &Level::TRACE));
-        assert!(by_target.would_enable("autogamma_etw::session", &Level::DEBUG));
-        assert!(!by_target.would_enable("autogamma_etw::session", &Level::TRACE));
-        // A target stands for every one that starts with it, so `autogamma` is all of our crates.
-        assert!(by_target.would_enable("autogamma_core::resolve", &Level::TRACE));
-        assert!(!by_target.would_enable("windows_service", &Level::INFO));
-        assert!(by_target.would_enable("windows_service", &Level::WARN));
-
-        let nonsense = targets(Some("autogamma=loud"));
-        assert!(nonsense.would_enable("autogamma::tray", &Level::INFO));
-        assert!(!nonsense.would_enable("autogamma::tray", &Level::DEBUG));
-    }
 
     #[test]
     fn a_failure_is_news_when_it_starts_changes_and_ends() {

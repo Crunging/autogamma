@@ -24,6 +24,8 @@ pub mod replica;
 #[cfg(test)]
 mod scratch;
 pub mod service;
+#[cfg(test)]
+mod test_support;
 pub mod tray;
 pub mod update;
 pub mod win;

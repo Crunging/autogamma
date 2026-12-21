@@ -276,17 +276,11 @@ mod tests {
 
     use super::*;
     use crate::scratch::{Scratch, hold};
+    use crate::test_support;
 
+    /// Display `id` on the output `source`: displays on one output are clones.
     fn display(id: &str, source: u8, hdr: bool) -> Display {
-        Display {
-            id: DisplayId(format!(r"\\?\DISPLAY#{id}")),
-            gdi_name: format!(r"\\.\DISPLAY{source}"),
-            friendly_name: id.to_owned(),
-            hmonitor: isize::from(source),
-            rect: autogamma_display::Rect::default(),
-            hdr,
-            sdr_white_nits: 203.0,
-        }
+        Display { gdi_name: format!(r"\\.\DISPLAY{source}"), ..test_support::display(id, hdr) }
     }
 
     fn managed(config: &Config, displays: &[Display]) -> Vec<String> {
@@ -323,7 +317,7 @@ mod tests {
     #[test]
     fn round_trips_through_toml() {
         let mut config = Config { gamma: Gamma::G24, paused: true, ..Config::default() };
-        config.exclude_displays.push("DELL U2720Q".into());
+        config.exclude_displays.push("Example 27Q".into());
         config.policy.auto_hdr = Correction::Off;
         config.policy.set_app_override("Wow.exe", Some(Correction::Off));
         let text = toml::to_string_pretty(&config).unwrap();

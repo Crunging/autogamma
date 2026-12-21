@@ -425,9 +425,8 @@ mod tests {
     use std::collections::HashMap;
     use std::rc::Rc;
 
-    use autogamma_display::Rect;
-
     use super::*;
+    use crate::test_support;
 
     #[derive(Debug, Default)]
     struct State {
@@ -532,15 +531,7 @@ mod tests {
     }
 
     fn display(white: f64) -> Display {
-        Display {
-            id: DisplayId(r"\\?\DISPLAY#TEST1".to_owned()),
-            gdi_name: r"\\.\DISPLAY1".to_owned(),
-            friendly_name: "Test".to_owned(),
-            hmonitor: 1,
-            rect: Rect::default(),
-            hdr: true,
-            sdr_white_nits: white,
-        }
+        Display { sdr_white_nits: white, ..test_support::display("TEST1", true) }
     }
 
     fn full(white: f64) -> GammaRamp {
@@ -1061,11 +1052,7 @@ mod tests {
     #[test]
     fn displays_fade_independently() {
         let mut b = bench();
-        let other = Display {
-            id: DisplayId(r"\\?\DISPLAY#TEST2".to_owned()),
-            gdi_name: r"\\.\DISPLAY2".to_owned(),
-            ..display(300.0)
-        };
+        let other = Display { sdr_white_nits: 300.0, ..test_support::display("TEST2", true) };
         b.corrector.fade_to(&b.screen, Correction::On, b.t0).unwrap();
         assert!(!b.step(FADE / 2));
         b.corrector.fade_to(&other, Correction::On, b.t0 + FADE / 2).unwrap();
