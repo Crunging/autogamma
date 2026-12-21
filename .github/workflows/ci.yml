@@ -17,7 +17,8 @@ jobs:
     runs-on: windows-2025
     steps:
       # This repository uses SHA-256 object IDs, so the clone must be initialized to match.
-      - name: Check out
+      - &checkout
+        name: Check out
         shell: bash
         env:
           TOKEN: ${{ github.token }}
@@ -28,10 +29,12 @@ jobs:
           git -c http.extraheader="$auth" fetch --quiet --depth=1 origin "$GITHUB_SHA"
           git checkout --quiet --detach FETCH_HEAD
 
-      - name: Install the pinned toolchain
+      - &toolchain
+        name: Install the pinned toolchain
         run: rustup toolchain install
 
-      - uses: Swatinem/rust-cache@v2
+      - &cache
+        uses: Swatinem/rust-cache@v2
 
       - name: Format
         run: cargo fmt --all --check
@@ -46,3 +49,22 @@ jobs:
 
       - name: Test
         run: cargo test --workspace --locked
+
+  # Installs the build on the runner as people install it by hand: see .github/test-installation.ps1.
+  install:
+    runs-on: windows-2025
+    steps:
+      - *checkout
+      - *toolchain
+      - *cache
+
+      - name: Build
+        run: cargo build --locked --package autogamma
+
+      - name: Download autogamma 0.3.0
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download v0.3.0 --repo $env:GITHUB_REPOSITORY --dir v0.3.0
+
+      - name: Install, repair, uninstall, and upgrade 0.3.0 by hand
+        run: .github/test-installation.ps1 -Build target/debug -Previous v0.3.0
