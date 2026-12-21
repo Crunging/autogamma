@@ -910,6 +910,7 @@ impl Handler for App {
             }
             Event::Resumed => {
                 tracing::info!("resumed from sleep");
+                self.updates.resumed(Instant::now());
                 self.display_event(DisplayEvent::Resumed);
             }
             Event::DisplayPower(state) => {

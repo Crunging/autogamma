@@ -22,7 +22,8 @@ use crate::install;
 use crate::update::{self, Offer, RELEASES_URL};
 use crate::win::known_folder;
 
-/// The first automatic check waits this long after start, out of sign-in's way.
+/// The first automatic check waits this long after start, out of sign-in's way, and a check due
+/// during sleep this long after waking, once the network is back.
 const FIRST_CHECK: Duration = Duration::from_mins(2);
 const CHECK_INTERVAL: Duration = Duration::from_hours(24);
 /// After a failed automatic check (offline, GitHub down).
@@ -90,6 +91,12 @@ impl Updates {
     pub(super) fn new(announced_file: Option<PathBuf>) -> Self {
         let announced = announced_file.as_deref().and_then(load_announced);
         Self { phase: Phase::Idle, next_check: Instant::now() + FIRST_CHECK, announced, announced_file }
+    }
+
+    /// The system woke from sleep at `now`: a check that came due meanwhile would run before the
+    /// network is back, fail, and wait an hour to try again.
+    pub(super) fn resumed(&mut self, now: Instant) {
+        self.next_check = self.next_check.max(now + FIRST_CHECK);
     }
 
     /// `version` was found: true if no notification has announced it yet, and from now on it has.
@@ -410,6 +417,20 @@ mod tests {
 
         let again = check(&mut updates, Ok(Some("9.0.0")));
         assert!(matches!(again, Checked::Available { new: false, .. }), "{again:?}");
+    }
+
+    #[test]
+    fn a_check_due_during_sleep_waits_for_the_network_after_waking() {
+        let mut updates = Updates::new(None);
+        let woke = updates.next_check + Duration::from_mins(5);
+        updates.resumed(woke);
+        assert_eq!(updates.next_check, woke + FIRST_CHECK);
+
+        // One not due yet keeps its time.
+        let later = woke + CHECK_INTERVAL;
+        updates.next_check = later;
+        updates.resumed(woke);
+        assert_eq!(updates.next_check, later);
     }
 
     #[test]
