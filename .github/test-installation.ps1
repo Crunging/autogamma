@@ -67,8 +67,6 @@ function Assert-Installed([string[]] $files) {
     WaitFor { Test-Path $shortcut } 'the Start menu shortcut'
     $target = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut).TargetPath
     Check ($target -eq "$dir\autogamma.exe") "the shortcut to start the installed copy, not $target"
-    $lock = (Get-Acl "$logs\setup.lock").GetSecurityDescriptorSddlForm('Owner, Access')
-    Check ($lock -eq 'O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)') "setup.lock for Administrators and SYSTEM alone, not $lock"
 }
 
 # All gone, but for what the helper could not delete while it ran from the install folder: its own
@@ -91,6 +89,9 @@ if ($Build) {
     $exe = "$Build\autogamma.exe"
     Setup $exe install
     Assert-Installed $exe
+    # Made by this build's helper. Not checked after an update: the previous release's helper takes none.
+    $lock = (Get-Acl "$logs\setup.lock").GetSecurityDescriptorSddlForm('Owner, Access')
+    Check ($lock -eq 'O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)') "setup.lock for Administrators and SYSTEM alone, not $lock"
     # As the installed copy's menu repairs.
     Setup "$dir\autogamma.exe" install
     Assert-Installed $exe
