@@ -65,6 +65,7 @@ windows = { workspace = true, features = [
 png.workspace = true
 
 [dev-dependencies]
+autogamma-display = { workspace = true, features = ["test-util"] }
 minisign.workspace = true
 # Reading the built executables' manifests back the way the loader does.
 windows = { workspace = true, features = ["Win32_System_ApplicationInstallationAndServicing"] }

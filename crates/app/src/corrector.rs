@@ -412,50 +412,12 @@ mod tests {
     use std::collections::HashMap;
     use std::rc::Rc;
 
+    use autogamma_display::testing::FakeRamps;
+
     use super::*;
     use crate::test_support;
 
-    #[derive(Debug, Default)]
-    struct State {
-        shown: HashMap<String, GammaRamp>,
-        /// Every ramp written, in order.
-        written: Vec<GammaRamp>,
-        reads: usize,
-        reject_writes: bool,
-        /// The next this many writes fail.
-        failing_writes: usize,
-        /// Writes go through and change nothing, as on a display that is still waking up.
-        ignore_writes: bool,
-        unreadable: bool,
-    }
-
-    /// Ramps held in memory. Never touches a real display.
-    #[derive(Clone, Debug, Default)]
-    struct Ramps(Rc<RefCell<State>>);
-
-    impl RampDevice for Ramps {
-        fn read(&mut self, gdi_name: &str) -> Result<GammaRamp, RampError> {
-            let mut state = self.0.borrow_mut();
-            if state.unreadable {
-                return Err(RampError::Read(gdi_name.to_owned()));
-            }
-            state.reads += 1;
-            Ok(state.shown.get(gdi_name).cloned().unwrap_or(GammaRamp::IDENTITY))
-        }
-
-        fn write(&mut self, gdi_name: &str, ramp: &GammaRamp) -> Result<(), RampError> {
-            let mut state = self.0.borrow_mut();
-            if state.reject_writes || state.failing_writes > 0 {
-                state.failing_writes = state.failing_writes.saturating_sub(1);
-                return Err(RampError::Write(gdi_name.to_owned()));
-            }
-            state.written.push(ramp.clone());
-            if !state.ignore_writes {
-                state.shown.insert(gdi_name.to_owned(), ramp.clone());
-            }
-            Ok(())
-        }
-    }
+    type Ramps = Rc<RefCell<FakeRamps>>;
 
     /// A corrector over one simulated display at 200 nits.
     struct Bench {
@@ -468,7 +430,7 @@ mod tests {
     fn bench() -> Bench {
         let ramps = Ramps::default();
         let corrector = Corrector {
-            gamma: GammaController::with_device(ramps.clone()),
+            gamma: GammaController::with_device(Rc::clone(&ramps)),
             target: GammaTarget::Gamma22,
             fades: Vec::new(),
             asked: HashMap::new(),
@@ -481,7 +443,7 @@ mod tests {
         /// Puts `ramp` on the display from outside: as an earlier run left it, or as Windows
         /// resets it.
         fn leave(&self, ramp: GammaRamp) {
-            self.ramps.0.borrow_mut().shown.insert(self.screen.gdi_name.clone(), ramp);
+            self.ramps.borrow_mut().hardware.insert(self.screen.gdi_name.clone(), ramp);
         }
 
         /// What the display shows now.
@@ -490,17 +452,17 @@ mod tests {
         }
 
         fn shown_on(&self, screen: &Display) -> GammaRamp {
-            self.ramps.0.borrow().shown.get(&screen.gdi_name).cloned().unwrap_or(GammaRamp::IDENTITY)
+            self.ramps.borrow().on(&screen.gdi_name).clone()
         }
 
         /// How many ramps have been written so far.
         fn written(&self) -> usize {
-            self.ramps.0.borrow().written.len()
+            self.ramps.borrow().writes.len()
         }
 
         /// Whether every ramp written after the first `earlier` was identity.
         fn only_identity_since(&self, earlier: usize) -> bool {
-            self.ramps.0.borrow().written[earlier..].iter().all(GammaRamp::is_identity)
+            self.ramps.borrow().writes[earlier..].iter().all(|(_, ramp)| ramp.is_identity())
         }
 
         /// How far what shows is from no correction at all.
@@ -660,7 +622,7 @@ mod tests {
         // may be how the display shows identity is given ten seconds).
         let mut b = bench();
         b.corrector.apply(&b.screen, Correction::On).unwrap();
-        b.ramps.0.borrow_mut().ignore_writes = true;
+        b.ramps.borrow_mut().ignore_writes = usize::MAX;
         b.corrector.fade_to(&b.screen, Correction::Off, b.t0).unwrap();
         assert!(!b.step(FADE / 4));
         let (failed, _) = b.corrector.step(b.t0 + FADE / 2);
@@ -673,7 +635,7 @@ mod tests {
         }
         assert_eq!(b.written(), written);
         assert_eq!(b.corrector.asked(&b.screen.id), Some(Correction::Off));
-        b.ramps.0.borrow_mut().ignore_writes = false;
+        b.ramps.borrow_mut().ignore_writes = 0;
         b.corrector.verify_and_restore(|_| false);
         assert!(b.shown().is_identity());
         assert!(!b.corrector.owes_identity());
@@ -787,7 +749,7 @@ mod tests {
     fn leaving_retries_what_did_not_come_off() {
         let mut b = bench();
         b.corrector.apply(&b.screen, Correction::On).unwrap();
-        b.ramps.0.borrow_mut().failing_writes = 2;
+        b.ramps.borrow_mut().failed_writes = 2;
         let screens = [b.screen.clone()];
         assert!(b.corrector.release_for_good(&screens, 3, Duration::ZERO).is_empty());
         assert!(b.shown().is_identity());
@@ -795,14 +757,14 @@ mod tests {
         // One an earlier run left too.
         let mut b = bench();
         b.leave(full(200.0));
-        b.ramps.0.borrow_mut().failing_writes = 1;
+        b.ramps.borrow_mut().failed_writes = 1;
         assert!(b.corrector.release_for_good(&screens, 2, Duration::ZERO).is_empty());
         assert!(b.shown().is_identity());
 
         // Tried once, as when the session ends: what did not come off is reported.
         let mut b = bench();
         b.corrector.apply(&b.screen, Correction::On).unwrap();
-        b.ramps.0.borrow_mut().failing_writes = 1;
+        b.ramps.borrow_mut().failed_writes = 1;
         assert_eq!(b.corrector.release_for_good(&screens, 1, Duration::ZERO).len(), 1);
         assert_eq!(b.shown(), full(200.0));
     }
@@ -897,7 +859,7 @@ mod tests {
         let mut b = bench();
         b.corrector.fade_to(&b.screen, Correction::On, b.t0).unwrap();
         assert!(!b.step(FADE / 4));
-        b.ramps.0.borrow_mut().reject_writes = true;
+        b.ramps.borrow_mut().reject_writes = true;
         let (failed, moving) = b.corrector.step(b.t0 + FADE / 2);
         assert_eq!(failed.iter().map(|(id, _)| id).collect::<Vec<_>>(), [&b.screen.id]);
         assert!(!moving, "a fade is not carried on through writes that fail");
@@ -909,7 +871,7 @@ mod tests {
         assert_eq!(b.corrector.asked(&b.screen.id), None);
 
         // Asked again once writes go through, it fades on from what the display shows.
-        b.ramps.0.borrow_mut().reject_writes = false;
+        b.ramps.borrow_mut().reject_writes = false;
         assert!(b.corrector.fade_to(&b.screen, Correction::On, b.t0 + FADE).unwrap());
         assert!(b.step(FADE * 2));
         assert_eq!(b.shown(), full(200.0));
@@ -919,7 +881,7 @@ mod tests {
     #[test]
     fn a_display_that_cannot_be_read_has_its_correction_taken_off_at_once() {
         let mut b = bench();
-        b.ramps.0.borrow_mut().unreadable = true;
+        b.ramps.borrow_mut().unreadable = true;
         assert!(b.corrector.fade_to(&b.screen, Correction::On, b.t0).unwrap(), "on, from nothing");
         assert!(b.step(FADE));
         assert_eq!(b.shown(), full(200.0));
@@ -937,7 +899,7 @@ mod tests {
         b.corrector.apply(&b.screen, Correction::On).unwrap();
         b.corrector.fade_to(&b.screen, Correction::Off, b.t0).unwrap();
         assert!(!b.step(FADE / 4));
-        b.ramps.0.borrow_mut().unreadable = true;
+        b.ramps.borrow_mut().unreadable = true;
         let (_, moving) = b.corrector.step(b.t0 + FADE / 2);
         assert!(!moving);
         assert!(b.shown().is_identity());
@@ -947,7 +909,7 @@ mod tests {
     fn a_correction_that_will_not_come_off_is_left_to_the_guard() {
         let mut b = bench();
         b.corrector.apply(&b.screen, Correction::On).unwrap();
-        b.ramps.0.borrow_mut().ignore_writes = true;
+        b.ramps.borrow_mut().ignore_writes = usize::MAX;
         b.corrector.fade_to(&b.screen, Correction::Off, b.t0).unwrap();
         assert!(!b.step(FADE / 4));
         // The steps do not show, so the fade ends, and identity does not show either.
@@ -960,7 +922,7 @@ mod tests {
             "still asked for: asking again would fade it off all over again"
         );
         // The guard takes it off once the display takes writes.
-        b.ramps.0.borrow_mut().ignore_writes = false;
+        b.ramps.borrow_mut().ignore_writes = 0;
         b.corrector.verify_and_restore(|_| false);
         assert!(b.shown().is_identity());
         assert!(!b.corrector.owes_identity());
@@ -978,11 +940,11 @@ mod tests {
         for at in (10..=half).step_by(10) {
             assert!(!b.step(ms(at)));
         }
-        b.ramps.0.borrow_mut().ignore_writes = true;
+        b.ramps.borrow_mut().ignore_writes = usize::MAX;
         for at in (half + 10..=half + 50).step_by(10) {
             let _ = b.corrector.step(b.t0 + ms(at));
         }
-        b.ramps.0.borrow_mut().ignore_writes = false;
+        b.ramps.borrow_mut().ignore_writes = 0;
         assert!(!b.corrector.is_fading());
         assert!(b.depth() > full_depth() / 3, "about half the correction is left on the display");
         assert!(b.corrector.is_releasing(&b.screen.id), "and it is known to be a correction of ours");
@@ -1005,7 +967,8 @@ mod tests {
                 b.corrector.apply(&b.screen, Correction::On).unwrap();
                 b.corrector.fade_to(&b.screen, Correction::Off, b.t0).unwrap();
                 for at in (10..=1000).step_by(10) {
-                    b.ramps.0.borrow_mut().ignore_writes = at > last_shown && at <= last_shown + dropped;
+                    b.ramps.borrow_mut().ignore_writes =
+                        if at > last_shown && at <= last_shown + dropped { usize::MAX } else { 0 };
                     if b.corrector.is_fading() {
                         let _ = b.corrector.step(b.t0 + ms(at));
                     }
@@ -1027,12 +990,12 @@ mod tests {
         let mut b = bench();
         b.corrector.fade_to(&b.screen, Correction::On, b.t0).unwrap();
         assert!(!b.step(FADE / 2));
-        let reads = b.ramps.0.borrow().reads;
+        let reads = b.ramps.borrow().reads;
         assert_eq!(reads, 1, "one look at the display when the fade began, none for a step");
         // So near the end that the blend is the whole correction already.
         assert!(b.step(FADE * 199 / 200));
         assert_eq!(b.shown(), full(200.0));
-        assert!(b.ramps.0.borrow().reads > reads, "read back, as any correction written at once is");
+        assert!(b.ramps.borrow().reads > reads, "read back, as any correction written at once is");
     }
 
     #[test]

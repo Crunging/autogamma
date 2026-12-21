@@ -25,6 +25,8 @@ pub mod controller;
 pub mod displays;
 pub mod lut;
 pub mod ramp;
+#[cfg(any(test, feature = "test-util"))]
+pub mod testing;
 mod win;
 
 pub use controller::{GammaController, RampDevice};

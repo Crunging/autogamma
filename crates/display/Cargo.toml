@@ -16,5 +16,9 @@ windows = { workspace = true, features = [
     "Win32_UI_ColorSystem",
 ] }
 
+[features]
+# `testing`: simulated ramp hardware for other crates' tests.
+test-util = []
+
 [lints]
 workspace = true
