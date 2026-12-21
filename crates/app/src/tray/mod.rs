@@ -57,8 +57,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DEVICE_NOTIFY_WINDOW_HANDLE, DefWindowProcW, DestroyWindow, DispatchMessageW,
     EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
     EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, FindWindowW, GW_ENABLEDPOPUP, GetMessageW,
-    GetWindow, GetWindowThreadProcessId, HICON, KillTimer, MESSAGEBOX_RESULT, MESSAGEBOX_STYLE, MSG,
-    MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SW_SHOWNORMAL,
+    GetWindow, GetWindowThreadProcessId, KillTimer, MESSAGEBOX_RESULT, MESSAGEBOX_STYLE, MSG, MessageBoxW,
+    PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SW_SHOWNORMAL,
     SetForegroundWindow, SetTimer, TranslateMessage, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP,
     WM_CLOSE, WM_DESTROY, WM_POWERBROADCAST, WM_SETTINGCHANGE, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
 };
@@ -66,7 +66,6 @@ use windows::core::{HSTRING, Owned, PCWSTR, w};
 
 use self::dispatch::{Dispatch, Handler};
 use self::event::Event;
-use self::icon::IconSpec;
 use self::link::{LinkStatus, Shared};
 use self::menu::{Activation, Command, Entry, MenuState};
 use self::modal::{Dialog, FollowUp, Modal, Modals};
@@ -74,6 +73,7 @@ use self::outage::Outage;
 use self::settle::{DisplayEvent, DisplayPower, Settle};
 pub use self::setup::uninstall;
 use self::setup::{FirstLook, HelperOutcome, HelperTask};
+use self::shell::ShellIcon;
 use self::updates::{UpdateDone, Updates};
 use self::watch::Watch;
 use crate::config::{self, Config, ConfigError, ConfigFile};
@@ -308,9 +308,7 @@ struct App {
     /// replaces the file meanwhile (see [`ConfigFile::save`]).
     config_error: Option<ConfigError>,
     assessments: Vec<Assessment<DisplayId>>,
-    icon: Option<(IconSpec, Owned<HICON>)>,
-    icon_added: bool,
-    tooltip: String,
+    shell: ShellIcon,
     hooks: Vec<Owned<HWINEVENTHOOK>>,
     /// Worker threads report here, then post `WM_APP_WORK_DONE`, which drains it.
     done: (Sender<Done>, Receiver<Done>),
@@ -372,9 +370,7 @@ impl App {
             config,
             config_error,
             assessments: Vec::new(),
-            icon: None,
-            icon_added: false,
-            tooltip: String::new(),
+            shell: ShellIcon::default(),
             hooks: Vec::new(),
             done: mpsc::channel(),
             helper: None,
@@ -563,16 +559,18 @@ impl App {
         let mut config = self.config.clone();
         change(&mut config);
         if let Some(file) = &mut self.config_file {
+            // Not saved, the change lasts until a later one saves, the file is reloaded or the tray
+            // exits, and the menu and the tooltip say it is not saved.
             match file.save(&config) {
                 Ok(()) => self.config_error = None,
-                Err(e @ ConfigError::Write { .. }) => {
-                    tracing::error!("{e}");
-                    self.balloon("Could not save settings", &e.to_string(), true);
-                }
-                // The file does not load, so it stays as the user wrote it: the change lasts until the
-                // fixed file is reloaded or the tray exits, and the menu says it is not saved.
                 Err(e) => {
-                    tracing::warn!("{e}; not saving the change");
+                    if let ConfigError::Write { .. } = e {
+                        tracing::error!("{e}");
+                        self.balloon("Could not save settings", &e.to_string(), true);
+                    } else {
+                        // The file does not load, so it stays as the user wrote it.
+                        tracing::warn!("{e}; not saving the change");
+                    }
                     self.config_error = Some(e);
                 }
             }
@@ -848,8 +846,7 @@ impl Handler for App {
             }
             Event::TaskbarCreated => {
                 // Explorer restarted (or the DPI changed): the icon is gone and may need a new size.
-                self.icon_added = false;
-                self.icon = None;
+                self.shell = ShellIcon::default();
                 self.refresh_shell_icon();
             }
             Event::MenuClosed(command) => {
@@ -943,4 +940,92 @@ fn shell_open(target: impl AsRef<OsStr>) -> bool {
 fn message_box(owner: Option<HWND>, text: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
     // SAFETY: valid strings, and our window or none as the owner.
     unsafe { MessageBoxW(owner, &HSTRING::from(text), w!("autogamma"), style) }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+    use crate::config::Gamma;
+    use crate::scratch::Scratch;
+
+    /// The tray as its handlers see it, with its settings in `config_file` if any, and no window,
+    /// displays, timers or service: nothing it does reaches the notification area or a display.
+    pub(super) fn app(config_file: Option<ConfigFile>) -> App {
+        let config = Config::default();
+        App {
+            hwnd: HWND::default(),
+            instance_mutex: None,
+            shared: Shared::new(),
+            link_thread: None,
+            settle: Settle::default(),
+            display_power: DisplayPower::default(),
+            display_power_notify: None,
+            status: LinkStatus::Connected,
+            desktop: Win32Desktop::new(),
+            displays: Vec::new(),
+            managed: Vec::new(),
+            recount: false,
+            controller: Controller::default(),
+            corrector: Corrector::new(config.gamma.into()),
+            config_file,
+            config,
+            config_error: None,
+            assessments: Vec::new(),
+            shell: ShellIcon::default(),
+            hooks: Vec::new(),
+            done: mpsc::channel(),
+            helper: None,
+            updates: Updates::new(None),
+            first_look: FirstLook::default(),
+            beats: 0,
+            outage: Outage::default(),
+            modals: Modals::default(),
+            leaving: false,
+            watch: Watch::default(),
+        }
+    }
+
+    fn says_unsaved(app: &App) -> bool {
+        app.status_lines().iter().any(|line| line.contains("not saved"))
+    }
+
+    #[test]
+    fn a_choice_that_could_not_be_saved_says_so_until_it_is() {
+        let dir = Scratch::new("tray-unsaved");
+        let path = dir.0.join("config.toml");
+        // A save goes through a temporary file beside the settings, and a folder is in its place.
+        let blocker = path.with_added_extension("tmp");
+        fs::create_dir(&blocker).unwrap();
+        let mut app = app(Some(ConfigFile::at(path.clone())));
+        app.update_config(|c| c.paused = true);
+        assert!(app.config.paused, "in effect until the tray exits");
+        // Long after the notification has gone, the menu and the tooltip still say so.
+        assert!(says_unsaved(&app), "{:?}", app.status_lines());
+
+        // The next choice saves both.
+        fs::remove_dir(&blocker).unwrap();
+        app.update_config(|c| c.gamma = Gamma::G24);
+        assert!(!says_unsaved(&app), "{:?}", app.status_lines());
+        let saved = ConfigFile::at(path).load().unwrap();
+        assert_eq!(saved, Config { paused: true, gamma: Gamma::G24, ..Config::default() });
+    }
+
+    #[test]
+    fn an_unsaved_choice_gives_way_to_the_file_when_it_is_edited() {
+        let dir = Scratch::new("tray-unsaved-reload");
+        let path = dir.0.join("config.toml");
+        let blocker = path.with_added_extension("tmp");
+        fs::create_dir(&blocker).unwrap();
+        let mut app = app(Some(ConfigFile::at(path.clone())));
+        app.update_config(|c| c.paused = true);
+        assert!(says_unsaved(&app));
+
+        // Saved by an editor (which writes in place), and picked up as the heartbeat would.
+        fs::write(&path, "gamma = \"2.4\"\n").unwrap();
+        app.reload_config_if_changed();
+        assert!(!says_unsaved(&app), "{:?}", app.status_lines());
+        assert_eq!(app.config, Config { gamma: Gamma::G24, ..Config::default() });
+    }
 }
