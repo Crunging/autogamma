@@ -105,10 +105,8 @@ pub struct GammaController<D = GdiRamps> {
 #[derive(Debug, Default)]
 struct Unseen {
     gdi_name: String,
-    /// Looks in a row that could not read the ramp, since the first.
-    misses: u32,
-    /// No look before this. `None`: at the next check.
-    not_before: Option<Instant>,
+    /// Paces the looks, as a guard's rewrites are paced.
+    retry: Retry,
 }
 
 /// A display that may still show a ramp of ours, and is owed identity.
@@ -217,7 +215,7 @@ impl Guard {
 
     /// Whether a retry is waiting out its backoff at `now`.
     fn backing_off(&self, now: Instant) -> bool {
-        self.retry.as_ref().and_then(|retry| retry.not_before).is_some_and(|not_before| now < not_before)
+        self.retry.as_ref().is_some_and(|retry| retry.waiting(now))
     }
 
     /// Writes `self.ramp` again, and reads it back unless the driver transforms ramps. `before` is
@@ -232,8 +230,14 @@ impl Guard {
 
     /// Records what a write of `self.ramp` that went through did. A miss schedules another write:
     /// at the next check without `now`, else after a backoff from `now`. Returns whether the ramp
-    /// showed.
-    fn record(&mut self, id: &DisplayId, echo: Echo, now: Option<Instant>) -> bool {
+    /// showed. A driver found to transform ramps is noted in `transforming`.
+    fn record(
+        &mut self,
+        id: &DisplayId,
+        echo: Echo,
+        now: Option<Instant>,
+        transforming: &mut HashMap<DisplayId, String>,
+    ) -> bool {
         self.forced = false;
         let Echo::Missed { after, changed } = echo else {
             self.retry = None;
@@ -250,6 +254,7 @@ impl Guard {
                         "gamma ramp read-back never matches what was written; no longer verifying this display"
                     );
                     self.verifiable = false;
+                    transforming.insert(id.clone(), self.gdi_name.clone());
                     self.retry = None;
                     return false;
                 }
@@ -284,6 +289,11 @@ impl Retry {
         if let Some(seen) = &mut self.transformed {
             seen.since = None;
         }
+    }
+
+    /// Whether the next try waits out its backoff at `now`.
+    fn waiting(&self, now: Instant) -> bool {
+        self.not_before.is_some_and(|not_before| now < not_before)
     }
 
     fn miss(&mut self, now: Option<Instant>) {
@@ -530,14 +540,13 @@ impl<D: RampDevice> GammaController<D> {
     fn look_again(&mut self, now: Instant) {
         let mut seen = Vec::new();
         for (id, unseen) in &mut self.unseen {
-            if unseen.not_before.is_some_and(|not_before| now < not_before) {
+            if unseen.retry.waiting(now) {
                 continue;
             }
             match self.device.read(&unseen.gdi_name) {
                 Ok(current) => seen.push((id.clone(), unseen.gdi_name.clone(), current)),
                 Err(error) => {
-                    unseen.misses = unseen.misses.saturating_add(1);
-                    unseen.not_before = Some(now + backoff(unseen.misses));
+                    unseen.retry.miss(Some(now));
                     debug!(display = %id, %error, "still cannot read the gamma ramp to look for a leftover");
                 }
             }
@@ -573,7 +582,7 @@ impl<D: RampDevice> GammaController<D> {
             }
         };
         debug!(display = %id, %gdi_name, ?ramp, "applied gamma ramp");
-        guard.record(id, echo, None);
+        guard.record(id, echo, None, &mut self.transforming);
         self.guarded.insert(id.clone(), guard);
         Ok(())
     }
@@ -643,11 +652,8 @@ impl<D: RampDevice> GammaController<D> {
             }
             match guard.rewrite(&mut self.device, current.as_ref()) {
                 Ok(echo) => {
-                    if guard.record(id, echo, Some(now)) {
+                    if guard.record(id, echo, Some(now), &mut self.transforming) {
                         restored += 1;
-                    }
-                    if !guard.verifiable {
-                        self.transforming.insert(id.clone(), guard.gdi_name.clone());
                     }
                 }
                 Err(error) => {
@@ -683,11 +689,8 @@ impl<D: RampDevice> GammaController<D> {
             match guard.rewrite(&mut self.device, before.as_ref()) {
                 Ok(echo) => {
                     debug!(display = %id, gdi_name = %guard.gdi_name, "re-asserted gamma ramp");
-                    if guard.record(id, echo, Some(now)) {
+                    if guard.record(id, echo, Some(now), &mut self.transforming) {
                         shown += 1;
-                    }
-                    if !guard.verifiable {
-                        self.transforming.insert(id.clone(), guard.gdi_name.clone());
                     }
                 }
                 Err(error) => {
@@ -830,14 +833,18 @@ impl<D: RampDevice> GammaController<D> {
 
     /// Whether `display` still shows the ramp it is guarded with, within [`RAMP_MATCH_TOLERANCE`]:
     /// `Ok(Some(false))` once something else has replaced it (Windows resets the ramp under a game
-    /// that takes the display), or while a write of it has yet to show. `Ok(None)` where nothing
-    /// is guarded, and an error where the display cannot be read.
+    /// that takes the display), or while a write of it has yet to show, a rewrite
+    /// [`reassert`](Self::reassert) asked for among them: read-back cannot tell then. `Ok(None)`
+    /// where nothing is guarded, and an error where the display cannot be read.
     ///
     /// A driver that changes ramps on the way in never reads back what was written. There the
     /// display holds its ramp unless it reads back as identity: that is what a reset leaves, and
     /// never what such a driver makes of a ramp.
     pub fn holds(&mut self, display: &Display) -> Result<Option<bool>, RampError> {
         let Some(guard) = self.guarded.get(&display.id) else { return Ok(None) };
+        if guard.forced {
+            return Ok(Some(false));
+        }
         let shown = self.device.read(&display.gdi_name)?;
         Ok(Some(if guard.verifiable {
             shown.matches(&guard.ramp, RAMP_MATCH_TOLERANCE)

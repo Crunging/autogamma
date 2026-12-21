@@ -668,6 +668,20 @@ mod tests {
     }
 
     #[test]
+    fn a_correction_a_wake_rewrite_still_owes_comes_off_at_once() {
+        // After a wake the driver may have reset the ramp while it reads back ours, and the
+        // rewrite is waiting for the display. Read-back cannot say what shows, so an HDR game
+        // coming to the front gets identity at once, not a fade written over it.
+        let mut b = bench();
+        b.corrector.apply(&b.screen, Correction::On).unwrap();
+        assert_eq!(b.corrector.reassert(|_| true), 0);
+        let written = b.written();
+        assert!(!b.corrector.fade_to(&b.screen, Correction::Off, b.t0).unwrap());
+        assert!(b.only_identity_since(written));
+        assert!(b.shown().is_identity());
+    }
+
+    #[test]
     fn leaving_retries_what_did_not_come_off() {
         let mut b = bench();
         b.corrector.apply(&b.screen, Correction::On).unwrap();
