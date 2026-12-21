@@ -16,7 +16,7 @@ use super::link::LinkStatus;
 use super::menu::UpdateView;
 use super::modal::{Dialog, FollowUp};
 use super::{App, Done, HelperOutcome, HelperTask};
-use crate::config::{APP_DIR, write_atomically};
+use crate::config::{APP_DIR, Config, ConfigFile, write_atomically};
 use crate::install;
 use crate::update::{self, Offer, RELEASES_URL};
 use crate::win::known_folder;
@@ -153,11 +153,19 @@ impl Updates {
     }
 }
 
+/// Whether automatic checks run: `config` asks for them, and is the user's. While the settings file
+/// does not load (`settings_loaded` false), the tray runs on settings that may not be: at startup the
+/// defaults, which check, when the file may turn checks off. A file that loads but cannot be saved to
+/// stops nothing. Without the service there is nothing to update yet; checks start once it is set up.
+fn checks_automatically(config: &Config, settings_loaded: bool, status: &LinkStatus) -> bool {
+    config.check_for_updates && settings_loaded && *status != LinkStatus::NotInstalled
+}
+
 impl App {
     /// Heartbeat: starts the automatic check when it is due.
     pub(super) fn update_tick(&mut self) {
-        // Without the service there is nothing to update yet; check once it is set up.
-        let ready = self.config.check_for_updates && self.status != LinkStatus::NotInstalled;
+        let loaded = self.config_file.as_ref().is_none_or(ConfigFile::loaded);
+        let ready = checks_automatically(&self.config, loaded, &self.status);
         if ready && Instant::now() >= self.updates.next_check {
             self.check_for_update(false);
         }
@@ -388,6 +396,17 @@ mod tests {
         let mut updates = Updates::new(None);
         assert!(matches!(check(&mut updates, Err(anyhow::anyhow!("rate limited"))), Checked::Failed(_)));
         assert_eq!(offered(&updates), (None, None));
+    }
+
+    #[test]
+    fn nothing_is_checked_automatically_while_the_settings_file_does_not_load() {
+        // At startup, a file that does not load leaves the defaults in effect, which check.
+        let defaults = Config::default();
+        assert!(!checks_automatically(&defaults, false, &LinkStatus::Connected), "it may say not to");
+        assert!(checks_automatically(&defaults, true, &LinkStatus::Connected));
+        let opted_out = Config { check_for_updates: false, ..Config::default() };
+        assert!(!checks_automatically(&opted_out, true, &LinkStatus::Connected));
+        assert!(!checks_automatically(&defaults, true, &LinkStatus::NotInstalled), "nothing to update");
     }
 
     #[test]

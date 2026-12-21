@@ -137,6 +137,7 @@ pub fn run(after_update: bool) -> anyhow::Result<i32> {
         }
         return Ok(0);
     };
+    let Some(mutex) = setup::stand_back_for_installed(mutex) else { return Ok(0) };
 
     theme::follow_app_theme();
     let hwnd = create_window()?;
@@ -662,19 +663,7 @@ impl App {
             Command::AppOverride { exe, correction } => {
                 self.update_config(|c| c.policy.set_app_override(&exe, correction));
             }
-            Command::SetAutostart(enable) => {
-                if enable == autostart::is_enabled() {
-                    return;
-                }
-                let result = if enable {
-                    std::env::current_exe().map_err(Into::into).and_then(|exe| autostart::enable(&exe))
-                } else {
-                    autostart::disable()
-                };
-                if let Err(e) = result {
-                    self.balloon("Could not change Start with Windows", &e.to_string(), true);
-                }
-            }
+            Command::SetAutostart(enable) => self.set_autostart(enable),
             Command::OpenConfig => self.open_config(),
             Command::OpenLogs => {
                 if let Ok(dir) = config::user_log_dir() {
@@ -720,7 +709,8 @@ impl App {
         // Prefer the user's editor for .toml; most systems have none registered, so fall back to Notepad.
         if !shell_open(&path) {
             let notepad = HSTRING::from("notepad.exe");
-            let arg = HSTRING::from(path.as_os_str());
+            // Quoted, for a user name with a space in it. Windows paths cannot contain quotes.
+            let arg = HSTRING::from(format!("\"{}\"", path.display()));
             // SAFETY: valid strings.
             unsafe { ShellExecuteW(None, w!("open"), &notepad, &arg, None, SW_SHOWNORMAL) };
         }
