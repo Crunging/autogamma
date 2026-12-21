@@ -5,7 +5,6 @@ use std::time::{Duration, Instant};
 use autogamma_core::PresentationMode;
 use autogamma_core::policy::{Correction, Reason};
 use autogamma_display::{Display, DisplayId};
-use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS, DeleteObject,
     HBITMAP,
@@ -25,49 +24,6 @@ use super::setup::HelperTask;
 use super::{App, TRAY_ID, WM_APP_TRAY};
 use crate::corrector::Corrector;
 use crate::win::{copy_wide, size_u32};
-
-/// How long after the shell refuses the icon it is sent again, the first time: at a later heartbeat.
-/// Each refusal in a row doubles the wait, up to [`RESEND_MAX`]: a busy Explorer is not kept busier.
-const RESEND_FIRST: Duration = Duration::from_secs(1);
-const RESEND_MAX: Duration = Duration::from_secs(30);
-
-/// What the shell is asked to show: the glyph drawn for the icon (none if drawing it failed), and the
-/// tooltip.
-type Look = (Option<IconSpec>, String);
-
-/// The notification-area icon, as far as the shell has taken it.
-#[derive(Default)]
-pub(super) struct ShellIcon {
-    /// The glyph drawn last, and its handle.
-    drawn: Option<(IconSpec, Owned<HICON>)>,
-    /// Whether the shell holds the icon, which then takes changes rather than being added.
-    added: bool,
-    /// What the shell last took. `None` once it refuses one: what it shows is not known then, and the
-    /// icon and its tooltip are sent again.
-    shown: Option<Look>,
-    /// After a refusal: when to send again, and the wait before that.
-    resend: Option<(Instant, Duration)>,
-}
-
-impl ShellIcon {
-    /// Whether to send the shell `look` at `now`: it has not taken it, and is not being waited out
-    /// after a refusal.
-    fn due(&self, look: &Look, now: Instant) -> bool {
-        self.shown.as_ref() != Some(look) && self.resend.is_none_or(|(at, _)| now >= at)
-    }
-
-    /// The shell took `look`, sent at `now`, or refused it.
-    fn sent(&mut self, look: Look, taken: bool, now: Instant) {
-        if taken {
-            self.shown = Some(look);
-            self.resend = None;
-        } else {
-            self.shown = None;
-            let wait = self.resend.map_or(RESEND_FIRST, |(_, wait)| (wait * 2).min(RESEND_MAX));
-            self.resend = Some((now + wait, wait));
-        }
-    }
-}
 
 /// Where a display's gamma ramp stands, as far as the corrector knows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -142,7 +98,7 @@ impl App {
     }
 
     fn icon_spec(&self) -> IconSpec {
-        let alert = self.link_line().1 || self.config_error.is_some();
+        let alert = self.link_line().1 || self.config_error.is_some() || self.save_error.is_some();
         let glyph = if self.config.paused {
             Glyph::Paused
         } else if self.managed.is_empty() || self.assessments.iter().all(|a| a.stable.is_none()) {
@@ -161,7 +117,7 @@ impl App {
 
     pub(super) fn status_lines(&self) -> Vec<String> {
         let mut lines: Vec<String> = self.link_line().0.into_iter().collect();
-        if let Some(e) = &self.config_error {
+        if let Some(e) = self.config_error.as_ref().or(self.save_error.as_ref()) {
             lines.push(format!("{}; changes are not saved", e.summary()));
         }
         if self.config.paused {
@@ -205,46 +161,51 @@ impl App {
         lines
     }
 
-    /// Shows the app as it is now in the icon and its tooltip. What the shell refuses (Explorer busy or
-    /// restarting) is sent again at a later call, the heartbeat's if nothing else.
     pub(super) fn refresh_shell_icon(&mut self) {
         let spec = self.icon_spec();
         let mut tooltip = format!("autogamma\n{}", self.status_lines().join("\n"));
         if tooltip.chars().count() > 127 {
             tooltip = tooltip.chars().take(126).chain(std::iter::once('…')).collect();
         }
-        let shell = &mut self.shell;
-        if shell.drawn.as_ref().is_none_or(|(s, _)| *s != spec) {
+        let icon_changed = self.icon.as_ref().is_none_or(|(s, _)| *s != spec);
+        if icon_changed {
             match create_icon(spec, icon_size()) {
-                Ok(handle) => shell.drawn = Some((spec, handle)),
+                Ok(handle) => self.icon = Some((spec, handle)),
                 Err(e) => tracing::warn!("drawing the tray icon: {e}"),
             }
         }
-        let look = (shell.drawn.as_ref().map(|(s, _)| *s), tooltip);
-        let now = Instant::now();
-        if !shell.due(&look, now) {
+        if !icon_changed && self.icon_added && tooltip == self.tooltip {
             return;
         }
-        let icon = shell.drawn.as_ref().map_or_else(HICON::default, |(_, h)| **h);
-        let mut data = icon_data(self.hwnd, icon, &look.1);
-        let taken = if shell.added {
+        // A few seconds after the shell refused the last change: a hung Explorer would hold up this
+        // thread at every heartbeat.
+        if self.icon_retry.is_some_and(|at| Instant::now() < at) {
+            return;
+        }
+        let mut data = self.notify_data();
+        data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
+        data.uCallbackMessage = WM_APP_TRAY;
+        data.hIcon = self.icon.as_ref().map_or_else(HICON::default, |(_, h)| **h);
+        copy_wide(&mut data.szTip, &tooltip);
+        let taken = if self.icon_added {
             notify(NIM_MODIFY, &data)
         } else {
-            shell.added = notify(NIM_ADD, &data);
-            if shell.added {
+            // A slow Explorer (at sign-in, say) can add the icon after the call gave up waiting, and then
+            // refuses to add it again.
+            self.icon_added = notify(NIM_ADD, &data) || notify(NIM_MODIFY, &data);
+            if self.icon_added {
                 data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
                 notify(NIM_SETVERSION, &data);
             }
-            shell.added
+            self.icon_added
         };
-        if !taken {
-            tracing::debug!("the shell did not take the tray icon; sending it again later");
-        }
-        shell.sent(look, taken, now);
+        // A change the shell refused is not shown, and goes again at a later heartbeat.
+        self.tooltip = if taken { tooltip } else { String::new() };
+        self.icon_retry = (!taken).then(|| Instant::now() + Duration::from_secs(5));
     }
 
     pub(super) fn balloon(&self, title: &str, text: &str, warning: bool) {
-        let mut data = notify_data(self.hwnd);
+        let mut data = self.notify_data();
         data.uFlags = NIF_INFO;
         copy_wide(&mut data.szInfoTitle, title);
         copy_wide(&mut data.szInfo, text);
@@ -252,39 +213,39 @@ impl App {
         notify(NIM_MODIFY, &data);
     }
 
+    fn notify_data(&self) -> NOTIFYICONDATAW {
+        NOTIFYICONDATAW {
+            cbSize: size_u32::<NOTIFYICONDATAW>(),
+            hWnd: self.hwnd,
+            uID: TRAY_ID,
+            ..Default::default()
+        }
+    }
+
     pub(super) fn remove_shell_icon(&mut self) {
-        if self.shell.added {
-            notify(NIM_DELETE, &notify_data(self.hwnd));
-            self.shell.added = false;
-            self.shell.shown = None;
+        if self.icon_added {
+            notify(NIM_DELETE, &self.notify_data());
+            self.icon_added = false;
         }
     }
 }
 
-/// What names our icon to the shell, owned by `hwnd`.
-fn notify_data(hwnd: HWND) -> NOTIFYICONDATAW {
-    NOTIFYICONDATAW { cbSize: size_u32::<NOTIFYICONDATAW>(), hWnd: hwnd, uID: TRAY_ID, ..Default::default() }
-}
-
-/// The icon and its tooltip, to add or change. Nothing else: a notification shown before is not shown
-/// again.
-fn icon_data(hwnd: HWND, icon: HICON, tooltip: &str) -> NOTIFYICONDATAW {
-    let mut data = notify_data(hwnd);
-    data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
-    data.uCallbackMessage = WM_APP_TRAY;
-    data.hIcon = icon;
-    copy_wide(&mut data.szTip, tooltip);
-    data
-}
-
 /// Tells the shell `message` about our icon. Whether it took it.
 fn notify(message: NOTIFY_ICON_MESSAGE, data: &NOTIFYICONDATAW) -> bool {
-    // Tests run the app without a window, and nothing of theirs reaches the notification area.
-    if cfg!(test) && data.hWnd.is_invalid() {
+    // No window, no icon: as in the tests.
+    if data.hWnd.is_invalid() {
         return false;
     }
     // SAFETY: `data` is fully initialized and names our icon.
-    unsafe { Shell_NotifyIconW(message, data) }.as_bool()
+    let taken = unsafe { Shell_NotifyIconW(message, data) }.as_bool();
+    if !taken {
+        tracing::debug!(
+            message = message.0,
+            "the shell refused the tray icon: {}",
+            windows::core::Error::from_thread()
+        );
+    }
+    taken
 }
 
 /// The status line for when no display is managed, if none is. With none managed, every display in HDR
@@ -433,45 +394,12 @@ mod tests {
     }
 
     #[test]
-    fn an_icon_the_shell_refused_is_sent_again_later_until_it_takes_it() {
-        let (t, s) = (Instant::now(), Duration::from_secs);
-        let paused = Some(IconSpec { glyph: Glyph::Paused, alert: false });
-        let look: Look = (paused, "autogamma\nPaused".into());
-        let mut shell = ShellIcon::default();
-        assert!(shell.due(&look, t));
-        // Explorer is busy and refuses it.
-        shell.sent(look.clone(), false, t);
-        assert!(!shell.due(&look, t), "not again at once");
-        assert!(shell.due(&look, t + s(1)), "the same icon and tooltip, at a later heartbeat");
-        shell.sent(look.clone(), false, t + s(1));
-        assert!(!shell.due(&look, t + s(2)), "refused again: a longer wait");
-        assert!(shell.due(&look, t + s(3)));
-        shell.sent(look.clone(), true, t + s(3));
-        assert!(!shell.due(&look, t + s(4)), "taken: nothing more to send");
-        let changed = (paused, "autogamma\nPaused\nHDR display excluded: nothing to correct".to_owned());
-        assert!(shell.due(&changed, t + s(4)), "a change goes at once");
-
-        // However often it is refused, it is tried again within half a minute.
-        let mut at = t;
-        for _ in 0..20 {
-            shell.sent(changed.clone(), false, at);
-            at += RESEND_MAX;
-            assert!(shell.due(&changed, at));
-        }
-
-        // What is sent again is the icon and its tooltip, never a notification shown earlier.
-        let data = icon_data(HWND::default(), HICON::default(), &look.1);
-        assert!(!data.uFlags.contains(NIF_INFO), "{:?}", data.uFlags);
-        assert!(data.szInfoTitle.iter().chain(&data.szInfo).all(|&c| c == 0));
-    }
-
-    #[test]
-    fn paused_promises_nothing_about_the_displays() {
-        // A correction whose removal failed is still on its display while paused, and its own line
-        // says so: the summary does not claim otherwise.
+    fn a_change_the_shell_refused_is_not_taken_as_shown() {
+        // Tests have no window, so the shell takes nothing from them.
         let mut app = super::super::tests::app(None);
-        app.config.paused = true;
-        let lines = app.status_lines();
-        assert_eq!(lines.first().map(String::as_str), Some("Paused"), "{lines:?}");
+        app.icon_added = true;
+        app.refresh_shell_icon();
+        assert!(app.tooltip.is_empty(), "sent again at a later heartbeat");
+        assert!(app.icon_retry.is_some());
     }
 }

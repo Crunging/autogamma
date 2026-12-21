@@ -57,8 +57,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DEVICE_NOTIFY_WINDOW_HANDLE, DefWindowProcW, DestroyWindow, DispatchMessageW,
     EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
     EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, FindWindowW, GW_ENABLEDPOPUP, GetMessageW,
-    GetWindow, GetWindowThreadProcessId, KillTimer, MESSAGEBOX_RESULT, MESSAGEBOX_STYLE, MSG, MessageBoxW,
-    PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SW_SHOWNORMAL,
+    GetWindow, GetWindowThreadProcessId, HICON, KillTimer, MESSAGEBOX_RESULT, MESSAGEBOX_STYLE, MSG,
+    MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SW_SHOWNORMAL,
     SetForegroundWindow, SetTimer, TranslateMessage, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP,
     WM_CLOSE, WM_DESTROY, WM_POWERBROADCAST, WM_SETTINGCHANGE, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
 };
@@ -66,6 +66,7 @@ use windows::core::{HSTRING, Owned, PCWSTR, w};
 
 use self::dispatch::{Dispatch, Handler};
 use self::event::Event;
+use self::icon::IconSpec;
 use self::link::{LinkStatus, Shared};
 use self::menu::{Activation, Command, Entry, MenuState};
 use self::modal::{Dialog, FollowUp, Modal, Modals};
@@ -73,7 +74,6 @@ use self::outage::Outage;
 use self::settle::{DisplayEvent, DisplayPower, Settle};
 pub use self::setup::uninstall;
 use self::setup::{FirstLook, HelperOutcome, HelperTask};
-use self::shell::ShellIcon;
 use self::updates::{UpdateDone, Updates};
 use self::watch::Watch;
 use crate::config::{self, Config, ConfigError, ConfigFile};
@@ -307,8 +307,16 @@ struct App {
     /// Why the settings file does not load, until it does. The menu and tooltip say so, and nothing
     /// replaces the file meanwhile (see [`ConfigFile::save`]).
     config_error: Option<ConfigError>,
+    /// Why a change from the menu could not be written to the settings file, which loads. The change
+    /// holds until one is written or the file is reloaded, and the menu and tooltip say it is not saved.
+    save_error: Option<ConfigError>,
     assessments: Vec<Assessment<DisplayId>>,
-    shell: ShellIcon,
+    icon: Option<(IconSpec, Owned<HICON>)>,
+    icon_added: bool,
+    /// The tooltip the shell last took: empty if it has none of ours, or refused the last change.
+    tooltip: String,
+    /// When to try again after the shell refused a change to the icon.
+    icon_retry: Option<Instant>,
     hooks: Vec<Owned<HWINEVENTHOOK>>,
     /// Worker threads report here, then post `WM_APP_WORK_DONE`, which drains it.
     done: (Sender<Done>, Receiver<Done>),
@@ -349,11 +357,27 @@ impl App {
             tracing::error!("enumerating displays: {e}");
             Vec::new()
         });
+        let announced = updates::announced_file()
+            .inspect_err(|e| tracing::warn!("no place to remember announced updates: {e}"))
+            .ok();
+        let parts = Self::from_parts(hwnd, config_file, config, displays, Updates::new(announced));
+        Self { instance_mutex: Some(instance), config_error, ..parts }
+    }
+
+    /// The app on these settings, displays and updates, as [`Self::new`] reads them, before it
+    /// starts. Tests make it with no window.
+    fn from_parts(
+        hwnd: HWND,
+        config_file: Option<ConfigFile>,
+        config: Config,
+        displays: Vec<Display>,
+        updates: Updates,
+    ) -> Self {
         let managed = config.managed_ids(&displays);
         let corrector = Corrector::new(config.gamma.into());
         Self {
             hwnd,
-            instance_mutex: Some(instance),
+            instance_mutex: None,
             shared: Shared::new(),
             link_thread: None,
             settle: Settle::default(),
@@ -368,17 +392,17 @@ impl App {
             controller: Controller::default(),
             config_file,
             config,
-            config_error,
+            config_error: None,
+            save_error: None,
             assessments: Vec::new(),
-            shell: ShellIcon::default(),
+            icon: None,
+            icon_added: false,
+            tooltip: String::new(),
+            icon_retry: None,
             hooks: Vec::new(),
             done: mpsc::channel(),
             helper: None,
-            updates: Updates::new(
-                updates::announced_file()
-                    .inspect_err(|e| tracing::warn!("no place to remember announced updates: {e}"))
-                    .ok(),
-            ),
+            updates,
             first_look: FirstLook::default(),
             beats: 0,
             outage: Outage::default(),
@@ -513,6 +537,7 @@ impl App {
             Ok(config) => {
                 tracing::info!("settings file changed; reloading");
                 self.config_error = None;
+                self.save_error = None;
                 self.set_config(config);
             }
             // The settings in effect stay, and the icon, tooltip and menu say what is wrong. Whoever
@@ -559,18 +584,17 @@ impl App {
         let mut config = self.config.clone();
         change(&mut config);
         if let Some(file) = &mut self.config_file {
-            // Not saved, the change lasts until a later one saves, the file is reloaded or the tray
-            // exits, and the menu and the tooltip say it is not saved.
             match file.save(&config) {
-                Ok(()) => self.config_error = None,
+                Ok(()) => (self.config_error, self.save_error) = (None, None),
+                Err(e @ ConfigError::Write { .. }) => {
+                    tracing::error!("{e}");
+                    self.balloon("Could not save settings", &e.to_string(), true);
+                    self.save_error = Some(e);
+                }
+                // The file does not load, so it stays as the user wrote it: the change lasts until the
+                // fixed file is reloaded or the tray exits, and the menu says it is not saved.
                 Err(e) => {
-                    if let ConfigError::Write { .. } = e {
-                        tracing::error!("{e}");
-                        self.balloon("Could not save settings", &e.to_string(), true);
-                    } else {
-                        // The file does not load, so it stays as the user wrote it.
-                        tracing::warn!("{e}; not saving the change");
-                    }
+                    tracing::warn!("{e}; not saving the change");
                     self.config_error = Some(e);
                 }
             }
@@ -846,7 +870,9 @@ impl Handler for App {
             }
             Event::TaskbarCreated => {
                 // Explorer restarted (or the DPI changed): the icon is gone and may need a new size.
-                self.shell = ShellIcon::default();
+                self.icon_added = false;
+                self.icon = None;
+                self.icon_retry = None;
                 self.refresh_shell_icon();
             }
             Event::MenuClosed(command) => {
@@ -953,38 +979,7 @@ mod tests {
     /// The tray as its handlers see it, with its settings in `config_file` if any, and no window,
     /// displays, timers or service: nothing it does reaches the notification area or a display.
     pub(super) fn app(config_file: Option<ConfigFile>) -> App {
-        let config = Config::default();
-        App {
-            hwnd: HWND::default(),
-            instance_mutex: None,
-            shared: Shared::new(),
-            link_thread: None,
-            settle: Settle::default(),
-            display_power: DisplayPower::default(),
-            display_power_notify: None,
-            status: LinkStatus::Connected,
-            desktop: Win32Desktop::new(),
-            displays: Vec::new(),
-            managed: Vec::new(),
-            recount: false,
-            controller: Controller::default(),
-            corrector: Corrector::new(config.gamma.into()),
-            config_file,
-            config,
-            config_error: None,
-            assessments: Vec::new(),
-            shell: ShellIcon::default(),
-            hooks: Vec::new(),
-            done: mpsc::channel(),
-            helper: None,
-            updates: Updates::new(None),
-            first_look: FirstLook::default(),
-            beats: 0,
-            outage: Outage::default(),
-            modals: Modals::default(),
-            leaving: false,
-            watch: Watch::default(),
-        }
+        App::from_parts(HWND::default(), config_file, Config::default(), Vec::new(), Updates::new(None))
     }
 
     fn says_unsaved(app: &App) -> bool {
@@ -1001,8 +996,12 @@ mod tests {
         let mut app = app(Some(ConfigFile::at(path.clone())));
         app.update_config(|c| c.paused = true);
         assert!(app.config.paused, "in effect until the tray exits");
-        // Long after the notification has gone, the menu and the tooltip still say so.
-        assert!(says_unsaved(&app), "{:?}", app.status_lines());
+        // Long after the notification has gone, the menu and the tooltip still say so. "Paused"
+        // alone: a correction whose removal failed would still be on its display.
+        let lines = app.status_lines();
+        assert!(says_unsaved(&app) && lines.contains(&"Paused".to_owned()), "{lines:?}");
+        // A file that loads, which is all that automatic update checks ask of it.
+        assert!(app.config_error.is_none());
 
         // The next choice saves both.
         fs::remove_dir(&blocker).unwrap();
