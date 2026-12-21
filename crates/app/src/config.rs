@@ -63,7 +63,7 @@ impl Default for Config {
 
 impl Config {
     #[must_use]
-    pub fn excludes(&self, display: &Display) -> bool {
+    fn excludes(&self, display: &Display) -> bool {
         self.exclude_displays.iter().any(|e| {
             e.eq_ignore_ascii_case(display.id.as_str()) || e.eq_ignore_ascii_case(&display.friendly_name)
         })

@@ -11,7 +11,7 @@ use autogamma_display::{
 /// How long a correction takes to fade on or off a display: long enough to read as the picture
 /// easing over and not as a jump, short enough to be over by the time an app that has just come to
 /// the front is looked at.
-pub const FADE: Duration = Duration::from_millis(400);
+const FADE: Duration = Duration::from_millis(400);
 
 /// How long between the ramps a fade writes. A window timer does not fire much more often.
 pub const FADE_STEP: Duration = Duration::from_millis(10);
@@ -80,7 +80,7 @@ impl<D: RampDevice> Corrector<D> {
     }
 
     /// Makes `display` show `correction` at once, ending any fade there.
-    pub fn apply(&mut self, display: &Display, correction: Correction) -> Result<(), RampError> {
+    fn apply(&mut self, display: &Display, correction: Correction) -> Result<(), RampError> {
         self.fades.retain(|fade| fade.display.id != display.id);
         self.finish(display, correction)
     }

@@ -633,7 +633,7 @@ fn restrict_privileges(service: &windows_service::service::Service) -> anyhow::R
 }
 
 /// Whether `a` and `b` are the same existing file or folder.
-pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
+fn same_path(a: &Path, b: &Path) -> bool {
     match (a.canonicalize(), b.canonicalize()) {
         (Ok(a), Ok(b)) => a == b,
         _ => false,

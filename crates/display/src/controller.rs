@@ -3,8 +3,8 @@
 //! Fullscreen-exclusive games, driver resets, display-mode changes and other gamma tools all
 //! overwrite the hardware ramp without telling anyone. Like Gloam's ramp guard, the
 //! [`GammaController`] remembers what it wrote to each display, and on every
-//! [`verify_and_restore`](GammaController::verify_and_restore) it reads the ramp back (which is
-//! cheap) and writes it again when it has drifted.
+//! [`verify_and_restore_unless`](GammaController::verify_and_restore_unless) it reads the ramp
+//! back (which is cheap) and writes it again when it has drifted.
 //!
 //! A write the display does not take (a busy driver, a display still waking up) is written again
 //! with a growing delay rather than given up on. Only a driver that turns the same ramp into the
@@ -18,7 +18,7 @@
 //!
 //! Taking a correction off is guarded too. Once identity is asked for on a display, the display is
 //! *releasing*: identity is written there again at every check
-//! ([`verify_and_restore`](GammaController::verify_and_restore)) and at shutdown
+//! ([`verify_and_restore_unless`](GammaController::verify_and_restore_unless)) and at shutdown
 //! ([`release_all`](GammaController::release_all)) until read-back shows that no ramp of ours is
 //! left. Identity ends a release, and so does any other ramp that is not ours (another program's,
 //! or what a driver that transforms ramps makes of identity): a release only has to take our
@@ -76,10 +76,10 @@ impl RampDevice for GdiRamps {
 ///
 /// A display is *guarded* from the moment a ramp is [`set`](Self::set) on it until it is set
 /// back to `None`, its display goes away or it is [released](Self::release_all). While guarded,
-/// [`verify_and_restore`](Self::verify_and_restore) re-asserts the ramp whenever the hardware
-/// no longer holds it. A display set back to `None` is *releasing* until its release ends, as the
-/// [module docs](crate::controller) describe. A display whose ramp write failed is *unsettled*:
-/// nothing re-asserts it (the caller retries what it wants), but
+/// [`verify_and_restore_unless`](Self::verify_and_restore_unless) re-asserts the ramp whenever the
+/// hardware no longer holds it. A display set back to `None` is *releasing* until its release ends,
+/// as the [module docs](crate::controller) describe. A display whose ramp write failed is
+/// *unsettled*: nothing re-asserts it (the caller retries what it wants), but
 /// [`release_all`](Self::release_all) restores identity on it.
 ///
 /// Nothing is restored on drop, because writing hardware during unwinding is the wrong time
@@ -434,14 +434,14 @@ impl<D: RampDevice> GammaController<D> {
     /// stops guarding.
     ///
     /// Setting the ramp a display is already guarded with does not write again: a drift since
-    /// then is [`verify_and_restore`](Self::verify_and_restore)'s job. `None` always writes
-    /// identity, even to a display this controller never touched, so a ramp left behind by a
+    /// then is [`verify_and_restore_unless`](Self::verify_and_restore_unless)'s job. `None` always
+    /// writes identity, even to a display this controller never touched, so a ramp left behind by a
     /// crashed run is cleared too. Identity also discards any calibration ramp another tool
     /// loaded, so only call this for displays you manage.
     ///
     /// A ramp is read back after it is written, along with what the display showed before, so a
     /// write that does not show is retried at the next check and a driver that transforms ramps
-    /// is recognized (see [`verify_and_restore`](Self::verify_and_restore)).
+    /// is recognized (see [`verify_and_restore_unless`](Self::verify_and_restore_unless)).
     ///
     /// If writing a ramp fails, the display is left unguarded and unsettled. Its state is unknown,
     /// and re-asserting a ramp the caller has moved on from would be wrong, but it may still hold
@@ -496,8 +496,8 @@ impl<D: RampDevice> GammaController<D> {
     ///
     /// If identity does not take, the display is releasing, as after `set`. If the display cannot
     /// be read, it is looked at again at the checks
-    /// ([`verify_and_restore`](Self::verify_and_restore)), with a growing delay, until it can be,
-    /// or something else is written there or asked of it first.
+    /// ([`verify_and_restore_unless`](Self::verify_and_restore_unless)), with a growing delay, until
+    /// it can be, or something else is written there or asked of it first.
     pub fn release_if_ours(&mut self, display: &Display) -> Result<bool, RampError> {
         let Display { id, gdi_name, .. } = display;
         if self.guarded.contains_key(id) || self.releasing.contains_key(id) || self.unsettled.contains_key(id)
@@ -587,6 +587,12 @@ impl<D: RampDevice> GammaController<D> {
         Ok(())
     }
 
+    /// [`verify_and_restore_unless`](Self::verify_and_restore_unless), holding no display.
+    #[cfg(test)]
+    fn verify_and_restore(&mut self, now: Instant) -> usize {
+        self.verify_and_restore_unless(now, |_| false)
+    }
+
     /// Reads back every guarded display's ramp and rewrites any that no longer match what was
     /// written, within [`RAMP_MATCH_TOLERANCE`]. `now` paces retries. Returns how many rewrites
     /// showed on read-back. This is Gloam's `VerifyAndRestoreRamps`, except that a rewrite that
@@ -606,15 +612,11 @@ impl<D: RampDevice> GammaController<D> {
     /// It also writes identity again on every releasing display (see the
     /// [module docs](crate::controller)), and looks again at a display
     /// [`release_if_ours`](Self::release_if_ours) could not read.
-    pub fn verify_and_restore(&mut self, now: Instant) -> usize {
-        self.verify_and_restore_unless(now, |_| false)
-    }
-
-    /// [`verify_and_restore`](Self::verify_and_restore), but a display `held` names is left as it
-    /// is found: its ramp is neither read nor put back this time. For a caller that knows a
-    /// replaced ramp should stay replaced there for now (the display is about to lose its
-    /// correction, or may be switching modes). Taking a correction off is never held: identity is
-    /// still written on every releasing display.
+    ///
+    /// A display `held` names is left as it is found: its ramp is neither read nor put back this
+    /// time. For a caller that knows a replaced ramp should stay replaced there for now (the display
+    /// is about to lose its correction, or may be switching modes). Taking a correction off is never
+    /// held: identity is still written on every releasing display.
     pub fn verify_and_restore_unless(&mut self, now: Instant, held: impl Fn(&DisplayId) -> bool) -> usize {
         self.retry_releases(now);
         self.look_again(now);
@@ -668,9 +670,9 @@ impl<D: RampDevice> GammaController<D> {
     /// Writes every guarded display's ramp again, even where read-back says it is still there.
     /// Call this once the displays have settled after a wake from sleep, an unlock or a display
     /// powering back on: a driver can reset the hardware ramp then while read-back still reports
-    /// the one written before, so [`verify_and_restore`](Self::verify_and_restore) would never
-    /// notice. A rewrite that does not show is retried like one from `verify_and_restore`, paced
-    /// from `now`. Returns how many rewrites showed on read-back.
+    /// the one written before, so [`verify_and_restore_unless`](Self::verify_and_restore_unless)
+    /// would never notice. A rewrite that does not show is retried like one from it, paced from
+    /// `now`. Returns how many rewrites showed on read-back.
     ///
     /// A display `held` names is not written now (as with
     /// [`verify_and_restore_unless`](Self::verify_and_restore_unless)). It, and one whose write
@@ -781,8 +783,8 @@ impl<D: RampDevice> GammaController<D> {
 
     /// Restores identity on every guarded, releasing or unsettled display and stops guarding all
     /// of them. Call this on shutdown. Returns the displays whose release has not ended, each with
-    /// why. They stay releasing, so [`verify_and_restore`](Self::verify_and_restore) and calling
-    /// this again write identity there again.
+    /// why. They stay releasing, so [`verify_and_restore_unless`](Self::verify_and_restore_unless)
+    /// and calling this again write identity there again.
     pub fn release_all(&mut self) -> Vec<(DisplayId, RampError)> {
         let owed: Vec<(DisplayId, Owed)> = self
             .guarded
