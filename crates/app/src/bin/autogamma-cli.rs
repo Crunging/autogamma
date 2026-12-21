@@ -1,4 +1,4 @@
-//! Terminal front end: diagnostics and setup with console output.
+//! Terminal front end: diagnostics with console output.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -10,7 +10,7 @@ use autogamma_display::{GammaRamp, GammaTarget, active_displays, read_ramp};
 use clap::{Parser, Subcommand};
 
 #[derive(Parser, Debug)]
-#[command(name = "autogamma-cli", version, about = "autogamma diagnostics and setup")]
+#[command(name = "autogamma-cli", version, about = "autogamma diagnostics")]
 struct Cli {
     #[command(subcommand)]
     command: Command,

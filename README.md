@@ -99,12 +99,12 @@ NVIDIA and AMD both apply them to the final PQ signal, which is what Gloam's cor
 
 - `displays`: each display's HDR state, SDR white level and current gamma ramp.
 - `inspect [--exe brave.exe] [--seconds N] [--record FILE]`: what the running service sees for an
-  app (every swapchain, the possibly-HDR video its processes decode, and the verdict), live. No administrator
-  rights needed. `--record` also saves
-  the service's whole stream after the greeting to `FILE` (overwriting it), for replaying a session
-  later. A recording opens only in builds that speak the protocol it was made with: one made by
-  0.3.0 or earlier does not open in later builds. `--exe` only filters what is printed, so a recording
-  holds every app's swapchains, windows and process ids: don't post one publicly.
+  app (every swapchain, the possibly-HDR video its processes decode, and the verdict), live. No
+  administrator rights needed. `--record` also saves the service's whole stream after the greeting to
+  `FILE` (overwriting it), for replaying a session later. A recording opens only in builds that speak
+  the protocol it was made with: one made by 0.3.0 or earlier does not open in later builds. `--exe`
+  only filters what is printed, so a recording holds every app's swapchains, windows and process ids:
+  don't post one publicly.
 
 ## Building
 
@@ -114,8 +114,8 @@ cargo test --workspace
 ```
 
 The toolchain is pinned in `rust-toolchain.toml` (MSVC). The VC runtime is linked statically, so no
-redistributable is needed (`.cargo/config.toml`). The Gloam parity tests compare against golden data generated from Gloam's
-unmodified sources; see `crates/display/tests/golden-gen`.
+redistributable is needed (`.cargo/config.toml`). The Gloam parity tests compare against golden data
+generated from Gloam's unmodified sources; see `crates/display/tests/golden-gen`.
 
 Releases are built by GitHub Actions when a `vX.Y.Z` tag matching the workspace version is pushed.
 The workflow signs them with `cargo xtask sign-release`, using the release key from the

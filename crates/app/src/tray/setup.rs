@@ -8,9 +8,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
 use windows::Win32::Foundation::HANDLE;
-use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyWindow, MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MB_TOPMOST,
-};
+use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
 use windows::core::{Owned, PCWSTR, w};
 
 use super::link::LinkStatus;
@@ -456,7 +454,7 @@ pub(super) fn upgrade_under_running_tray() -> i32 {
             None => return 0,
         },
     };
-    message_box(None, &failure, MB_OK | MB_ICONERROR | MB_SETFOREGROUND | MB_TOPMOST);
+    message_box(None, &Dialog::Error(failure));
     1
 }
 
@@ -497,7 +495,7 @@ pub fn uninstall(quiet: bool) -> bool {
     };
     if !quiet {
         // In front: Installed apps, which started this, may have the foreground.
-        message_box(None, &text, MB_OK | MB_ICONERROR | MB_SETFOREGROUND | MB_TOPMOST);
+        message_box(None, &Dialog::Error(text));
     }
     false
 }

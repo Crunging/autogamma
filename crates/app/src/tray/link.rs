@@ -1,14 +1,13 @@
 //! The tray's connection to the service: a background thread that keeps the replica in sync and
 //! pokes the UI thread when something changed.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use autogamma_core::protocol::ProtocolError;
 
-use super::{WM_APP_LINK, WM_APP_STATE, post};
+use super::{Coalesced, WM_APP_LINK, WM_APP_STATE, post};
 use crate::desktop::window_owner;
 use crate::install::{ServiceAvailability, service_availability};
 use crate::pipe::{Link, LinkError};
@@ -49,8 +48,8 @@ impl LinkStatus {
 pub(super) struct Shared {
     replica: Mutex<Replica>,
     status: Mutex<LinkStatus>,
-    /// Set while a state notification is queued, so a burst of events posts one message.
-    state_posted: AtomicBool,
+    /// Tells the UI thread that the replica changed.
+    pub(super) state_message: Coalesced,
     /// When the service was last heard from, or a connection attempt began. `None` between attempts.
     heard: Mutex<Option<Instant>>,
     /// When [`Self::gone_silent`] last ran.
@@ -63,7 +62,7 @@ impl Shared {
         Arc::new(Self {
             replica: Mutex::new(Replica::new()),
             status: Mutex::new(LinkStatus::Connecting),
-            state_posted: AtomicBool::new(false),
+            state_message: Coalesced::new(WM_APP_STATE),
             heard: Mutex::new(None),
             checked: Mutex::new(None),
         })
@@ -76,11 +75,6 @@ impl Shared {
     #[must_use]
     pub(super) fn status(&self) -> LinkStatus {
         self.status.lock().unwrap_or_else(PoisonError::into_inner).clone()
-    }
-
-    /// The UI thread calls this when it handles the state message, re-arming the next post.
-    pub(super) fn state_seen(&self) {
-        self.state_posted.store(false, Ordering::Release);
     }
 
     /// Whether an open connection (or an attempt) has gone [`SILENCE_LIMIT`] without a word. Each
@@ -164,10 +158,8 @@ fn pump(shared: &Shared, link: &mut Link) -> ProtocolError {
             Err(e) => return e,
         };
         shared.set_heard(Some(Instant::now()));
-        let changed = shared.replica().apply(message, window_owner);
-        // Handling the message re-arms the next post; a message never posted could not.
-        if changed && !shared.state_posted.swap(true, Ordering::AcqRel) && !post(WM_APP_STATE) {
-            shared.state_seen();
+        if shared.replica().apply(message, window_owner) {
+            shared.state_message.post();
         }
     }
 }

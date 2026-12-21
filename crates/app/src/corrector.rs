@@ -43,8 +43,6 @@ struct Fade {
     /// When `level` was last moved on: `None` while the fade waits on an unconfirmed display, so
     /// that it goes on from where it stopped and not from where the time since would have taken it.
     moved: Option<Instant>,
-    started: Instant,
-    steps: u32,
 }
 
 impl Fade {
@@ -119,14 +117,7 @@ impl<D: RampDevice> Corrector<D> {
             return Ok(false);
         }
         let level = if self.shows_correction(display, correction) { 1.0 } else { 0.0 };
-        let fade = Fade {
-            display: display.clone(),
-            level,
-            toward: correction,
-            moved: Some(now),
-            started: now,
-            steps: 0,
-        };
+        let fade = Fade { display: display.clone(), level, toward: correction, moved: Some(now) };
         if fade.arrived() {
             return self.finish(display, correction).map(|()| false);
         }
@@ -161,8 +152,8 @@ impl<D: RampDevice> Corrector<D> {
     }
 
     /// Carries every fade on to where it should be at `now`. Returns the displays whose fade could
-    /// not be finished, each with why (as when [`apply`](Self::apply) fails), and how long until
-    /// the next step: `None` once no fade is left.
+    /// not be finished, each with why (as when [`apply`](Self::apply) fails), and whether another
+    /// step is due in [`FADE_STEP`]: not once no fade is left.
     ///
     /// A fade whose step fails is not carried on through more failing writes: it is finished at
     /// once, and reported if that fails too.
@@ -170,7 +161,7 @@ impl<D: RampDevice> Corrector<D> {
     /// On an unconfirmed display (see [`set_unconfirmed`](Self::set_unconfirmed)), a correction on
     /// its way off is taken off at once, and one on its way on waits where it is, writing nothing,
     /// with no step due for it.
-    pub fn step(&mut self, now: Instant) -> (Vec<(DisplayId, RampError)>, Option<Duration>) {
+    pub fn step(&mut self, now: Instant) -> (Vec<(DisplayId, RampError)>, bool) {
         let mut failed = Vec::new();
         for mut fade in std::mem::take(&mut self.fades) {
             let unconfirmed = self.unconfirmed.contains(&fade.display.id);
@@ -183,7 +174,6 @@ impl<D: RampDevice> Corrector<D> {
                 .moved
                 .map_or(0.0, |moved| now.saturating_duration_since(moved).as_secs_f64() / FADE.as_secs_f64());
             fade.moved = Some(now);
-            fade.steps += 1;
             fade.level = match fade.toward {
                 Correction::On => (fade.level + part).min(1.0),
                 Correction::Off => (fade.level - part).max(0.0),
@@ -192,19 +182,13 @@ impl<D: RampDevice> Corrector<D> {
                 self.fades.push(fade);
                 continue;
             }
-            tracing::debug!(
-                display = %fade.display.id,
-                toward = %fade.toward,
-                steps = fade.steps,
-                took = ?now.saturating_duration_since(fade.started),
-                "fade finished"
-            );
+            tracing::debug!(display = %fade.display.id, toward = %fade.toward, "fade finished");
             if let Err(error) = self.finish(&fade.display, fade.toward) {
                 failed.push((fade.display.id, error));
             }
         }
         let moving = self.fades.iter().any(|fade| !self.unconfirmed.contains(&fade.display.id));
-        (failed, moving.then_some(FADE_STEP))
+        (failed, moving)
     }
 
     /// Writes the ramp for where `fade` stands. Returns whether the fade goes on from there.
@@ -254,10 +238,7 @@ impl<D: RampDevice> Corrector<D> {
     /// Nor on a display that is fading: its next step writes it again within moments, and a
     /// correction on its way off must not be put back.
     pub fn verify_and_restore(&mut self, held: impl Fn(&DisplayId) -> bool) -> usize {
-        let (fades, unconfirmed) = (&self.fades, &self.unconfirmed);
-        let held = |id: &DisplayId| {
-            held(id) || unconfirmed.contains(id) || fades.iter().any(|fade| fade.display.id == *id)
-        };
+        let held = or_busy(held, &self.fades, &self.unconfirmed);
         self.gamma.verify_and_restore_unless(Instant::now(), held)
     }
 
@@ -266,10 +247,7 @@ impl<D: RampDevice> Corrector<D> {
     /// an unconfirmed one, or one that is fading, it is written at the first check where it is
     /// none of these.
     pub fn reassert(&mut self, held: impl Fn(&DisplayId) -> bool) -> usize {
-        let (fades, unconfirmed) = (&self.fades, &self.unconfirmed);
-        let held = |id: &DisplayId| {
-            held(id) || unconfirmed.contains(id) || fades.iter().any(|fade| fade.display.id == *id)
-        };
+        let held = or_busy(held, &self.fades, &self.unconfirmed);
         self.gamma.reassert(Instant::now(), held)
     }
 
@@ -413,6 +391,15 @@ impl<D: RampDevice> Corrector<D> {
     }
 }
 
+/// `held`, and every display that is unconfirmed or fading besides: the guard leaves those be.
+fn or_busy(
+    held: impl Fn(&DisplayId) -> bool,
+    fades: &[Fade],
+    unconfirmed: &[DisplayId],
+) -> impl Fn(&DisplayId) -> bool {
+    move |id| held(id) || unconfirmed.contains(id) || fades.iter().any(|fade| fade.display.id == *id)
+}
+
 /// Where a fade stands in what it shows, for where it stands in time: slow to start and to finish
 /// (smoothstep), so neither end shows as a kink.
 fn ease(level: f64) -> f64 {
@@ -523,10 +510,9 @@ mod tests {
 
         /// Steps the fades at `after` from the start. Returns whether they are all done, none failed.
         fn step(&mut self, after: Duration) -> bool {
-            let (failed, wait) = self.corrector.step(self.t0 + after);
+            let (failed, moving) = self.corrector.step(self.t0 + after);
             assert!(failed.is_empty(), "{failed:?}");
-            assert!(wait.is_none_or(|wait| wait == FADE_STEP));
-            wait.is_none()
+            !moving
         }
     }
 
@@ -702,8 +688,8 @@ mod tests {
         let written = b.written();
         // The display's GDI name may point at another display for now.
         b.corrector.set_unconfirmed(vec![b.screen.id.clone()]);
-        let (failed, wait) = b.corrector.step(b.t0 + FADE / 2);
-        assert_eq!((failed.len(), wait), (0, None), "no timer runs for it");
+        let (failed, moving) = b.corrector.step(b.t0 + FADE / 2);
+        assert_eq!((failed.len(), moving), (0, false), "no timer runs for it");
         assert!(b.corrector.is_fading());
         assert_eq!(b.written(), written, "nothing is written while it waits");
         // Confirmed long after, it carries on from a quarter of the way, not from where the time
@@ -912,9 +898,9 @@ mod tests {
         b.corrector.fade_to(&b.screen, Correction::On, b.t0).unwrap();
         assert!(!b.step(FADE / 4));
         b.ramps.0.borrow_mut().reject_writes = true;
-        let (failed, wait) = b.corrector.step(b.t0 + FADE / 2);
+        let (failed, moving) = b.corrector.step(b.t0 + FADE / 2);
         assert_eq!(failed.iter().map(|(id, _)| id).collect::<Vec<_>>(), [&b.screen.id]);
-        assert_eq!(wait, None, "a fade is not carried on through writes that fail");
+        assert!(!moving, "a fade is not carried on through writes that fail");
         assert!(!b.corrector.is_fading());
         assert_eq!(b.corrector.asked(&b.screen.id), None);
 
@@ -952,8 +938,8 @@ mod tests {
         b.corrector.fade_to(&b.screen, Correction::Off, b.t0).unwrap();
         assert!(!b.step(FADE / 4));
         b.ramps.0.borrow_mut().unreadable = true;
-        let (_, wait) = b.corrector.step(b.t0 + FADE / 2);
-        assert_eq!(wait, None);
+        let (_, moving) = b.corrector.step(b.t0 + FADE / 2);
+        assert!(!moving);
         assert!(b.shown().is_identity());
     }
 
@@ -965,8 +951,8 @@ mod tests {
         b.corrector.fade_to(&b.screen, Correction::Off, b.t0).unwrap();
         assert!(!b.step(FADE / 4));
         // The steps do not show, so the fade ends, and identity does not show either.
-        let (failed, wait) = b.corrector.step(b.t0 + FADE / 2);
-        assert_eq!((failed.len(), wait), (1, None));
+        let (failed, moving) = b.corrector.step(b.t0 + FADE / 2);
+        assert_eq!((failed.len(), moving), (1, false));
         assert!(b.corrector.is_releasing(&b.screen.id));
         assert_eq!(
             b.corrector.asked(&b.screen.id),

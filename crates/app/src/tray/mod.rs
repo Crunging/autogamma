@@ -57,10 +57,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DEVICE_NOTIFY_WINDOW_HANDLE, DefWindowProcW, DestroyWindow, DispatchMessageW,
     EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
     EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, FindWindowW, GW_ENABLEDPOPUP, GetMessageW,
-    GetWindow, GetWindowThreadProcessId, HICON, KillTimer, MESSAGEBOX_RESULT, MESSAGEBOX_STYLE, MSG,
-    MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SW_SHOWNORMAL,
-    SetForegroundWindow, SetTimer, TranslateMessage, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP,
-    WM_CLOSE, WM_DESTROY, WM_POWERBROADCAST, WM_SETTINGCHANGE, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
+    GetWindow, GetWindowThreadProcessId, HICON, KillTimer, MESSAGEBOX_RESULT, MSG, MessageBoxW, PostMessageW,
+    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SW_SHOWNORMAL, SetForegroundWindow, SetTimer,
+    TranslateMessage, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CLOSE, WM_DESTROY,
+    WM_POWERBROADCAST, WM_SETTINGCHANGE, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
 };
 use windows::core::{HSTRING, Owned, PCWSTR, w};
 
@@ -118,7 +118,7 @@ thread_local! {
 /// Our window, for the `WinEvent` callback (which carries no context), the threads that post to it,
 /// and the menus and dialogs (which open with the app released).
 static WINDOW: AtomicUsize = AtomicUsize::new(0);
-static FOCUS_POSTED: AtomicBool = AtomicBool::new(false);
+static FOCUS: Coalesced = Coalesced::new(WM_APP_FOCUS);
 /// Set when a window came to the front since the app last looked: the one kind of focus event a
 /// ramp reset follows.
 static FRONT_CHANGED: AtomicBool = AtomicBool::new(false);
@@ -231,6 +231,32 @@ fn post(message: u32) -> bool {
     unsafe { PostMessageW(Some(window()), message, WPARAM(0), LPARAM(0)) }.is_ok()
 }
 
+/// A message posted to the tray's window once until the app handles it: a burst of reasons to post it
+/// says no more than one does.
+#[derive(Debug)]
+struct Coalesced {
+    message: u32,
+    posted: AtomicBool,
+}
+
+impl Coalesced {
+    const fn new(message: u32) -> Self {
+        Self { message, posted: AtomicBool::new(false) }
+    }
+
+    /// Posts the message, unless one is waiting. One that could not be posted holds back no other.
+    fn post(&self) {
+        if !self.posted.swap(true, Ordering::AcqRel) && !post(self.message) {
+            self.seen();
+        }
+    }
+
+    /// The app has the message: the next [`Self::post`] posts another.
+    fn seen(&self) {
+        self.posted.store(false, Ordering::Release);
+    }
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if msg == WM_DESTROY {
         // SAFETY: no preconditions.
@@ -274,10 +300,7 @@ unsafe extern "system" fn on_win_event(
     if event == EVENT_SYSTEM_FOREGROUND {
         FRONT_CHANGED.store(true, Ordering::Release);
     }
-    // Handling the message clears the flag; a message never posted could not.
-    if !FOCUS_POSTED.swap(true, Ordering::AcqRel) && !post(WM_APP_FOCUS) {
-        FOCUS_POSTED.store(false, Ordering::Release);
-    }
+    FOCUS.post();
 }
 
 /// A worker thread's result.
@@ -447,7 +470,7 @@ impl App {
         }
         self.install_hooks();
         if self.config.paused {
-            self.release_leftovers();
+            self.release_managed(true);
         }
         // SAFETY: our window; session notifications are unregistered automatically when it is destroyed.
         if let Err(e) = unsafe { WTSRegisterSessionNotification(self.hwnd, NOTIFY_FOR_THIS_SESSION) } {
@@ -591,7 +614,7 @@ impl App {
             self.refresh_displays(true);
         }
         if self.config.paused && !old.paused {
-            self.release_managed();
+            self.release_managed(false);
         }
         if old.check_for_updates != self.config.check_for_updates {
             self.update_checks_changed();
@@ -842,14 +865,14 @@ impl Handler for App {
             // how it presents many times a minute, and the close checks would hardly ever stop. The
             // heartbeat puts that ramp back, and its log line says how often it comes to that.
             Event::StateChanged => {
-                self.shared.state_seen();
+                self.shared.state_message.seen();
                 self.evaluate();
             }
             // A game coming to the front or leaving it is when Windows resets its display's ramp.
             // A window that only moved, was minimized or was cloaked is no such moment, and there
             // are many of those.
             Event::FocusChanged => {
-                FOCUS_POSTED.store(false, Ordering::Release);
+                FOCUS.seen();
                 let front = FRONT_CHANGED.swap(false, Ordering::AcqRel);
                 self.evaluate();
                 if front {
@@ -859,7 +882,7 @@ impl Handler for App {
             // The new white level can be read only a moment from now, and Windows resets the ramp a
             // moment after that: the close checks find both.
             Event::MonitorsChanged => {
-                notices::monitors_seen();
+                notices::MONITORS.seen();
                 self.monitor_settings_changed();
             }
             Event::CloseCheck => self.close_check(),
@@ -940,7 +963,7 @@ impl Handler for App {
         match show {
             Show::Menu(entries, activation) => Event::MenuClosed(menu::show(window(), &entries, activation)),
             Show::Dialog(dialog) => {
-                let answer = message_box(Some(window()), dialog.text(), dialog.style());
+                let answer = message_box(Some(window()), &dialog);
                 Event::DialogClosed(dialog.follow_up(answer))
             }
         }
@@ -996,11 +1019,11 @@ fn shell_open(target: impl AsRef<OsStr>) -> bool {
     result.0.addr() > 32
 }
 
-/// Shows a message box and waits, in its own message loop, for the answer. Only with the app released
-/// (see [`dispatch`]).
-fn message_box(owner: Option<HWND>, text: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
+/// Shows `dialog` and waits, in its own message loop, for the answer. Only with the app released (see
+/// [`dispatch`]).
+fn message_box(owner: Option<HWND>, dialog: &Dialog) -> MESSAGEBOX_RESULT {
     // SAFETY: valid strings, and our window or none as the owner.
-    unsafe { MessageBoxW(owner, &HSTRING::from(text), w!("autogamma"), style) }
+    unsafe { MessageBoxW(owner, &HSTRING::from(dialog.text()), w!("autogamma"), dialog.style()) }
 }
 
 #[cfg(test)]
@@ -1019,6 +1042,14 @@ mod tests {
 
     fn says_unsaved(app: &App) -> bool {
         app.status_lines().iter().any(|line| line.contains("not saved"))
+    }
+
+    #[test]
+    fn a_message_that_could_not_be_posted_does_not_hold_back_the_next() {
+        // Windows posts no message that carries a pointer when sent, to whatever window.
+        let coalesced = Coalesced::new(windows::Win32::UI::WindowsAndMessaging::WM_SETTEXT);
+        coalesced.post();
+        assert!(!coalesced.posted.load(Ordering::Acquire), "the next one posts again");
     }
 
     #[test]

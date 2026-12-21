@@ -304,7 +304,11 @@ impl App {
 
     /// The elevated helper finished installing (or was declined).
     pub(super) fn on_update_installed(&mut self, outcome: &HelperOutcome) {
-        let Phase::Installing(offer) = std::mem::take(&mut self.updates.phase) else { return };
+        let phase = std::mem::take(&mut self.updates.phase);
+        let Phase::Installing(offer) = phase else {
+            self.updates.phase = phase;
+            return;
+        };
         if let HelperOutcome::Exited(0) = outcome {
             tracing::info!(version = %offer.version(), "updated; handing over");
             match install::install_dir() {
@@ -465,6 +469,14 @@ mod tests {
         assert!(
             matches!(&app.updates.phase, Phase::Checking(Some(offer)) if offer.version() == version("9.0.1"))
         );
+    }
+
+    #[test]
+    fn a_helper_that_ends_while_no_update_installs_keeps_the_offer() {
+        let mut app = super::super::tests::app(None);
+        check(&mut app.updates, Ok(Some("9.0.0")));
+        app.on_update_installed(&HelperOutcome::Declined);
+        assert_eq!(offered(&app.updates), (Some("9.0.0".into()), None));
     }
 
     #[test]
