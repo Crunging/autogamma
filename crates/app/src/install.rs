@@ -14,7 +14,6 @@ mod start_menu;
 use std::cmp::Ordering;
 use std::ffi::OsString;
 use std::io::{self, Read as _};
-use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -614,11 +613,8 @@ fn wait_for(
 
 fn restrict_privileges(service: &windows_service::service::Service) -> anyhow::Result<()> {
     // REG_MULTI_SZ: NUL-separated, double-NUL-terminated.
-    let mut multi: Vec<u16> = REQUIRED_PRIVILEGES
-        .iter()
-        .flat_map(|p| std::ffi::OsStr::new(p).encode_wide().chain(std::iter::once(0)))
-        .collect();
-    multi.push(0);
+    let mut multi: Vec<u16> =
+        REQUIRED_PRIVILEGES.iter().flat_map(|p| p.encode_utf16().chain([0])).chain([0]).collect();
     let info = SERVICE_REQUIRED_PRIVILEGES_INFOW { pmszRequiredPrivileges: PWSTR(multi.as_mut_ptr()) };
     // SAFETY: the handle is a live service handle with SERVICE_CHANGE_CONFIG; `info` and the string it
     // points to outlive the call.

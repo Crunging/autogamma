@@ -53,9 +53,9 @@ impl App {
 
         match self.controller.next_deadline() {
             Some(deadline) => {
-                let wait = deadline.saturating_since(now).as_millis().clamp(1, 10_000);
-                // SAFETY: our window.
-                unsafe { SetTimer(Some(self.hwnd), TIMER_DEADLINE, u32::try_from(wait).unwrap_or(1), None) };
+                let wait =
+                    deadline.saturating_since(now).clamp(Duration::from_millis(1), Duration::from_secs(10));
+                self.set_timer(TIMER_DEADLINE, Some(wait));
             }
             None => self.kill_timer(TIMER_DEADLINE),
         }
@@ -139,7 +139,7 @@ impl App {
     /// The next step of every correction that is fading on or off.
     pub(super) fn fade_step(&mut self) {
         self.kill_timer(TIMER_FADE);
-        let (failed, wait) = self.corrector.step(Instant::now());
+        let (failed, moving) = self.corrector.step(Instant::now());
         // Asked for again at the next evaluation (see `lean`). The decision stands, so it is not
         // issued again: that would log a decision nobody made.
         for (id, e) in failed {
@@ -149,15 +149,13 @@ impl App {
         if !self.corrector.is_fading() {
             self.refresh_shell_icon();
         }
-        self.set_timer(TIMER_FADE, wait);
+        self.set_timer(TIMER_FADE, moving.then_some(FADE_STEP));
     }
 
     /// Notes a display event and (re)starts the wait for the displays to settle.
     pub(super) fn display_event(&mut self, event: DisplayEvent) {
         if self.settle.note(event, Instant::now()) {
-            let wait = u32::try_from(settle::SETTLE.as_millis()).unwrap_or(u32::MAX);
-            // SAFETY: our window.
-            unsafe { SetTimer(Some(self.hwnd), TIMER_DISPLAYS, wait, None) };
+            self.set_timer(TIMER_DISPLAYS, Some(settle::SETTLE));
         }
     }
 
@@ -298,7 +296,7 @@ impl App {
         // Nothing is decided for a display found while paused, or while the service is gone, and it
         // may show a correction an earlier run left there.
         if self.config.paused || self.outage.released() {
-            self.release_leftovers();
+            self.release_managed(true);
         }
         self.controller.reissue_all();
         self.evaluate();
@@ -456,25 +454,19 @@ impl App {
         self.controller.forget_decisions();
     }
 
-    /// Clears a correction an earlier run left on a managed display, for a paused start and a display
-    /// found while nothing decides for it: paused means untouched by us, and a ramp another program
-    /// loaded is not ours to clear.
-    pub(super) fn release_leftovers(&mut self) {
+    /// Puts identity on every managed display, guarded or not. With `leftovers`, only on one that
+    /// shows a correction this app makes, as an earlier run may leave: for a paused start and a
+    /// display found while nothing decides for it. Paused means untouched by us, and a ramp another
+    /// program loaded is not ours to clear.
+    pub(super) fn release_managed(&mut self, leftovers: bool) {
         for id in &self.managed {
-            if let Some(screen) = self.displays.iter().find(|d| d.id == *id)
-                && let Err(e) = self.corrector.release_if_ours(screen)
-            {
-                tracing::warn!(display = screen.friendly_name, "clearing a leftover correction: {e}");
-            }
-        }
-    }
-
-    /// Puts identity on every managed display, guarded or not.
-    pub(super) fn release_managed(&mut self) {
-        for id in &self.managed {
-            if let Some(screen) = self.displays.iter().find(|d| d.id == *id)
-                && let Err(e) = self.corrector.release(screen)
-            {
+            let Some(screen) = self.displays.iter().find(|d| d.id == *id) else { continue };
+            let released = if leftovers {
+                self.corrector.release_if_ours(screen).map(drop)
+            } else {
+                self.corrector.release(screen)
+            };
+            if let Err(e) = released {
                 tracing::warn!(display = screen.friendly_name, "restoring identity: {e}");
             }
         }
