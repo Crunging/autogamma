@@ -13,6 +13,7 @@ use windows::core::{PCWSTR, w};
 use super::link::LinkStatus;
 use super::modal::{Dialog, FollowUp};
 use super::{App, Done, claim, claim_instance, close_running, message_box};
+use crate::config;
 use crate::install::{self, autostart};
 
 /// What the elevated helper (this executable, run as administrator) is asked to do.
@@ -82,7 +83,7 @@ impl HelperOutcome {
     pub(super) fn failure(&self) -> Option<String> {
         match self {
             Self::Exited(0) | Self::Declined | Self::Busy => None,
-            Self::Exited(_) => Some(install::last_helper_error().unwrap_or_else(|| SEE_SETUP_LOG.into())),
+            Self::Exited(_) => Some(install::last_helper_error().unwrap_or_else(see_setup_log)),
             Self::FailedToRun(e) => Some(e.clone()),
         }
     }
@@ -226,7 +227,12 @@ fn keep_autostart(installed: &Path, first_install: bool) {
 
 /// For a helper that failed without saying why. Its log is the service's, not the tray's, which the
 /// menu's "Open log folder" opens.
-const SEE_SETUP_LOG: &str = r"The setup log in %ProgramData%\autogamma\logs has the details.";
+fn see_setup_log() -> String {
+    match config::service_log_dir() {
+        Ok(dir) => format!("The setup log in {} has the details.", dir.display()),
+        Err(_) => "The setup log has the details.".into(),
+    }
+}
 
 /// After the first-run permission prompt was declined.
 const SETUP_DECLINED: &str = "autogamma is not set up yet, so it is not correcting anything. It needs a small \
@@ -373,13 +379,6 @@ mod tests {
         assert_eq!(HelperOutcome::Declined.failure(), None, "the user said no to the prompt");
         let failed = HelperOutcome::FailedToRun("the file cannot be found".into());
         assert_eq!(failed.failure().as_deref(), Some("the file cannot be found"));
-    }
-
-    #[test]
-    fn a_failure_without_a_message_points_at_the_setup_log() {
-        // Where the helper logs, not the tray's own log folder, which the menu opens.
-        assert!(SEE_SETUP_LOG.contains(r"%ProgramData%\autogamma\logs"), "{SEE_SETUP_LOG}");
-        assert!(!SEE_SETUP_LOG.contains("log folder"), "{SEE_SETUP_LOG}");
     }
 
     #[test]

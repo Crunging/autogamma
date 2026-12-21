@@ -38,7 +38,7 @@ use windows_service::service::{
 };
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 
-use crate::config::APP_DIR;
+use crate::config::{APP_DIR, rename_patiently};
 use crate::service::{DESCRIPTION, DISPLAY_NAME, SERVICE_NAME};
 use crate::win::{ComApartment, file_version, is_elevated, known_folder, size_u32, wide};
 
@@ -616,22 +616,6 @@ impl Swapped {
             {
                 tracing::error!("putting {} back: {e}", swap.to.display());
             }
-        }
-    }
-}
-
-/// Renames, retrying for about two seconds: antivirus often holds a freshly written executable open
-/// while it scans it.
-pub(crate) fn rename_patiently(from: &Path, to: &Path) -> io::Result<()> {
-    let mut retries = 10;
-    loop {
-        match std::fs::rename(from, to) {
-            Err(e) if retries > 0 => {
-                tracing::debug!("moving {} into place: {e}; retrying", from.display());
-                retries -= 1;
-                std::thread::sleep(Duration::from_millis(200));
-            }
-            result => return result,
         }
     }
 }

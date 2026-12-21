@@ -3,14 +3,13 @@
 use std::fs;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use autogamma_core::policy::Policy;
 use autogamma_display::{Display, DisplayId, GammaTarget};
 use serde::{Deserialize, Serialize};
 use windows::Win32::UI::Shell::{FOLDERID_LocalAppData, FOLDERID_ProgramData, FOLDERID_RoamingAppData};
 
-use crate::install::rename_patiently;
 use crate::protected_dir::{self, ADMINISTRATORS_AND_SYSTEM};
 use crate::win::known_folder;
 
@@ -239,8 +238,9 @@ fn modified(path: &Path) -> Option<SystemTime> {
 
 /// Replaces `path` with `text` through a temporary file beside it, on disk before a rename puts it in
 /// place, so the file is always either the old text or the new, never half written, even after a power
-/// cut. The rename waits out a program that holds the file for a moment, and a write that fails leaves
-/// no temporary file behind. Creates the folder if needed.
+/// cut. The rename waits out a program that holds the file for a moment, but only briefly, as this runs
+/// on the tray's window thread, and a write that fails leaves no temporary file behind. Creates the
+/// folder if needed.
 pub(crate) fn write_atomically(path: &Path, text: &str) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
@@ -251,11 +251,31 @@ pub(crate) fn write_atomically(path: &Path, text: &str) -> io::Result<()> {
             file.write_all(text.as_bytes())?;
             file.sync_all()
         })
-        .and_then(|()| rename_patiently(&tmp, path));
+        .and_then(|()| rename_retrying(&tmp, path, 1));
     if written.is_err() {
         let _ = fs::remove_file(&tmp);
     }
     written
+}
+
+/// Renames, retrying for about two seconds: antivirus often holds a freshly written executable open
+/// while it scans it.
+pub(crate) fn rename_patiently(from: &Path, to: &Path) -> io::Result<()> {
+    rename_retrying(from, to, 10)
+}
+
+/// Renames, retrying up to `retries` times, 200 ms apart.
+fn rename_retrying(from: &Path, to: &Path, mut retries: u32) -> io::Result<()> {
+    loop {
+        match fs::rename(from, to) {
+            Err(e) if retries > 0 => {
+                tracing::debug!("moving {} into place: {e}; retrying", from.display());
+                retries -= 1;
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            result => return result,
+        }
+    }
 }
 
 /// Where the tray writes its logs: `%LOCALAPPDATA%\autogamma\logs`.
@@ -455,7 +475,7 @@ mod tests {
     /// whatever the clock's resolution.
     fn write_at(path: &Path, text: &str, secs: u64) {
         fs::write(path, text).unwrap();
-        let time = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+        let time = SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
         fs::File::options().write(true).open(path).unwrap().set_modified(time).unwrap();
     }
 
@@ -587,7 +607,7 @@ mod tests {
         // An antivirus scan or a backup, done a moment later.
         let held = hold(&path);
         let release = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(300));
+            std::thread::sleep(Duration::from_millis(100));
             drop(held);
         });
         write_atomically(&path, "paused = true\n").unwrap();
@@ -602,7 +622,10 @@ mod tests {
         let path = dir.0.join("config.toml");
         fs::write(&path, "gamma = \"2.4\"\n").unwrap();
         let held = hold(&path);
+        let started = std::time::Instant::now();
         assert!(write_atomically(&path, "paused = true\n").is_err());
+        // Soon: the tray's window waits on it.
+        assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
         drop(held);
         assert_eq!(fs::read_to_string(&path).unwrap(), "gamma = \"2.4\"\n");
         let left: Vec<_> = fs::read_dir(&dir.0).unwrap().map(|e| e.unwrap().file_name()).collect();
