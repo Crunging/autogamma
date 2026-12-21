@@ -1,6 +1,7 @@
 //! Small Win32 conveniences shared by the rest of the app.
 
 use std::ffi::{OsString, c_void};
+use std::marker::PhantomData;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
@@ -16,7 +17,9 @@ use windows::Win32::Security::{
 use windows::Win32::Storage::FileSystem::{
     GetFileVersionInfoSizeW, GetFileVersionInfoW, VS_FIXEDFILEINFO, VerQueryValueW,
 };
-use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::Com::{
+    COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+};
 use windows::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -206,6 +209,34 @@ impl Drop for SecurityDescriptor {
     }
 }
 
+/// COM on this thread, in a single-threaded apartment, for as long as it is held: what `ShellExecute`
+/// asks of its callers, since what it opens may be a shell extension, which runs through COM. A thread
+/// that already has COM keeps it as it was.
+pub struct ComApartment {
+    entered: bool,
+    /// Left on the thread it was entered on.
+    _thread: PhantomData<*const ()>,
+}
+
+impl ComApartment {
+    #[must_use]
+    pub fn sta() -> Self {
+        // SAFETY: no preconditions; undone on drop if it succeeds (S_FALSE, already entered, included).
+        let entered =
+            unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) }.is_ok();
+        Self { entered, _thread: PhantomData }
+    }
+}
+
+impl Drop for ComApartment {
+    fn drop(&mut self) {
+        if self.entered {
+            // SAFETY: balances the CoInitializeEx that succeeded on this thread.
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
 /// Local wall-clock time as `HH:MM:SS.mmm`.
 #[must_use]
 pub fn local_time() -> String {
@@ -230,6 +261,46 @@ mod tests {
         copy_wide(&mut field, "ab\u{1F600}");
         assert_eq!(from_wide(&field), "ab");
         assert_eq!(field[2], 0);
+    }
+
+    #[test]
+    fn com_is_entered_while_held_and_left_as_it_was() {
+        use windows::Win32::System::Com::{
+            APTTYPE, APTTYPE_MAINSTA, APTTYPE_MTA, APTTYPE_STA, APTTYPEQUALIFIER, APTTYPEQUALIFIER_NONE,
+            COINIT_MULTITHREADED, CoGetApartmentType,
+        };
+        /// This thread's own apartment, if it entered one. The first single-threaded one in the
+        /// process is its main one.
+        fn apartment() -> Option<APTTYPE> {
+            let (mut kind, mut qualifier) = (APTTYPE::default(), APTTYPEQUALIFIER::default());
+            // SAFETY: valid out pointers.
+            let known = unsafe { CoGetApartmentType(&raw mut kind, &raw mut qualifier) }.is_ok();
+            (known && qualifier == APTTYPEQUALIFIER_NONE).then_some(if kind == APTTYPE_MAINSTA {
+                APTTYPE_STA
+            } else {
+                kind
+            })
+        }
+        // A thread of its own: the test harness's may have COM already.
+        std::thread::spawn(|| {
+            assert_eq!(apartment(), None);
+            {
+                let _com = ComApartment::sta();
+                assert_eq!(apartment(), Some(APTTYPE_STA));
+                drop(ComApartment::sta());
+                assert_eq!(apartment(), Some(APTTYPE_STA), "a nested one leaves the outer one");
+            }
+            assert_eq!(apartment(), None);
+
+            // SAFETY: no preconditions; undone below.
+            unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok().unwrap();
+            drop(ComApartment::sta());
+            assert_eq!(apartment(), Some(APTTYPE_MTA), "a thread with COM keeps it");
+            // SAFETY: balances the CoInitializeEx above.
+            unsafe { CoUninitialize() };
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]

@@ -82,7 +82,7 @@ use crate::corrector::Corrector;
 use crate::desktop::Win32Desktop;
 use crate::install::{self, autostart};
 use crate::replica;
-use crate::win::size_u32;
+use crate::win::{ComApartment, size_u32};
 
 const CLASS_NAME: PCWSTR = w!("autogamma.tray");
 const MUTEX_NAME: PCWSTR = w!("Local\\autogamma.tray");
@@ -123,6 +123,8 @@ static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 /// previous version once it installed this one. Only logged: like Windows' own updates, a successful
 /// one says nothing, and the previous version has already reported any failure.
 pub fn run(after_update: bool) -> anyhow::Result<i32> {
+    // For ShellExecute: the menu opens the settings, the log folder and release notes with it.
+    let _com = ComApartment::sta();
     let Some(mutex) = claim_instance()? else {
         if install::replaces_installation() {
             // A newer download, run while the copy it replaces is up.
@@ -639,6 +641,7 @@ impl App {
             autostart: autostart::is_enabled(),
             service_installed: !matches!(self.status, LinkStatus::NotInstalled),
             service_healthy: !self.link_line().1,
+            helper_running: self.helper.is_some(),
             updates: self.update_view(),
         }
     }
@@ -876,13 +879,13 @@ impl Handler for App {
                 self.refresh_shell_icon();
             }
             Event::MenuClosed(command) => {
-                self.modals.closed(Instant::now());
+                self.modals.closed(command.is_none().then(Instant::now));
                 if let Some(command) = command {
                     self.run_command(command);
                 }
             }
             Event::DialogClosed(follow_up) => {
-                self.modals.closed(Instant::now());
+                self.modals.closed(None);
                 if let Some(follow_up) = follow_up {
                     self.follow_up(follow_up);
                 }

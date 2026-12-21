@@ -102,6 +102,8 @@ pub(super) struct MenuState {
     pub(super) autostart: bool,
     pub(super) service_installed: bool,
     pub(super) service_healthy: bool,
+    /// The elevated helper is at work on the installation: what would start it again is grayed.
+    pub(super) helper_running: bool,
     /// `None` hides updates (nothing is installed to update yet).
     pub(super) updates: Option<UpdateView>,
 }
@@ -118,15 +120,16 @@ pub(super) struct UpdateView {
 
 #[must_use]
 pub(super) fn build(state: &MenuState) -> Vec<Entry> {
+    // An item that would start the elevated helper, grayed while it runs: one runs at a time.
+    let helper = |text: String, command| {
+        if state.helper_running { Entry::Label(text) } else { Entry::item(text, command) }
+    };
     let mut entries: Vec<Entry> = state.status_lines.iter().cloned().map(Entry::Label).collect();
     if let Some(updates) = &state.updates {
         if let Some(activity) = &updates.activity {
             entries.push(Entry::Label(activity.clone()));
         } else if let Some(version) = updates.available {
-            entries.push(Entry::item(
-                format!("Update to autogamma {version}…"),
-                Command::InstallUpdate(version),
-            ));
+            entries.push(helper(format!("Update to autogamma {version}…"), Command::InstallUpdate(version)));
         }
     }
     entries.push(Entry::Separator);
@@ -185,11 +188,11 @@ pub(super) fn build(state: &MenuState) -> Vec<Entry> {
     entries.push(Entry::item("Open log folder", Command::OpenLogs));
     if state.service_installed {
         if !state.service_healthy {
-            entries.push(Entry::item("Repair background service…", Command::SetupService));
+            entries.push(helper("Repair background service…".into(), Command::SetupService));
         }
-        entries.push(Entry::item("Uninstall autogamma…", Command::Uninstall));
+        entries.push(helper("Uninstall autogamma…".into(), Command::Uninstall));
     } else {
-        entries.push(Entry::item("Set up background service…", Command::SetupService));
+        entries.push(helper("Set up background service…".into(), Command::SetupService));
     }
     entries.push(Entry::Separator);
     entries.push(Entry::item("Exit", Command::Exit));
@@ -323,6 +326,7 @@ mod tests {
             autostart: false,
             service_installed: true,
             service_healthy: true,
+            helper_running: false,
             updates: Some(UpdateView {
                 current: "0.2.0".into(),
                 available: None,
@@ -374,6 +378,26 @@ mod tests {
         s.service_installed = false;
         assert!(find(&build(&s), "Set up background service…").is_some());
         assert!(find(&build(&s), "Uninstall autogamma…").is_none());
+    }
+
+    #[test]
+    fn what_would_start_the_helper_again_is_grayed_while_it_runs() {
+        let mut s = state();
+        s.updates.as_mut().unwrap().available = Some("0.2.1".parse().unwrap());
+        s.service_healthy = false;
+        s.helper_running = true;
+        let entries = build(&s);
+        for text in ["Update to autogamma 0.2.1…", "Repair background service…", "Uninstall autogamma…"]
+        {
+            assert!(find(&entries, text).is_none(), "{text}");
+            assert!(labels(&entries).contains(&text), "{text}");
+        }
+        assert!(find(&entries, "Pause").is_some(), "the rest as usual");
+        s.service_installed = false;
+        assert!(labels(&build(&s)).contains(&"Set up background service…"));
+
+        s.helper_running = false;
+        assert!(find(&build(&s), "Set up background service…").is_some());
     }
 
     #[test]

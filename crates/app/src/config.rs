@@ -1,7 +1,7 @@
 //! User settings: `%APPDATA%\autogamma\config.toml`.
 
 use std::fs;
-use std::io;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -10,6 +10,7 @@ use autogamma_display::{Display, DisplayId, GammaTarget};
 use serde::{Deserialize, Serialize};
 use windows::Win32::UI::Shell::{FOLDERID_LocalAppData, FOLDERID_ProgramData, FOLDERID_RoamingAppData};
 
+use crate::install::rename_patiently;
 use crate::protected_dir::{self, ADMINISTRATORS_AND_SYSTEM};
 use crate::win::known_folder;
 
@@ -236,14 +237,25 @@ fn modified(path: &Path) -> Option<SystemTime> {
     fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
-/// Replaces `path` with `text` through a temporary file beside it and a rename, so the file is always
-/// either the old text or the new, never half written. Creates the folder if needed.
+/// Replaces `path` with `text` through a temporary file beside it, on disk before a rename puts it in
+/// place, so the file is always either the old text or the new, never half written, even after a power
+/// cut. The rename waits out a program that holds the file for a moment, and a write that fails leaves
+/// no temporary file behind. Creates the folder if needed.
 pub(crate) fn write_atomically(path: &Path, text: &str) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
     let tmp = path.with_added_extension("tmp");
-    fs::write(&tmp, text).and_then(|()| fs::rename(&tmp, path))
+    let written = fs::File::create(&tmp)
+        .and_then(|mut file| {
+            file.write_all(text.as_bytes())?;
+            file.sync_all()
+        })
+        .and_then(|()| rename_patiently(&tmp, path));
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    written
 }
 
 /// Where the tray writes its logs: `%LOCALAPPDATA%\autogamma\logs`.
@@ -565,5 +577,35 @@ mod tests {
         config.paused = true;
         file.save(&config).unwrap();
         assert_eq!(ConfigFile::at(path).load().unwrap(), config);
+    }
+
+    #[test]
+    fn a_save_waits_out_a_program_that_holds_the_file_for_a_moment() {
+        let dir = Scratch::new("config-save-held");
+        let path = dir.0.join("config.toml");
+        fs::write(&path, "gamma = \"2.4\"\n").unwrap();
+        // An antivirus scan or a backup, done a moment later.
+        let held = hold(&path);
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            drop(held);
+        });
+        write_atomically(&path, "paused = true\n").unwrap();
+        release.join().unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "paused = true\n");
+        assert!(!path.with_added_extension("tmp").exists());
+    }
+
+    #[test]
+    fn a_save_that_fails_leaves_the_file_and_nothing_beside_it() {
+        let dir = Scratch::new("config-save-failed");
+        let path = dir.0.join("config.toml");
+        fs::write(&path, "gamma = \"2.4\"\n").unwrap();
+        let held = hold(&path);
+        assert!(write_atomically(&path, "paused = true\n").is_err());
+        drop(held);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "gamma = \"2.4\"\n");
+        let left: Vec<_> = fs::read_dir(&dir.0).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(left, ["config.toml"]);
     }
 }

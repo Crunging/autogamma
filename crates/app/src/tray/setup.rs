@@ -82,9 +82,7 @@ impl HelperOutcome {
     pub(super) fn failure(&self) -> Option<String> {
         match self {
             Self::Exited(0) | Self::Declined | Self::Busy => None,
-            Self::Exited(_) => {
-                Some(install::last_helper_error().unwrap_or_else(|| "See the log folder.".into()))
-            }
+            Self::Exited(_) => Some(install::last_helper_error().unwrap_or_else(|| SEE_SETUP_LOG.into())),
             Self::FailedToRun(e) => Some(e.clone()),
         }
     }
@@ -225,6 +223,10 @@ fn keep_autostart(installed: &Path, first_install: bool) {
         tracing::warn!("enabling Start with Windows: {e}");
     }
 }
+
+/// For a helper that failed without saying why. Its log is the service's, not the tray's, which the
+/// menu's "Open log folder" opens.
+const SEE_SETUP_LOG: &str = r"The setup log in %ProgramData%\autogamma\logs has the details.";
 
 /// After the first-run permission prompt was declined.
 const SETUP_DECLINED: &str = "autogamma is not set up yet, so it is not correcting anything. It needs a small \
@@ -371,6 +373,13 @@ mod tests {
         assert_eq!(HelperOutcome::Declined.failure(), None, "the user said no to the prompt");
         let failed = HelperOutcome::FailedToRun("the file cannot be found".into());
         assert_eq!(failed.failure().as_deref(), Some("the file cannot be found"));
+    }
+
+    #[test]
+    fn a_failure_without_a_message_points_at_the_setup_log() {
+        // Where the helper logs, not the tray's own log folder, which the menu opens.
+        assert!(SEE_SETUP_LOG.contains(r"%ProgramData%\autogamma\logs"), "{SEE_SETUP_LOG}");
+        assert!(!SEE_SETUP_LOG.contains("log folder"), "{SEE_SETUP_LOG}");
     }
 
     #[test]
