@@ -1,5 +1,7 @@
 //! The notification-area icon: its glyph, the status lines in its tooltip and menu, and balloons.
 
+use std::time::{Duration, Instant};
+
 use autogamma_core::PresentationMode;
 use autogamma_core::policy::{Correction, Reason};
 use autogamma_display::{Display, DisplayId};
@@ -10,8 +12,8 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetSystemMetricsForDpi};
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_INFO, NIIF_RESPECT_QUIET_TIME, NIIF_WARNING,
-    NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NOTIFYICON_VERSION_4, NOTIFYICONDATAW,
-    Shell_NotifyIconW,
+    NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NOTIFY_ICON_MESSAGE, NOTIFYICON_VERSION_4,
+    NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, HICON, ICONINFO, SM_CXSMICON};
 use windows::core::Owned;
@@ -96,7 +98,7 @@ impl App {
     }
 
     fn icon_spec(&self) -> IconSpec {
-        let alert = self.link_line().1 || self.config_error.is_some();
+        let alert = self.link_line().1 || self.config_error.is_some() || self.save_error.is_some();
         let glyph = if self.config.paused {
             Glyph::Paused
         } else if self.managed.is_empty() || self.assessments.iter().all(|a| a.stable.is_none()) {
@@ -115,11 +117,12 @@ impl App {
 
     pub(super) fn status_lines(&self) -> Vec<String> {
         let mut lines: Vec<String> = self.link_line().0.into_iter().collect();
-        if let Some(e) = &self.config_error {
+        if let Some(e) = self.config_error.as_ref().or(self.save_error.as_ref()) {
             lines.push(format!("{}; changes are not saved", e.summary()));
         }
         if self.config.paused {
-            lines.push("Paused: no corrections".into());
+            // A correction whose removal failed is still on its display, whose own line says so.
+            lines.push("Paused".into());
         }
         if let Some(line) = unmanaged_line(&self.displays, &self.managed) {
             lines.push(line.into());
@@ -174,24 +177,31 @@ impl App {
         if !icon_changed && self.icon_added && tooltip == self.tooltip {
             return;
         }
-        self.tooltip = tooltip;
+        // A few seconds after the shell refused the last change: a hung Explorer would hold up this
+        // thread at every heartbeat.
+        if self.icon_retry.is_some_and(|at| Instant::now() < at) {
+            return;
+        }
         let mut data = self.notify_data();
         data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
         data.uCallbackMessage = WM_APP_TRAY;
         data.hIcon = self.icon.as_ref().map_or_else(HICON::default, |(_, h)| **h);
-        copy_wide(&mut data.szTip, &self.tooltip);
-        if self.icon_added {
-            // SAFETY: `data` is fully initialized.
-            let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &raw const data) };
+        copy_wide(&mut data.szTip, &tooltip);
+        let taken = if self.icon_added {
+            notify(NIM_MODIFY, &data)
         } else {
-            // SAFETY: as above.
-            self.icon_added = unsafe { Shell_NotifyIconW(NIM_ADD, &raw const data) }.as_bool();
+            // A slow Explorer (at sign-in, say) can add the icon after the call gave up waiting, and then
+            // refuses to add it again.
+            self.icon_added = notify(NIM_ADD, &data) || notify(NIM_MODIFY, &data);
             if self.icon_added {
                 data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
-                // SAFETY: as above.
-                let _ = unsafe { Shell_NotifyIconW(NIM_SETVERSION, &raw const data) };
+                notify(NIM_SETVERSION, &data);
             }
-        }
+            self.icon_added
+        };
+        // A change the shell refused is not shown, and goes again at a later heartbeat.
+        self.tooltip = if taken { tooltip } else { String::new() };
+        self.icon_retry = (!taken).then(|| Instant::now() + Duration::from_secs(5));
     }
 
     pub(super) fn balloon(&self, title: &str, text: &str, warning: bool) {
@@ -200,8 +210,7 @@ impl App {
         copy_wide(&mut data.szInfoTitle, title);
         copy_wide(&mut data.szInfo, text);
         data.dwInfoFlags = (if warning { NIIF_WARNING } else { NIIF_INFO }) | NIIF_RESPECT_QUIET_TIME;
-        // SAFETY: `data` is fully initialized.
-        let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &raw const data) };
+        notify(NIM_MODIFY, &data);
     }
 
     fn notify_data(&self) -> NOTIFYICONDATAW {
@@ -215,12 +224,28 @@ impl App {
 
     pub(super) fn remove_shell_icon(&mut self) {
         if self.icon_added {
-            let data = self.notify_data();
-            // SAFETY: `data` identifies our icon.
-            let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &raw const data) };
+            notify(NIM_DELETE, &self.notify_data());
             self.icon_added = false;
         }
     }
+}
+
+/// Tells the shell `message` about our icon. Whether it took it.
+fn notify(message: NOTIFY_ICON_MESSAGE, data: &NOTIFYICONDATAW) -> bool {
+    // No window, no icon: as in the tests.
+    if data.hWnd.is_invalid() {
+        return false;
+    }
+    // SAFETY: `data` is fully initialized and names our icon.
+    let taken = unsafe { Shell_NotifyIconW(message, data) }.as_bool();
+    if !taken {
+        tracing::debug!(
+            message = message.0,
+            "the shell refused the tray icon: {}",
+            windows::core::Error::from_thread()
+        );
+    }
+    taken
 }
 
 /// The status line for when no display is managed, if none is. With none managed, every display in HDR
@@ -366,5 +391,15 @@ mod tests {
         assert_eq!(Ramp::Releasing.action(false), "switching correction off…");
         assert!(Ramp::Correcting.follows(true) && !Ramp::Correcting.follows(false));
         assert!(Ramp::Untouched.follows(false) && Ramp::Releasing.follows(false));
+    }
+
+    #[test]
+    fn a_change_the_shell_refused_is_not_taken_as_shown() {
+        // Tests have no window, so the shell takes nothing from them.
+        let mut app = super::super::tests::app(None);
+        app.icon_added = true;
+        app.refresh_shell_icon();
+        assert!(app.tooltip.is_empty(), "sent again at a later heartbeat");
+        assert!(app.icon_retry.is_some());
     }
 }

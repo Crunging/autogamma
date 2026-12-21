@@ -307,10 +307,16 @@ struct App {
     /// Why the settings file does not load, until it does. The menu and tooltip say so, and nothing
     /// replaces the file meanwhile (see [`ConfigFile::save`]).
     config_error: Option<ConfigError>,
+    /// Why a change from the menu could not be written to the settings file, which loads. The change
+    /// holds until one is written or the file is reloaded, and the menu and tooltip say it is not saved.
+    save_error: Option<ConfigError>,
     assessments: Vec<Assessment<DisplayId>>,
     icon: Option<(IconSpec, Owned<HICON>)>,
     icon_added: bool,
+    /// The tooltip the shell last took: empty if it has none of ours, or refused the last change.
     tooltip: String,
+    /// When to try again after the shell refused a change to the icon.
+    icon_retry: Option<Instant>,
     hooks: Vec<Owned<HWINEVENTHOOK>>,
     /// Worker threads report here, then post `WM_APP_WORK_DONE`, which drains it.
     done: (Sender<Done>, Receiver<Done>),
@@ -351,11 +357,27 @@ impl App {
             tracing::error!("enumerating displays: {e}");
             Vec::new()
         });
+        let announced = updates::announced_file()
+            .inspect_err(|e| tracing::warn!("no place to remember announced updates: {e}"))
+            .ok();
+        let parts = Self::from_parts(hwnd, config_file, config, displays, Updates::new(announced));
+        Self { instance_mutex: Some(instance), config_error, ..parts }
+    }
+
+    /// The app on these settings, displays and updates, as [`Self::new`] reads them, before it
+    /// starts. Tests make it with no window.
+    fn from_parts(
+        hwnd: HWND,
+        config_file: Option<ConfigFile>,
+        config: Config,
+        displays: Vec<Display>,
+        updates: Updates,
+    ) -> Self {
         let managed = config.managed_ids(&displays);
         let corrector = Corrector::new(config.gamma.into());
         Self {
             hwnd,
-            instance_mutex: Some(instance),
+            instance_mutex: None,
             shared: Shared::new(),
             link_thread: None,
             settle: Settle::default(),
@@ -370,19 +392,17 @@ impl App {
             controller: Controller::default(),
             config_file,
             config,
-            config_error,
+            config_error: None,
+            save_error: None,
             assessments: Vec::new(),
             icon: None,
             icon_added: false,
             tooltip: String::new(),
+            icon_retry: None,
             hooks: Vec::new(),
             done: mpsc::channel(),
             helper: None,
-            updates: Updates::new(
-                updates::announced_file()
-                    .inspect_err(|e| tracing::warn!("no place to remember announced updates: {e}"))
-                    .ok(),
-            ),
+            updates,
             first_look: FirstLook::default(),
             beats: 0,
             outage: Outage::default(),
@@ -517,6 +537,7 @@ impl App {
             Ok(config) => {
                 tracing::info!("settings file changed; reloading");
                 self.config_error = None;
+                self.save_error = None;
                 self.set_config(config);
             }
             // The settings in effect stay, and the icon, tooltip and menu say what is wrong. Whoever
@@ -564,10 +585,11 @@ impl App {
         change(&mut config);
         if let Some(file) = &mut self.config_file {
             match file.save(&config) {
-                Ok(()) => self.config_error = None,
+                Ok(()) => (self.config_error, self.save_error) = (None, None),
                 Err(e @ ConfigError::Write { .. }) => {
                     tracing::error!("{e}");
                     self.balloon("Could not save settings", &e.to_string(), true);
+                    self.save_error = Some(e);
                 }
                 // The file does not load, so it stays as the user wrote it: the change lasts until the
                 // fixed file is reloaded or the tray exits, and the menu says it is not saved.
@@ -850,6 +872,7 @@ impl Handler for App {
                 // Explorer restarted (or the DPI changed): the icon is gone and may need a new size.
                 self.icon_added = false;
                 self.icon = None;
+                self.icon_retry = None;
                 self.refresh_shell_icon();
             }
             Event::MenuClosed(command) => {
@@ -943,4 +966,65 @@ fn shell_open(target: impl AsRef<OsStr>) -> bool {
 fn message_box(owner: Option<HWND>, text: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
     // SAFETY: valid strings, and our window or none as the owner.
     unsafe { MessageBoxW(owner, &HSTRING::from(text), w!("autogamma"), style) }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+    use crate::config::Gamma;
+    use crate::scratch::Scratch;
+
+    /// The tray as its handlers see it, with its settings in `config_file` if any, and no window,
+    /// displays, timers or service: nothing it does reaches the notification area or a display.
+    pub(super) fn app(config_file: Option<ConfigFile>) -> App {
+        App::from_parts(HWND::default(), config_file, Config::default(), Vec::new(), Updates::new(None))
+    }
+
+    fn says_unsaved(app: &App) -> bool {
+        app.status_lines().iter().any(|line| line.contains("not saved"))
+    }
+
+    #[test]
+    fn a_choice_that_could_not_be_saved_says_so_until_it_is() {
+        let dir = Scratch::new("tray-unsaved");
+        let path = dir.0.join("config.toml");
+        // A save goes through a temporary file beside the settings, and a folder is in its place.
+        let blocker = path.with_added_extension("tmp");
+        fs::create_dir(&blocker).unwrap();
+        let mut app = app(Some(ConfigFile::at(path.clone())));
+        app.update_config(|c| c.paused = true);
+        assert!(app.config.paused, "in effect until the tray exits");
+        // Long after the notification has gone, the menu and the tooltip still say so. "Paused"
+        // alone: a correction whose removal failed would still be on its display.
+        let lines = app.status_lines();
+        assert!(says_unsaved(&app) && lines.contains(&"Paused".to_owned()), "{lines:?}");
+        // A file that loads, which is all that automatic update checks ask of it.
+        assert!(app.config_error.is_none());
+
+        // The next choice saves both.
+        fs::remove_dir(&blocker).unwrap();
+        app.update_config(|c| c.gamma = Gamma::G24);
+        assert!(!says_unsaved(&app), "{:?}", app.status_lines());
+        let saved = ConfigFile::at(path).load().unwrap();
+        assert_eq!(saved, Config { paused: true, gamma: Gamma::G24, ..Config::default() });
+    }
+
+    #[test]
+    fn an_unsaved_choice_gives_way_to_the_file_when_it_is_edited() {
+        let dir = Scratch::new("tray-unsaved-reload");
+        let path = dir.0.join("config.toml");
+        let blocker = path.with_added_extension("tmp");
+        fs::create_dir(&blocker).unwrap();
+        let mut app = app(Some(ConfigFile::at(path.clone())));
+        app.update_config(|c| c.paused = true);
+        assert!(says_unsaved(&app));
+
+        // Saved by an editor (which writes in place), and picked up as the heartbeat would.
+        fs::write(&path, "gamma = \"2.4\"\n").unwrap();
+        app.reload_config_if_changed();
+        assert!(!says_unsaved(&app), "{:?}", app.status_lines());
+        assert_eq!(app.config, Config { gamma: Gamma::G24, ..Config::default() });
+    }
 }
