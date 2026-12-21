@@ -73,7 +73,7 @@ impl Hub {
 
     /// Feeds one ETW event. Runs on the consumer thread for every event, so it stays allocation-free on
     /// the hot path (presents, DWM heartbeats and decoded video frames).
-    pub fn on_event(&self, record: &EventRecord<'_>) {
+    fn on_event(&self, record: &EventRecord<'_>) {
         if let Some(raw) = record.as_raw_event() {
             self.on_raw(&raw, record.time());
         }

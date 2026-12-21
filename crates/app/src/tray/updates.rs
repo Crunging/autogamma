@@ -16,7 +16,8 @@ use super::link::LinkStatus;
 use super::menu::UpdateView;
 use super::modal::{Dialog, FollowUp};
 use super::{App, Done, HelperOutcome, HelperTask};
-use crate::config::{APP_DIR, Config, ConfigFile, write_atomically};
+use crate::config::{APP_DIR, Config, ConfigFile};
+use crate::fs::write_atomically;
 use crate::install;
 use crate::update::{self, Offer, RELEASES_URL};
 use crate::win::known_folder;
@@ -115,19 +116,23 @@ impl Updates {
     }
 
     /// The check finished with `result`. A release it found is announced if `announce`, and counts as
-    /// announced from then on.
-    fn checked(&mut self, result: anyhow::Result<Option<Offer>>, announce: bool) -> Checked {
+    /// announced from then on. `None` if the update on offer was chosen while it ran: that goes on, and
+    /// the check changes nothing.
+    fn checked(&mut self, result: anyhow::Result<Option<Offer>>, announce: bool) -> Option<Checked> {
         let known = match std::mem::take(&mut self.phase) {
             Phase::Checking(known) => known,
-            _ => None,
+            phase => {
+                self.phase = phase;
+                return None;
+            }
         };
         match result {
             Ok(Some(offer)) => {
                 let version = offer.version();
                 self.phase = Phase::Available(offer);
-                Checked::Available { version, new: announce && self.announce(version) }
+                Some(Checked::Available { version, new: announce && self.announce(version) })
             }
-            Ok(None) => Checked::Latest,
+            Ok(None) => Some(Checked::Latest),
             // No answer (offline, rate-limited) says nothing about the release found earlier, which is
             // still signed, newer and installable: the menu keeps offering it. The failure itself
             // leaves nothing in the menu; an automatic check is retried within the hour.
@@ -135,8 +140,20 @@ impl Updates {
                 if let Some(offer) = known {
                     self.phase = Phase::Available(offer);
                 }
-                Checked::Failed(e)
+                Some(Checked::Failed(e))
             }
+        }
+    }
+
+    /// The release to install when the user chooses `version`: the one on offer, if it still is
+    /// `version`. A check may have found a newer one since, which the menu offers next. Also while a
+    /// check runs: the menu or the question that offered it may have opened before the check started.
+    fn chosen(&self, version: Version) -> Option<Offer> {
+        match &self.phase {
+            Phase::Available(offer) | Phase::Checking(Some(offer)) if offer.version() == version => {
+                Some(offer.clone())
+            }
+            _ => None,
         }
     }
 
@@ -203,7 +220,11 @@ impl App {
         // A check that was already out when automatic checks were turned off only lists what it
         // found in the menu.
         let announce = manual || self.config.check_for_updates;
-        match self.updates.checked(result, announce) {
+        let Some(checked) = self.updates.checked(result, announce) else {
+            tracing::debug!("an update was chosen while checking; the check changes nothing");
+            return;
+        };
+        match checked {
             Checked::Available { version, new } => {
                 tracing::info!(%version, "update available");
                 if manual {
@@ -243,18 +264,14 @@ impl App {
     }
 
     /// Downloads release `version`, which the menu or a dialog offered, then installs it through the
-    /// elevated helper. Only while it is still the release on offer: a check may have started since,
-    /// or found a newer one, which the menu offers next.
+    /// elevated helper. Only while it is still the release on offer (see [`Updates::chosen`]).
     pub(super) fn install_update(&mut self, version: Version) {
         if self.helper.is_some() {
             return;
         }
-        let job = match &self.updates.phase {
-            Phase::Available(offer) if offer.version() == version => offer.clone(),
-            _ => {
-                tracing::info!(%version, "not updating: no longer the update on offer");
-                return;
-            }
+        let Some(job) = self.updates.chosen(version) else {
+            tracing::info!(%version, "not updating: no longer the update on offer");
+            return;
         };
         let started = self.spawn_work("update-download", move || {
             let result = update::download(&job);
@@ -365,7 +382,7 @@ mod tests {
     /// Runs a check that ends with `result`, as its worker thread reports it.
     fn check(updates: &mut Updates, result: anyhow::Result<Option<&str>>) -> Checked {
         updates.checking();
-        updates.checked(result.map(|found| found.map(|v| Offer::of(version(v)))), true)
+        updates.checked(result.map(|found| found.map(|v| Offer::of(version(v)))), true).unwrap()
     }
 
     /// What the menu offers to install, and its activity line.
@@ -382,7 +399,7 @@ mod tests {
         assert_eq!(offered(&updates), (None, Some("Checking for updates…".into())));
 
         let failed = updates.checked(Err(anyhow::anyhow!("no network")), true);
-        assert!(matches!(failed, Checked::Failed(_)), "{failed:?}");
+        assert!(matches!(failed, Some(Checked::Failed(_))), "{failed:?}");
         // The failure leaves no trace in the menu, and the update is still there to install.
         assert_eq!(offered(&updates), (Some("9.0.0".into()), None));
         assert!(matches!(&updates.phase, Phase::Available(offer) if offer.version() == version("9.0.0")));
@@ -418,14 +435,20 @@ mod tests {
     }
 
     #[test]
-    fn a_click_on_an_offer_while_a_recheck_runs_keeps_it() {
-        let mut app = super::super::tests::app(None);
-        check(&mut app.updates, Ok(Some("9.0.0")));
+    fn a_click_on_an_offer_while_a_recheck_runs_installs_it() {
+        let mut updates = Updates::new(None);
+        check(&mut updates, Ok(Some("9.0.0")));
         // The open menu offers 9.0.0, and an automatic recheck starts before the click.
-        app.updates.checking();
-        app.install_update(version("9.0.0"));
-        app.updates.checked(Err(anyhow::anyhow!("offline")), true);
-        assert_eq!(offered(&app.updates), (Some("9.0.0".into()), None));
+        updates.checking();
+        let chosen = updates.chosen(version("9.0.0"));
+        assert_eq!(chosen.as_ref().map(Offer::version), Some(version("9.0.0")));
+        assert!(updates.chosen(version("8.9.9")).is_none(), "a click from an older menu");
+
+        // What `install_update` does with it. The recheck that ends meanwhile changes nothing.
+        updates.phase = Phase::Downloading(version("9.0.0"));
+        assert!(updates.checked(Ok(Some(Offer::of(version("9.0.1")))), true).is_none());
+        assert_eq!(offered(&updates), (None, Some("Downloading autogamma 9.0.0…".into())));
+        assert_eq!(updates.announced, Some(version("9.0.0")));
     }
 
     #[test]
@@ -436,6 +459,12 @@ mod tests {
         app.install_update(version("9.0.0"));
         assert!(matches!(&app.updates.phase, Phase::Available(offer) if offer.version() == version("9.0.1")));
         assert_eq!(offered(&app.updates), (Some("9.0.1".into()), None));
+        // Likewise while a recheck runs.
+        app.updates.checking();
+        app.install_update(version("9.0.0"));
+        assert!(
+            matches!(&app.updates.phase, Phase::Checking(Some(offer)) if offer.version() == version("9.0.1"))
+        );
     }
 
     #[test]

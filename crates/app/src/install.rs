@@ -48,7 +48,8 @@ use windows_service::service::{
 };
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 
-use crate::config::{APP_DIR, rename_patiently};
+use crate::config::APP_DIR;
+use crate::fs::rename_patiently;
 use crate::service::{DESCRIPTION, DISPLAY_NAME, SERVICE_NAME};
 use crate::win::{ComApartment, SecurityDescriptor, file_version, is_elevated, known_folder, size_u32, wide};
 
@@ -632,7 +633,7 @@ fn restrict_privileges(service: &windows_service::service::Service) -> anyhow::R
 }
 
 /// Whether `a` and `b` are the same existing file or folder.
-pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
+fn same_path(a: &Path, b: &Path) -> bool {
     match (a.canonicalize(), b.canonicalize()) {
         (Ok(a), Ok(b)) => a == b,
         _ => false,
