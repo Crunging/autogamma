@@ -4,7 +4,6 @@
 //! installed copy a download no newer than it starts in its place. And Start with Windows, which is
 //! always the installed copy's.
 
-use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
@@ -375,11 +374,11 @@ fn uninstalled_but(left: &[String]) -> String {
 }
 
 /// A copy run from outside the installation, of the same or an older version than the installed copy
-/// (see [`install::installed_compared`]), starts the installed copy in its place. `mutex`, this copy's
+/// (see [`install::stands_back`]), starts the installed copy in its place. `mutex`, this copy's
 /// claim to be the tray, goes to the installed copy, or comes back if this copy is to be the tray after
 /// all: there is nothing it stands back for, or the installed copy did not start.
 pub(super) fn stand_back_for_installed(mutex: Owned<HANDLE>) -> Option<Owned<HANDLE>> {
-    if !matches!(install::installed_compared(), Some(Ordering::Equal | Ordering::Greater)) {
+    if !install::stands_back(install::installed_compared()) {
         return Some(mutex);
     }
     let (Ok(exe), Some(installed)) = (std::env::current_exe(), installed_tray()) else { return Some(mutex) };

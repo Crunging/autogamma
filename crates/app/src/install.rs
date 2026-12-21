@@ -98,17 +98,29 @@ pub fn replaces_installation() -> bool {
     installed_compared() == Some(Ordering::Less)
 }
 
-/// How the installed copy's version compares with this copy's, if this copy is not it. `None` if
-/// nothing (else) is installed, or its version cannot be read: not known to be older, it is not
-/// replaced, which could go back a version, and not known to be as new, it is not started in this
-/// copy's place.
+/// How the installed copy's version compares with this copy's, if this copy is not it.
 #[must_use]
 pub fn installed_compared() -> Option<Ordering> {
     let (Ok(exe), Ok(target)) = (std::env::current_exe(), install_dir()) else { return None };
-    let installed = other_installed(&exe, &target)
-        .inspect_err(|e| tracing::warn!("reading the installed copy's version: {e}"))
-        .ok()??;
-    Some(installed.cmp(&crate::update::current_version()))
+    compared(other_installed(&exe, &target), crate::update::current_version())
+}
+
+/// How `installed`, the version of another installed copy if there is one, compares with `this`.
+/// `None` if there is none, or its version cannot be read: not known to be older, it is not replaced,
+/// which could go back a version, and not known to be as new, it is not started in this copy's place.
+fn compared(installed: io::Result<Option<Version>>, this: Version) -> Option<Ordering> {
+    let installed =
+        installed.inspect_err(|e| tracing::warn!("reading the installed copy's version: {e}")).ok()??;
+    Some(installed.cmp(&this))
+}
+
+/// Whether a copy run from outside the installation starts the installed copy in its place, the
+/// installed copy's version comparing with its own as `compared` ([`installed_compared`]): the same
+/// version or a newer one is installed. Running it asks for nothing more than starting that one would
+/// (a download run again to bring autogamma back after Exit, say).
+#[must_use]
+pub fn stands_back(compared: Option<Ordering>) -> bool {
+    matches!(compared, Some(Ordering::Equal | Ordering::Greater))
 }
 
 /// Whether `exe` is `installed`, as written, without resolving either path as [`same_path`] must, which
@@ -490,7 +502,8 @@ pub fn uninstall() -> anyhow::Result<()> {
 /// Removes what is left of an installation in `dir` once its service is gone: its Installed apps entry,
 /// then its Start menu `shortcut` and its files. While the entry cannot be removed, the rest stays too,
 /// so that the entry's Uninstall button still has `autogamma.exe uninstall` to run again. Fails naming
-/// anything left behind.
+/// any file left behind. A shortcut left behind is only logged: failing would not help, with no entry
+/// left to run the uninstall again from.
 fn remove_installation(
     dir: &Path,
     shortcut: &Path,
@@ -498,9 +511,10 @@ fn remove_installation(
     at_reboot: impl FnMut(&Path),
 ) -> anyhow::Result<()> {
     entry.remove().context("removing autogamma from Installed apps")?;
-    let unlinked = start_menu::remove(shortcut).with_context(|| format!("removing {}", shortcut.display()));
-    remove_files(dir, at_reboot)?;
-    unlinked
+    if let Err(e) = start_menu::remove(shortcut) {
+        tracing::warn!("removing {}: {e}", shortcut.display());
+    }
+    remove_files(dir, at_reboot)
 }
 
 /// Removes the installed binaries from `dir`, and `dir`. One still running (the helper itself, or the
@@ -975,6 +989,24 @@ mod tests {
 
     use super::*;
     use crate::scratch::Scratch;
+
+    #[test]
+    fn a_download_replaces_an_older_installation_and_stands_back_for_any_other() {
+        let version = |s: &str| s.parse::<Version>().unwrap();
+        // What a 0.4.0 download does with the version installed: replace it (as `replaces_installation`
+        // decides), or start it instead.
+        let run = |installed: io::Result<Option<&str>>| {
+            let compared = compared(installed.map(|v| v.map(version)), version("0.4.0"));
+            (compared == Some(Ordering::Less), stands_back(compared))
+        };
+        assert_eq!(run(Ok(Some("0.3.0"))), (true, false), "upgraded");
+        // Rather than a second tray, from Downloads, beside the installed copy's service.
+        assert_eq!(run(Ok(Some("0.4.0"))), (false, true), "the same version");
+        assert_eq!(run(Ok(Some("0.5.0"))), (false, true), "a newer one");
+        // Nothing to stand back for, or nothing known about it: the download is the tray, as before.
+        assert_eq!(run(Ok(None)), (false, false));
+        assert_eq!(run(Err(io::ErrorKind::InvalidData.into())), (false, false), "unreadable");
+    }
 
     #[test]
     fn the_installed_copy_is_itself_however_its_path_is_written() {
@@ -1549,6 +1581,20 @@ mod tests {
         transact(Some(&new_release()), &dir.0, &mut FakeScm::default(), rename_patiently).unwrap();
         reboot(&scheduled);
         assert_eq!(versions(&dir), ["new", "new"]);
+    }
+
+    #[test]
+    fn a_shortcut_that_cannot_be_removed_does_not_fail_the_uninstall() {
+        let dir = Scratch::new("uninstall-shortcut-held");
+        installed(&dir);
+        let (_menu, shortcut) = start_menu("uninstall-shortcut-held-menu");
+        let _held = hold(&shortcut);
+        let mut entry = installed_apps::Fake::default();
+        remove_installation(&dir.0, &shortcut, &mut entry, |path| {
+            panic!("nothing is running: {}", path.display());
+        })
+        .unwrap();
+        assert!(!dir.0.exists(), "the rest is removed all the same");
     }
 
     #[test]
