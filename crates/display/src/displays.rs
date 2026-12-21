@@ -125,25 +125,24 @@ pub enum EnumerateError {
     /// `EnumDisplayMonitors` failed.
     #[error("could not enumerate desktop monitors")]
     EnumMonitors(#[source] io::Error),
-    /// A display's GDI source name, monitor identity or HDR state could not be read, as can happen
-    /// while the topology changes: what it is now is not known. Holds the displays that were read
-    /// in full.
-    #[error("some displays could not be read in full")]
-    Incomplete(Vec<Display>),
 }
 
-/// Enumerates the active displays, in display-configuration path order. `known` is the displays
-/// as last read: a display whose SDR white level cannot be read now keeps the one it had there.
+/// Enumerates the active displays, in display-configuration path order, and says whether that is
+/// every one of them. `known` is the displays as last read: a display whose SDR white level cannot
+/// be read now keeps the one it had there.
+///
+/// A display whose GDI source name cannot be read is left out, as is one whose monitor identity
+/// cannot be read now though it was before (as can happen while the topology changes): taken for
+/// another display, or its GDI name for its identity, it would look like a change that never
+/// happened. A monitor whose identity was never read goes by its GDI name.
 ///
 /// A display cloned to several monitors appears once per monitor, and the entries share
 /// `gdi_name` and `hmonitor`.
 ///
 /// # Errors
 ///
-/// [`EnumerateError::Incomplete`] if a display could not be read in full. One taken for another
-/// display (its GDI name for its identity, SDR for its HDR state) would look like a change that
-/// never happened.
-pub fn active_displays(known: &[Display]) -> Result<Vec<Display>, EnumerateError> {
+/// If the display configuration or the desktop monitors cannot be read at all.
+pub fn active_displays(known: &[Display]) -> Result<(Vec<Display>, bool), EnumerateError> {
     let paths = query_active_paths()?;
     let monitors = desktop_monitors()?;
     let mut complete = true;
@@ -155,7 +154,7 @@ pub fn active_displays(known: &[Display]) -> Result<Vec<Display>, EnumerateError
             display
         })
         .collect();
-    if complete { Ok(displays) } else { Err(EnumerateError::Incomplete(displays)) }
+    Ok((displays, complete))
 }
 
 /// The first display shown on desktop monitor `hmonitor` (e.g. from `MonitorFromWindow`).
@@ -167,7 +166,7 @@ pub fn display_for_monitor(displays: &[Display], hmonitor: isize) -> Option<&Dis
     displays.iter().find(|display| display.hmonitor == hmonitor)
 }
 
-/// The display on `path`, or `None` if it cannot be read in full.
+/// The display on `path`, or `None` if it cannot be read in full (see [`active_displays`]).
 fn describe(
     path: &DISPLAYCONFIG_PATH_INFO,
     monitors: &[DesktopMonitor],
@@ -191,10 +190,12 @@ fn describe(
             }
             Err(error) => {
                 debug!(code = error.0, %gdi_name, "target name unavailable");
-                return None;
+                if known.iter().any(|display| display.gdi_name == gdi_name && display.id.0 != gdi_name) {
+                    return None;
+                }
+                (String::new(), String::new())
             }
         };
-    let hdr = hdr_active(target.adapterId, target.id)?;
     let id = DisplayId(if device_path.is_empty() { gdi_name.clone() } else { device_path });
     let friendly_name = if edid_name.is_empty() { gdi_name.clone() } else { edid_name };
 
@@ -207,7 +208,7 @@ fn describe(
         friendly_name,
         hmonitor: monitor.map_or(0, |monitor| monitor.handle.0.addr().cast_signed()),
         rect: monitor.map_or_else(Rect::default, |monitor| monitor.rect),
-        hdr,
+        hdr: hdr_active(target.adapterId, target.id),
         sdr_white_nits: sdr_white_nits(target.adapterId, target.id)
             .unwrap_or_else(|| known_white(known, &id)),
         id,
@@ -270,26 +271,26 @@ fn query_active_paths() -> Result<Vec<DISPLAYCONFIG_PATH_INFO>, EnumerateError> 
     Err(EnumerateError::TopologyUnstable)
 }
 
-/// Whether the target is outputting HDR. `None` if that cannot be read.
+/// Whether the target is outputting HDR.
 ///
 /// Windows 11 24H2 added `DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2`, whose `activeColorMode`
 /// tells HDR from WCG (SDR with Auto Color Management) directly. On older builds the v1 query
 /// sets `advancedColorEnabled` for both. There, ACM also sets `wideColorEnforced`, which plain
 /// HDR does not.
-fn hdr_active(adapter: LUID, target_id: u32) -> Option<bool> {
+fn hdr_active(adapter: LUID, target_id: u32) -> bool {
     if let Ok(info) = device_info::<AdvancedColorInfo2>(adapter, target_id) {
-        return Some(info.active_color_mode == ADVANCED_COLOR_MODE_HDR);
+        return info.active_color_mode == ADVANCED_COLOR_MODE_HDR;
     }
     match device_info::<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>(adapter, target_id) {
         Ok(info) => {
             // SAFETY: both union variants are a plain u32 (a bitfield struct or its raw value),
             // so every bit pattern is a valid `value`.
             let flags = unsafe { info.Anonymous.value };
-            Some(flags & ADVANCED_COLOR_ENABLED != 0 && flags & WIDE_COLOR_ENFORCED == 0)
+            flags & ADVANCED_COLOR_ENABLED != 0 && flags & WIDE_COLOR_ENFORCED == 0
         }
         Err(error) => {
-            debug!(code = error.0, target_id, "advanced color state unavailable");
-            None
+            debug!(code = error.0, target_id, "advanced color state unavailable; assuming SDR");
+            false
         }
     }
 }

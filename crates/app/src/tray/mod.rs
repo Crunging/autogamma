@@ -39,7 +39,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use autogamma_core::policy::Correction;
-use autogamma_display::{Display, DisplayId, EnumerateError, active_displays};
+use autogamma_display::{Display, DisplayId, active_displays};
 use windows::Win32::Foundation::{
     ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, WAIT_OBJECT_0, WPARAM,
 };
@@ -303,11 +303,6 @@ struct App {
     status: LinkStatus,
     desktop: Win32Desktop,
     displays: Vec<Display>,
-    /// Displays the last display scan did not show as they are in `displays` (the same identity at
-    /// the same GDI name), or could not read: until one does, nothing is written to them, as their
-    /// GDI name may point at another display now (a dock or a KVM switch hands names on). Taking a
-    /// correction off is the exception (see [`Corrector::verify_and_restore`]).
-    unconfirmed: Vec<DisplayId>,
     managed: Vec<DisplayId>,
     /// Whether `managed` must be worked out again at the next display scan that succeeds, whatever it
     /// finds. A settings change asks for it (an exclusion added or removed), and a scan that fails
@@ -369,16 +364,17 @@ impl App {
                 (None, Config::default())
             }
         };
-        let displays = active_displays(&[]);
-        let display_error = displays.as_ref().err().map(ToString::to_string);
-        let displays = match displays {
-            // Those that could not be read are found by the heartbeat's next scan.
-            Ok(displays) | Err(EnumerateError::Incomplete(displays)) => displays,
-            Err(e) => {
+        let scanned = active_displays(&[]);
+        let display_error = displays::scan_error(&scanned);
+        if let Some(e) = &display_error {
+            // Those not read in full are read again by the heartbeat, which logs when they are.
+            if scanned.is_ok() {
+                tracing::warn!("enumerating displays: {e}");
+            } else {
                 tracing::error!("enumerating displays: {e}");
-                Vec::new()
             }
-        };
+        }
+        let displays = scanned.map_or_else(|_| Vec::new(), |(displays, _)| displays);
         let announced = updates::announced_file()
             .inspect_err(|e| tracing::warn!("no place to remember announced updates: {e}"))
             .ok();
@@ -409,7 +405,6 @@ impl App {
             desktop: Win32Desktop::new(),
             corrector,
             displays,
-            unconfirmed: Vec::new(),
             managed,
             recount: false,
             display_error: None,

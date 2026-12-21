@@ -77,10 +77,7 @@ impl Config {
         for (index, display) in displays.iter().enumerate() {
             let same_source = |other: &&Display| other.gdi_name == display.gdi_name;
             let first = !displays[..index].iter().any(|other| same_source(&other));
-            if first
-                && displays.iter().filter(same_source).all(|d| d.hdr && !self.excludes(d))
-                && !managed.contains(&display.id)
-            {
+            if first && displays.iter().filter(same_source).all(|d| d.hdr && !self.excludes(d)) {
                 managed.push(display.id.clone());
             }
         }
@@ -360,9 +357,6 @@ mod tests {
         // And the excluded one.
         let config = Config { exclude_displays: vec!["B".into()], ..Config::default() };
         assert_eq!(managed(&config, &both_hdr), Vec::<String>::new());
-        // A display listed twice counts once.
-        let twice = [display("A", 1, true), display("A", 2, true)];
-        assert_eq!(managed(&Config::default(), &twice), ["A"]);
     }
 
     #[test]

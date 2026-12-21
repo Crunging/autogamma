@@ -67,11 +67,6 @@ impl App {
         else {
             return;
         };
-        // Its GDI name may point at another display now: asked for again once a scan says not.
-        if self.unconfirmed.contains(&a.display) {
-            self.controller.reissue(&a.display);
-            return;
-        }
         let correction = stable.decision.correction;
         // Faded there, from wherever the display is. Most often it is there already, or on its
         // way: it started when the verdict behind this decision first showed (see `lean`).
@@ -121,10 +116,9 @@ impl App {
         }
     }
 
-    /// Sends `display`'s correction on its way to `want`, unless that is what it was last asked for
-    /// or the display is not where it was (see `App::unconfirmed`).
+    /// Sends `display`'s correction on its way to `want`, unless that is what it was last asked for.
     fn head_for(&mut self, display: &DisplayId, want: Correction) {
-        if self.corrector.asked(display) == Some(want) || self.unconfirmed.contains(display) {
+        if self.corrector.asked(display) == Some(want) {
             return;
         }
         let Some(screen) = self.displays.iter().find(|d| d.id == *display) else { return };
@@ -142,14 +136,14 @@ impl App {
     /// The next step of every correction that is fading on or off.
     pub(super) fn fade_step(&mut self) {
         self.kill_timer(TIMER_FADE);
-        let unconfirmed = &self.unconfirmed;
-        let (failed, wait) = self.corrector.step(Instant::now(), |id| unconfirmed.contains(id));
+        let (failed, wait) = self.corrector.step(Instant::now());
         // Asked for again at the next evaluation (see `lean`). The decision stands, so it is not
         // issued again: that would log a decision nobody made.
         for (id, e) in failed {
             tracing::warn!(display = %id, "finishing a fade: {e}");
         }
-        if wait.is_none() {
+        // No step is due while every fade left waits for a scan (see `App::scan`).
+        if !self.corrector.is_fading() {
             self.refresh_shell_icon();
         }
         self.set_timer(TIMER_FADE, wait);
@@ -176,15 +170,16 @@ impl App {
     }
 
     /// Reads the displays: those read in full, and whether that is all of them. Until a scan shows a
-    /// known display as it is known, nothing is written to it (see `App::unconfirmed`).
+    /// known display as it is known, no correction is put on it (see
+    /// [`Corrector::set_unconfirmed`](crate::corrector::Corrector::set_unconfirmed)), and a fade
+    /// there waits: one a scan lets go of carries on.
     fn scan(&mut self) -> Result<(Vec<Display>, bool), EnumerateError> {
-        let scanned = match active_displays(&self.displays) {
-            Ok(fresh) => Ok((fresh, true)),
-            Err(EnumerateError::Incomplete(read)) => Ok((read, false)),
-            Err(e) => Err(e),
-        };
+        let scanned = active_displays(&self.displays);
         let read = scanned.as_ref().map_or(&[][..], |(read, _)| read.as_slice());
-        self.unconfirmed = unconfirmed(&self.displays, read);
+        self.corrector.set_unconfirmed(unconfirmed(&self.displays, read));
+        if self.corrector.is_fading() {
+            self.set_timer(TIMER_FADE, Some(FADE_STEP));
+        }
         scanned
     }
 
@@ -244,11 +239,11 @@ impl App {
     ///
     /// A display that could not be read in full is taken to be as it was, unless one that was shows
     /// its identity or GDI name: it is neither forgotten nor taken for another display, and the next
-    /// refresh reads it again. Nothing is written to it meanwhile.
+    /// refresh reads it again. No correction is put on it meanwhile.
     pub(super) fn refresh_displays(&mut self, force: bool) -> bool {
         self.recount |= force;
         let scanned = self.scan();
-        if news(&mut self.display_error, scanned.as_ref().err().map(ToString::to_string)) {
+        if news(&mut self.display_error, scan_error(&scanned)) {
             if let Some(e) = &self.display_error {
                 tracing::warn!("enumerating displays: {e}");
             } else {
@@ -259,7 +254,7 @@ impl App {
             return false;
         };
         let fresh = if complete { read.clone() } else { carry_over(&self.displays, &read) };
-        self.unconfirmed = unconfirmed(&fresh, &read);
+        self.corrector.set_unconfirmed(unconfirmed(&fresh, &read));
         if std::mem::take(&mut self.recount) || fresh != self.displays {
             self.adopt_displays(fresh);
         }
@@ -344,22 +339,20 @@ impl App {
     ///
     /// Not on a display whose correction is on and about to come off: a native HDR game coming to
     /// the front is also when Windows resets the ramp, and the correction put back would darken the
-    /// game until its verdict has held long enough to take it off again. Nor on a display the last
-    /// scan did not show where it was (see `App::unconfirmed`). And on no display while display
-    /// events settle (see [`super::settle`]), or just after a monitor's settings changed (see
-    /// [`super::watch`]).
+    /// game until its verdict has held long enough to take it off again. And on no display while
+    /// display events settle (see [`super::settle`]), or just after a monitor's settings changed
+    /// (see [`super::watch`]).
     fn held(&self) -> impl Fn(&DisplayId) -> bool + use<> {
         let quiet = self.settle.pending() || !self.watch.may_restore(Instant::now());
-        let mut held = self.unconfirmed.clone();
-        held.extend(
-            self.assessments
-                .iter()
-                .filter(|a| {
-                    a.pending == Some(Correction::Off)
-                        && self.controller.issued(&a.display) == Some(Correction::On)
-                })
-                .map(|a| a.display.clone()),
-        );
+        let held: Vec<DisplayId> = self
+            .assessments
+            .iter()
+            .filter(|a| {
+                a.pending == Some(Correction::Off)
+                    && self.controller.issued(&a.display) == Some(Correction::On)
+            })
+            .map(|a| a.display.clone())
+            .collect();
         move |display| quiet || held.contains(display)
     }
 
@@ -490,6 +483,16 @@ fn white_levels_apart(known: &[Display], fresh: &[Display]) -> bool {
             .all(|(a, b)| Display { sdr_white_nits: b.sdr_white_nits, ..a.clone() } == *b)
 }
 
+/// Why a display scan did not read every display, if it did not: logged once (see [`news`]). No
+/// correction is put on a display that was read before and cannot be read now, until it can be.
+pub(super) fn scan_error(scanned: &Result<(Vec<Display>, bool), EnumerateError>) -> Option<String> {
+    match scanned {
+        Ok((_, true)) => None,
+        Ok((_, false)) => Some("some displays could not be read in full".to_owned()),
+        Err(e) => Some(e.to_string()),
+    }
+}
+
 /// The displays of `known` that `read` does not show as they are known: with the same identity at
 /// the same GDI name.
 fn unconfirmed(known: &[Display], read: &[Display]) -> Vec<DisplayId> {
@@ -544,6 +547,14 @@ mod tests {
     }
 
     #[test]
+    fn a_scan_that_cannot_read_every_display_is_logged_when_that_starts_and_ends() {
+        let mut last = None;
+        let scans = [true, false, false, true].map(|complete| Ok((Vec::new(), complete)));
+        let logged: Vec<bool> = scans.iter().map(|scan| news(&mut last, scan_error(scan))).collect();
+        assert_eq!(logged, [false, true, false, true]);
+    }
+
+    #[test]
     fn a_new_white_level_is_told_from_any_other_display_change() {
         let known = [display("A", true), display("B", false)];
         assert!(white_levels_apart(&known, &known));
@@ -556,13 +567,13 @@ mod tests {
     }
 
     #[test]
-    fn a_display_that_could_not_be_read_is_kept_as_it_was_and_written_to_once_it_is() {
+    fn a_display_that_could_not_be_read_is_kept_as_it_was_and_unconfirmed_until_it_is() {
         // Display A could not be read; B was read in full, out of HDR; C is as it was.
         let known = [display("A", true), display("B", true), display("C", true)];
         let read = [display("B", false), known[2].clone()];
         let fresh = carry_over(&known, &read);
         assert_eq!(fresh, [known[0].clone(), read[0].clone(), read[1].clone()], "A is kept, B is followed");
-        assert_eq!(unconfirmed(&fresh, &read), [known[0].id.clone()], "nothing is written to A");
+        assert_eq!(unconfirmed(&fresh, &read), [known[0].id.clone()], "no correction goes on A");
         let managed = [known[0].id.clone(), known[1].id.clone(), known[2].id.clone()];
         let left: Vec<&str> = left_hdr(&managed, &read).map(|d| d.friendly_name.as_str()).collect();
         assert_eq!(left, ["B"], "B is released, and A is not taken for a display out of HDR");
