@@ -145,16 +145,22 @@ pub fn resolve(
         // Unbound swapchains carry no window, so the pages of a browser's other windows (and its popups)
         // are candidates too. Chromium sizes each window's page swapchain to that window's client area,
         // so a page exactly the size of another of the app's windows, and not of this one, is that
-        // window's. Videos are measured against this window below instead.
-        let elsewhere: Vec<(u32, u32)> = desktop
-            .windows_of(target.pid)
-            .into_iter()
-            .filter(|&hwnd| hwnd != target.window)
-            .filter_map(|hwnd| desktop.client_size(hwnd))
-            .filter(|&size| Some(size) != client)
-            .collect();
+        // window's. Videos are measured against this window below instead, so the windows are asked for
+        // only once there is a page to measure.
+        let elsewhere = OnceCell::new();
+        let elsewhere = || {
+            elsewhere.get_or_init(|| -> Vec<(u32, u32)> {
+                desktop
+                    .windows_of(target.pid)
+                    .into_iter()
+                    .filter(|&hwnd| hwnd != target.window)
+                    .filter_map(|hwnd| desktop.client_size(hwnd))
+                    .filter(|&size| Some(size) != client)
+                    .collect()
+            })
+        };
         let unbound_here =
-            |s: &&SwapChain| s.desc.hwnd.is_none() && (s.desc.is_video() || !elsewhere.contains(&s.size()));
+            |s: &&SwapChain| s.desc.hwnd.is_none() && (s.desc.is_video() || !elsewhere().contains(&s.size()));
         matched_by = MatchedBy::Process;
         candidates = state.swapchains().filter(|s| s.key.pid == target.pid).filter(unbound_here).collect();
         if candidates.is_empty() && !children().is_empty() {
@@ -392,6 +398,8 @@ mod tests {
         windows: HashMap<Pid, Vec<Hwnd>>,
         /// How often the child processes were asked for: the app answers from a process list.
         children_asked: std::cell::Cell<usize>,
+        /// How often a process's windows were asked for: the app enumerates every top-level window.
+        windows_asked: std::cell::Cell<usize>,
     }
 
     impl Desktop for FakeDesktop {
@@ -409,6 +417,7 @@ mod tests {
             self.client_sizes.get(&hwnd).copied()
         }
         fn windows_of(&self, pid: Pid) -> Vec<Hwnd> {
+            self.windows_asked.set(self.windows_asked.get() + 1);
             self.windows.get(&pid).cloned().unwrap_or_default()
         }
     }
@@ -616,6 +625,24 @@ mod tests {
         w.create(20, 0xC, FP16, false, 0, T0);
         assert_eq!(w.resolve(0x100, 10, T0).mode, WideColor);
         assert_eq!(w.desktop.children_asked.get(), 1);
+    }
+
+    #[test]
+    fn the_process_windows_are_asked_for_only_when_an_unbound_page_may_be_another_windows() {
+        let mut w = World::new();
+        w.desktop.children.insert(Pid(10), vec![Pid(20)]);
+        w.desktop.windows.insert(Pid(10), vec![Hwnd(0x100), Hwnd(0x200)]);
+        w.desktop.client_sizes.extend([(Hwnd(0x100), (1920, 1080)), (Hwnd(0x200), (800, 600))]);
+        // An app that presents nothing through DXGI, and a browser with only a video unbound.
+        assert_eq!(w.resolve(0x300, 30, T0).mode, Unknown);
+        w.create_video(20, 0xA, B8G8R8A8, (1280, 720), T0).present(20, 0xA, T0);
+        assert_eq!(w.resolve(0x100, 10, T0).mode, Sdr);
+        assert_eq!(w.desktop.windows_asked.get(), 0);
+        // A page: once a resolve, however many there are.
+        w.create_sized(20, 0xB, B8G8R8A8, false, 0, (1920, 1080), T0).present(20, 0xB, T0);
+        w.create_sized(20, 0xC, B8G8R8A8, false, 0, (800, 600), T0).present(20, 0xC, T0);
+        assert_eq!(w.resolve(0x100, 10, T0).mode, Sdr);
+        assert_eq!(w.desktop.windows_asked.get(), 1);
     }
 
     #[test]
