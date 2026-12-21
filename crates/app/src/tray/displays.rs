@@ -203,7 +203,15 @@ impl App {
     /// ones are managed. A recount `force` asks for waits for a read that succeeds (see `App::recount`).
     pub(super) fn refresh_displays(&mut self, force: bool) {
         self.recount |= force;
-        let Ok(fresh) = active_displays().inspect_err(|e| tracing::warn!("enumerating displays: {e}")) else {
+        let read = active_displays();
+        if news(&mut self.displays_unreadable, read.is_err()) {
+            if let Err(e) = &read {
+                tracing::warn!("enumerating displays: {e}");
+            } else {
+                tracing::info!("enumerating displays works again");
+            }
+        }
+        let Ok(fresh) = read else {
             return;
         };
         if std::mem::take(&mut self.recount) || fresh != self.displays {
@@ -412,6 +420,13 @@ fn white_levels_apart(known: &[Display], fresh: &[Display]) -> bool {
             .all(|(a, b)| Display { sdr_white_nits: b.sdr_white_nits, ..a.clone() } == *b)
 }
 
+/// Whether a read of the displays that `failed` is news, given whether they were `unreadable`, which it
+/// updates: the first failure and the first success after failures are, not every heartbeat in between.
+/// Every read fails while the session is disconnected (remote desktop, another user switched to).
+fn news(unreadable: &mut bool, failed: bool) -> bool {
+    std::mem::replace(unreadable, failed) != failed
+}
+
 /// The managed displays that `fresh` shows out of HDR.
 fn left_hdr<'a>(managed: &[DisplayId], fresh: &'a [Display]) -> impl Iterator<Item = &'a Display> {
     fresh.iter().filter(|display| !display.hdr && managed.contains(&display.id))
@@ -433,6 +448,14 @@ mod tests {
             hdr,
             sdr_white_nits: 203.0,
         }
+    }
+
+    #[test]
+    fn displays_that_cannot_be_read_are_logged_when_that_starts_and_ends() {
+        let mut unreadable = false;
+        let failed = [false, true, true, true, false, false, true];
+        let logged: Vec<bool> = failed.into_iter().map(|failed| news(&mut unreadable, failed)).collect();
+        assert_eq!(logged, [false, true, false, false, true, false, true]);
     }
 
     #[test]

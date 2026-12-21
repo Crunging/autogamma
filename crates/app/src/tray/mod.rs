@@ -281,6 +281,7 @@ enum Done {
     Update(UpdateDone),
 }
 
+#[allow(clippy::struct_excessive_bools)] // independent facts about the tray, not a mode in disguise
 struct App {
     hwnd: HWND,
     /// Held while running so a second launch finds us; released to hand over to an installed copy.
@@ -302,6 +303,9 @@ struct App {
     /// finds. A settings change asks for it (an exclusion added or removed), and a scan that fails
     /// leaves it owed: that is no reason to keep correcting a display just excluded.
     recount: bool,
+    /// Whether the last display scan failed, as they all do while the session is disconnected: the
+    /// failure is logged once, and its end.
+    displays_unreadable: bool,
     controller: Controller<DisplayId>,
     corrector: Corrector,
     config_file: Option<ConfigFile>,
@@ -355,7 +359,9 @@ impl App {
                 (None, Config::default())
             }
         };
-        let displays = active_displays().unwrap_or_else(|e| {
+        let displays = active_displays();
+        let displays_unreadable = displays.is_err();
+        let displays = displays.unwrap_or_else(|e| {
             tracing::error!("enumerating displays: {e}");
             Vec::new()
         });
@@ -363,7 +369,7 @@ impl App {
             .inspect_err(|e| tracing::warn!("no place to remember announced updates: {e}"))
             .ok();
         let parts = Self::from_parts(hwnd, config_file, config, displays, Updates::new(announced));
-        Self { instance_mutex: Some(instance), config_error, ..parts }
+        Self { instance_mutex: Some(instance), config_error, displays_unreadable, ..parts }
     }
 
     /// The app on these settings, displays and updates, as [`Self::new`] reads them, before it
@@ -391,6 +397,7 @@ impl App {
             displays,
             managed,
             recount: false,
+            displays_unreadable: false,
             controller: Controller::default(),
             config_file,
             config,
