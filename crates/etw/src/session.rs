@@ -1,11 +1,14 @@
 use autogamma_core::decode::Provider;
-use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_SUCCESS, WIN32_ERROR};
+use windows::Win32::Foundation::{
+    ERROR_ALREADY_EXISTS, ERROR_SUCCESS, ERROR_WMI_INSTANCE_NOT_FOUND, WIN32_ERROR,
+};
 use windows::Win32::System::Diagnostics::Etw::{
     CONTROLTRACE_HANDLE, ControlTraceW, ENABLE_TRACE_PARAMETERS, ENABLE_TRACE_PARAMETERS_VERSION_2,
     EVENT_CONTROL_CODE_CAPTURE_STATE, EVENT_CONTROL_CODE_ENABLE_PROVIDER, EVENT_FILTER_DESCRIPTOR,
     EVENT_FILTER_TYPE_EVENT_ID, EVENT_TRACE_CONTROL, EVENT_TRACE_CONTROL_QUERY, EVENT_TRACE_CONTROL_STOP,
     EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE, EnableTraceEx2, StartTraceW, WNODE_FLAG_TRACED_GUID,
 };
+use windows::Win32::System::Threading::{ALL_PROCESSOR_GROUPS, GetActiveProcessorCount};
 use windows::core::{GUID, PCWSTR};
 
 use crate::EtwError;
@@ -15,8 +18,10 @@ const EVENT_TRACE_USE_MS_FLUSH_TIMER: u32 = 0x0000_0010;
 /// `Wnode.ClientContext`: stamp events with raw QPC.
 const CLOCK_QPC: u32 = 1;
 const BUFFER_KB: u32 = 64;
+/// ETW reserves at least two buffers per logical processor whatever this asks for.
 const MIN_BUFFERS: u32 = 4;
-const MAX_BUFFERS: u32 = 64;
+/// How many buffers ETW may add to those it reserves while the consumer falls behind: 4 MiB.
+const BURST_BUFFERS: u32 = 64;
 /// How often partly filled buffers are flushed: the floor on delivery latency for quiet providers.
 const FLUSH_MS: u32 = 100;
 
@@ -58,7 +63,7 @@ impl Session {
                 ERROR_ALREADY_EXISTS if !replaced => {
                     tracing::info!(name, "stopping stale ETW session");
                     replaced = true;
-                    Self::stop_by_name(name)?;
+                    stale_gone(Self::stop_by_name(name))?;
                 }
                 other => return Err(EtwError::from_status("StartTraceW", other)),
             }
@@ -160,6 +165,24 @@ fn control(
     Ok(props.stats())
 }
 
+/// Stopping a stale session did its job if the session is gone: it may have stopped by itself since
+/// starting this one found it, its owner exiting.
+fn stale_gone(stopped: Result<SessionStats, EtwError>) -> Result<(), EtwError> {
+    match stopped {
+        Err(EtwError::Win32 { source, .. }) if source.code() == ERROR_WMI_INSTANCE_NOT_FOUND.to_hresult() => {
+            Ok(())
+        }
+        stopped => stopped.map(drop),
+    }
+}
+
+/// The most buffers a session may have on a machine with `processors` logical processors. ETW reserves
+/// at least two per processor and only promises a maximum at least that, so room for bursts is counted
+/// on top of them.
+const fn max_buffers(processors: u32) -> u32 {
+    2 * processors + BURST_BUFFERS
+}
+
 /// An `EVENT_TRACE_PROPERTIES` followed by space for the logger and log-file names, 8-byte aligned.
 struct Properties {
     buf: Vec<u64>,
@@ -171,11 +194,13 @@ impl Properties {
     /// The properties of real-time session `name`.
     fn new(name: &str) -> Self {
         let mut props = Self::with_capacity(name.encode_utf16().count() + 1, 0);
+        // SAFETY: no preconditions. It returns 0 on failure, which leaves only the burst buffers.
+        let processors = unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) };
         let h = props.header_mut();
         h.Wnode.ClientContext = CLOCK_QPC;
         h.BufferSize = BUFFER_KB;
         h.MinimumBuffers = MIN_BUFFERS;
-        h.MaximumBuffers = MAX_BUFFERS;
+        h.MaximumBuffers = max_buffers(processors);
         h.LogFileMode = EVENT_TRACE_REAL_TIME_MODE | EVENT_TRACE_USE_MS_FLUSH_TIMER;
         h.FlushTimer = FLUSH_MS;
         props
@@ -237,5 +262,21 @@ mod tests {
         assert!(h.Wnode.BufferSize as usize >= Properties::HEADER + 2 * 10);
         assert!(p.buf.len() * 8 >= h.Wnode.BufferSize as usize);
         assert_eq!(h.LogFileNameOffset, 0, "a real-time session has no log file");
+    }
+
+    #[test]
+    fn a_stale_session_that_stopped_by_itself_meanwhile_is_gone() {
+        assert!(stale_gone(Ok(SessionStats::default())).is_ok());
+        assert!(
+            stale_gone(Err(EtwError::from_status("ControlTraceW", ERROR_WMI_INSTANCE_NOT_FOUND))).is_ok()
+        );
+        assert!(matches!(stale_gone(Err(EtwError::AccessDenied)), Err(EtwError::AccessDenied)));
+    }
+
+    #[test]
+    fn every_machine_keeps_buffers_for_bursts_beyond_those_etw_reserves() {
+        for processors in [1, 8, 32, 128] {
+            assert!(max_buffers(processors) >= 2 * processors + 64, "{processors} logical processors");
+        }
     }
 }
