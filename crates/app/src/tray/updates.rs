@@ -114,8 +114,9 @@ impl Updates {
         self.phase = Phase::Checking(known);
     }
 
-    /// The check finished with `result`.
-    fn checked(&mut self, result: anyhow::Result<Option<Offer>>) -> Checked {
+    /// The check finished with `result`. A release it found is announced if `announce`, and counts as
+    /// announced from then on.
+    fn checked(&mut self, result: anyhow::Result<Option<Offer>>, announce: bool) -> Checked {
         let known = match std::mem::take(&mut self.phase) {
             Phase::Checking(known) => known,
             _ => None,
@@ -124,7 +125,7 @@ impl Updates {
             Ok(Some(offer)) => {
                 let version = offer.version();
                 self.phase = Phase::Available(offer);
-                Checked::Available { version, new: self.announce(version) }
+                Checked::Available { version, new: announce && self.announce(version) }
             }
             Ok(None) => Checked::Latest,
             // No answer (offline, rate-limited) says nothing about the release found earlier, which is
@@ -144,7 +145,7 @@ impl Updates {
         let (activity, available) = match &self.phase {
             Phase::Idle => (None, None),
             Phase::Checking(_) => (Some("Checking for updates…".to_owned()), None),
-            Phase::Available(offer) => (None, Some(offer.version().to_string())),
+            Phase::Available(offer) => (None, Some(offer.version())),
             Phase::Downloading(version) => (Some(format!("Downloading autogamma {version}…")), None),
             Phase::Installing(offer) => (Some(format!("Installing autogamma {}…", offer.version())), None),
         };
@@ -191,7 +192,10 @@ impl App {
     }
 
     fn on_checked(&mut self, manual: bool, result: anyhow::Result<Option<Offer>>) {
-        match self.updates.checked(result) {
+        // A check that was already out when automatic checks were turned off only lists what it
+        // found in the menu.
+        let announce = manual || self.config.check_for_updates;
+        match self.updates.checked(result, announce) {
             Checked::Available { version, new } => {
                 tracing::info!(%version, "update available");
                 if manual {
@@ -200,7 +204,7 @@ impl App {
                          administrator approval.",
                         crate::VERSION
                     );
-                    self.modals.dialog(Dialog::Ask { text, then: FollowUp::InstallUpdate });
+                    self.modals.dialog(Dialog::Ask { text, then: FollowUp::InstallUpdate(version) });
                 } else if new {
                     self.balloon(
                         &format!("autogamma {version} is available"),
@@ -230,19 +234,24 @@ impl App {
         }
     }
 
-    /// Downloads the available release, then installs it through the elevated helper.
-    pub(super) fn install_update(&mut self) {
+    /// Downloads release `version`, which the menu or a dialog offered, then installs it through the
+    /// elevated helper. Only while it is still the release on offer: a check may have started since,
+    /// or found a newer one, which the menu offers next.
+    pub(super) fn install_update(&mut self, version: Version) {
         if self.helper.is_some() {
             return;
         }
-        let Phase::Available(offer) = std::mem::take(&mut self.updates.phase) else { return };
-        let version = offer.version();
-        let job = offer.clone();
+        let job = match &self.updates.phase {
+            Phase::Available(offer) if offer.version() == version => offer.clone(),
+            _ => return,
+        };
         let started = self.spawn_work("update-download", move || {
             let result = update::download(&job);
             Done::Update(UpdateDone::Downloaded { offer: job, result })
         });
-        self.updates.phase = if started { Phase::Downloading(version) } else { Phase::Available(offer) };
+        if started {
+            self.updates.phase = Phase::Downloading(version);
+        }
     }
 
     fn on_downloaded(&mut self, offer: Offer, result: anyhow::Result<PathBuf>) {
@@ -345,13 +354,13 @@ mod tests {
     /// Runs a check that ends with `result`, as its worker thread reports it.
     fn check(updates: &mut Updates, result: anyhow::Result<Option<&str>>) -> Checked {
         updates.checking();
-        updates.checked(result.map(|found| found.map(|v| Offer::of(version(v)))))
+        updates.checked(result.map(|found| found.map(|v| Offer::of(version(v)))), true)
     }
 
     /// What the menu offers to install, and its activity line.
     fn offered(updates: &Updates) -> (Option<String>, Option<String>) {
         let view = updates.view(true);
-        (view.available, view.activity)
+        (view.available.map(|v| v.to_string()), view.activity)
     }
 
     #[test]
@@ -361,7 +370,7 @@ mod tests {
         updates.checking();
         assert_eq!(offered(&updates), (None, Some("Checking for updates…".into())));
 
-        let failed = updates.checked(Err(anyhow::anyhow!("no network")));
+        let failed = updates.checked(Err(anyhow::anyhow!("no network")), true);
         assert!(matches!(failed, Checked::Failed(_)), "{failed:?}");
         // The failure leaves no trace in the menu, and the update is still there to install.
         assert_eq!(offered(&updates), (Some("9.0.0".into()), None));
@@ -384,5 +393,41 @@ mod tests {
         check(&mut updates, Ok(Some("9.0.0")));
         assert!(matches!(check(&mut updates, Ok(None)), Checked::Latest));
         assert_eq!(offered(&updates), (None, None));
+    }
+
+    #[test]
+    fn a_click_on_an_offer_while_a_recheck_runs_keeps_it() {
+        let mut app = super::super::tests::app(None);
+        check(&mut app.updates, Ok(Some("9.0.0")));
+        // The open menu offers 9.0.0, and an automatic recheck starts before the click.
+        app.updates.checking();
+        app.install_update(version("9.0.0"));
+        app.updates.checked(Err(anyhow::anyhow!("offline")), true);
+        assert_eq!(offered(&app.updates), (Some("9.0.0".into()), None));
+    }
+
+    #[test]
+    fn a_click_installs_only_the_release_it_offered() {
+        let mut app = super::super::tests::app(None);
+        check(&mut app.updates, Ok(Some("9.0.1")));
+        // The menu opened on 9.0.0, and a check found 9.0.1 before the click.
+        app.install_update(version("9.0.0"));
+        assert!(matches!(&app.updates.phase, Phase::Available(offer) if offer.version() == version("9.0.1")));
+        assert_eq!(offered(&app.updates), (Some("9.0.1".into()), None));
+    }
+
+    #[test]
+    fn a_check_that_ends_after_checks_are_turned_off_is_not_announced() {
+        let mut app = super::super::tests::app(None);
+        app.updates.checking();
+        app.update_config(|c| c.check_for_updates = false);
+        app.on_checked(false, Ok(Some(Offer::of(version("9.0.0")))));
+        assert_eq!(app.updates.announced, None);
+
+        // A check the user asks for still says what it found.
+        app.updates.checking();
+        app.on_checked(true, Ok(Some(Offer::of(version("9.0.0")))));
+        assert_eq!(app.updates.announced, Some(version("9.0.0")));
+        assert!(matches!(app.modals.next(), Some(super::super::Modal::Dialog(Dialog::Ask { .. }))));
     }
 }

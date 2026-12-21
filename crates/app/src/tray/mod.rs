@@ -678,7 +678,7 @@ impl App {
                             are kept.";
                 self.modals.dialog(Dialog::Confirm { text: text.into(), then: FollowUp::Uninstall });
             }
-            Command::InstallUpdate => self.install_update(),
+            Command::InstallUpdate(version) => self.install_update(version),
             Command::CheckForUpdates => self.check_for_update(true),
             Command::SetUpdateChecks(automatic) => self.update_config(|c| c.check_for_updates = automatic),
             Command::ShowReleaseNotes => {
@@ -695,7 +695,7 @@ impl App {
                 self.start_helper(HelperTask::Uninstall);
             }
             FollowUp::SetupService => self.set_up_service(),
-            FollowUp::InstallUpdate => self.install_update(),
+            FollowUp::InstallUpdate(version) => self.install_update(version),
         }
     }
 

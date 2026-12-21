@@ -1,6 +1,7 @@
 //! The tray menu: a plain model built from app state, rendered to a Win32 popup on demand.
 
 use autogamma_core::policy::Correction;
+use autogamma_release::Version;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::UI::Shell::{NOTIFYICONIDENTIFIER, Shell_NotifyIconGetRect};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -47,7 +48,8 @@ pub(super) enum Command {
     OpenLogs,
     SetupService,
     Uninstall,
-    InstallUpdate,
+    /// The release the item offered.
+    InstallUpdate(Version),
     CheckForUpdates,
     SetUpdateChecks(bool),
     ShowReleaseNotes,
@@ -108,7 +110,7 @@ pub(super) struct MenuState {
 pub(super) struct UpdateView {
     pub(super) current: String,
     /// A newer release, ready to install.
-    pub(super) available: Option<String>,
+    pub(super) available: Option<Version>,
     /// Checking, downloading or installing, as a status line.
     pub(super) activity: Option<String>,
     pub(super) automatic: bool,
@@ -120,8 +122,11 @@ pub(super) fn build(state: &MenuState) -> Vec<Entry> {
     if let Some(updates) = &state.updates {
         if let Some(activity) = &updates.activity {
             entries.push(Entry::Label(activity.clone()));
-        } else if let Some(version) = &updates.available {
-            entries.push(Entry::item(format!("Update to autogamma {version}…"), Command::InstallUpdate));
+        } else if let Some(version) = updates.available {
+            entries.push(Entry::item(
+                format!("Update to autogamma {version}…"),
+                Command::InstallUpdate(version),
+            ));
         }
     }
     entries.push(Entry::Separator);
@@ -412,13 +417,15 @@ mod tests {
     fn an_available_update_is_offered_up_front() {
         let mut s = state();
         assert!(find(&build(&s), "Check now").is_some());
-        assert!(!build(&s).iter().any(|e| matches!(e, Entry::Item { command: Command::InstallUpdate, .. })));
+        assert!(
+            !build(&s).iter().any(|e| matches!(e, Entry::Item { command: Command::InstallUpdate(_), .. }))
+        );
 
         let updates = s.updates.as_mut().unwrap();
-        updates.available = Some("0.2.1".into());
+        updates.available = Some("0.2.1".parse().unwrap());
         let entries = build(&s);
         let first_item = entries.iter().find(|e| matches!(e, Entry::Item { .. } | Entry::Submenu { .. }));
-        assert!(matches!(first_item, Some(Entry::Item { command: Command::InstallUpdate, .. })));
+        assert!(matches!(first_item, Some(Entry::Item { command: Command::InstallUpdate(_), .. })));
         assert!(find(&entries, "Update to autogamma 0.2.1…").is_some());
         assert!(find(&entries, "What's new in 0.2.1").is_some());
     }
