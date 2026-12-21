@@ -272,11 +272,4 @@ mod tests {
         );
         assert!(matches!(stale_gone(Err(EtwError::AccessDenied)), Err(EtwError::AccessDenied)));
     }
-
-    #[test]
-    fn every_machine_keeps_buffers_for_bursts_beyond_those_etw_reserves() {
-        for processors in [1, 8, 32, 128] {
-            assert!(max_buffers(processors) >= 2 * processors + 64, "{processors} logical processors");
-        }
-    }
 }

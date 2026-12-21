@@ -557,14 +557,6 @@ mod tests {
     }
 
     #[test]
-    fn displays_that_cannot_be_read_are_logged_when_that_starts_and_ends() {
-        let mut last = None;
-        let reads = [None, Some("a"), Some("a"), Some("b"), None, None, Some("a")];
-        let logged: Vec<bool> = reads.into_iter().map(|read| news(&mut last, read)).collect();
-        assert_eq!(logged, [false, true, false, true, true, false, true]);
-    }
-
-    #[test]
     fn a_scan_that_cannot_read_every_display_is_logged_when_that_starts_and_ends() {
         let mut last = None;
         let scans = [true, false, false, true].map(|complete| Ok((Vec::new(), complete)));

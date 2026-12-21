@@ -85,4 +85,12 @@ mod tests {
         assert!(nonsense.would_enable("autogamma::tray", &Level::INFO));
         assert!(!nonsense.would_enable("autogamma::tray", &Level::DEBUG));
     }
+
+    #[test]
+    fn a_failure_is_news_when_it_starts_changes_and_ends() {
+        let mut last = None;
+        let failures = [None, Some("a"), Some("a"), Some("b"), None, None, Some("a")];
+        let logged: Vec<bool> = failures.into_iter().map(|failure| news(&mut last, failure)).collect();
+        assert_eq!(logged, [false, true, false, true, true, false, true]);
+    }
 }
