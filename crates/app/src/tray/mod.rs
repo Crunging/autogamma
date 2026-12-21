@@ -311,6 +311,10 @@ struct App {
     /// Why the last display scan failed, as they all do while the session is disconnected: each
     /// failure is logged once, and its end.
     display_error: Option<String>,
+    /// The displays the last refresh kept as they were known, though it could not read them: the
+    /// next refresh does not keep them again while no display event is on its way (see
+    /// `displays::carry_over`).
+    carried: Vec<DisplayId>,
     controller: Controller<DisplayId>,
     corrector: Corrector,
     config_file: Option<ConfigFile>,
@@ -408,6 +412,7 @@ impl App {
             managed,
             recount: false,
             display_error: None,
+            carried: Vec::new(),
             controller: Controller::default(),
             config_file,
             config,

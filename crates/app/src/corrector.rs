@@ -102,9 +102,11 @@ impl<D: RampDevice> Corrector<D> {
         correction: Correction,
         now: Instant,
     ) -> Result<bool, RampError> {
-        let unconfirmed = self.unconfirmed.contains(&display.id);
-        if unconfirmed && correction == Correction::Off {
-            return self.apply(display, correction).map(|()| false);
+        if self.unconfirmed.contains(&display.id) {
+            return match correction {
+                Correction::Off => self.apply(display, correction).map(|()| false),
+                Correction::On => Ok(false),
+            };
         }
         if let Some(fade) = self.fades.iter_mut().find(|fade| fade.display.id == display.id) {
             fade.display = display.clone();
@@ -114,9 +116,6 @@ impl<D: RampDevice> Corrector<D> {
         }
         if correction == Correction::Off && self.gamma.is_releasing(&display.id) {
             self.asked.insert(display.id.clone(), correction);
-            return Ok(false);
-        }
-        if unconfirmed {
             return Ok(false);
         }
         let level = if self.shows_correction(display, correction) { 1.0 } else { 0.0 };
@@ -757,6 +756,19 @@ mod tests {
         assert!(!b.step(FADE * 5 / 4));
         b.corrector.set_unconfirmed(vec![b.screen.id.clone()]);
         assert!(b.step(FADE * 3 / 2));
+        assert!(b.shown().is_identity());
+    }
+
+    #[test]
+    fn a_correction_coming_off_a_display_just_unconfirmed_is_not_turned_round() {
+        let mut b = bench();
+        b.corrector.apply(&b.screen, Correction::On).unwrap();
+        b.corrector.fade_to(&b.screen, Correction::Off, b.t0).unwrap();
+        assert!(!b.step(FADE / 4));
+        b.corrector.set_unconfirmed(vec![b.screen.id.clone()]);
+        // On again before the next step: what is part way off is not held there.
+        assert!(!b.corrector.fade_to(&b.screen, Correction::On, b.t0 + FADE / 4).unwrap());
+        assert!(b.step(FADE / 2));
         assert!(b.shown().is_identity());
     }
 

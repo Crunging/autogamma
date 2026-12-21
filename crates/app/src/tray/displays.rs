@@ -72,14 +72,17 @@ impl App {
         // way: it started when the verdict behind this decision first showed (see `lean`).
         match self.corrector.fade_to(screen, correction, Instant::now()) {
             Ok(fading) => {
-                tracing::info!(
-                    display = screen.friendly_name,
-                    app = stable.exe.as_deref().unwrap_or("-"),
-                    mode = %stable.mode,
-                    %correction,
-                    reason = stable.decision.reason.label(),
-                    "applied",
-                );
+                // Nothing is put on a display the last scan did not confirm: `lean` asks again.
+                if self.corrector.asked(&a.display) == Some(correction) {
+                    tracing::info!(
+                        display = screen.friendly_name,
+                        app = stable.exe.as_deref().unwrap_or("-"),
+                        mode = %stable.mode,
+                        %correction,
+                        reason = stable.decision.reason.label(),
+                        "applied",
+                    );
+                }
                 if fading {
                     self.set_timer(TIMER_FADE, Some(FADE_STEP));
                 }
@@ -188,7 +191,7 @@ impl App {
     fn scan_as_known(&mut self) -> Option<Vec<Display>> {
         match self.scan() {
             Ok((read, true)) => Some(read),
-            Ok((read, false)) => Some(carry_over(&self.displays, &read)),
+            Ok((read, false)) => Some(carry_over(&self.displays, &read, &[])),
             Err(e) => {
                 tracing::debug!("enumerating displays: {e}");
                 None
@@ -203,7 +206,10 @@ impl App {
             return;
         }
         for screen in left {
-            tracing::info!(display = screen.friendly_name, "HDR turned off; restoring identity");
+            tracing::info!(
+                display = screen.friendly_name,
+                "HDR turned off there or on a clone; restoring identity"
+            );
             if let Err(e) = self.corrector.release(screen) {
                 tracing::warn!(display = screen.friendly_name, "restoring identity: {e}");
             }
@@ -237,9 +243,9 @@ impl App {
     /// ones are managed. A recount `force` asks for waits for a read that succeeds (see `App::recount`).
     /// Returns whether every display was read in full.
     ///
-    /// A display that could not be read in full is taken to be as it was, unless one that was shows
-    /// its identity or GDI name: it is neither forgotten nor taken for another display, and the next
-    /// refresh reads it again. No correction is put on it meanwhile.
+    /// A display that could not be read in full is taken to be as it was, for one refresh or while
+    /// display events are on their way (see [`carry_over`]): it is neither forgotten nor taken for
+    /// another display, and the next refresh reads it again. No correction is put on it meanwhile.
     pub(super) fn refresh_displays(&mut self, force: bool) -> bool {
         self.recount |= force;
         let scanned = self.scan();
@@ -253,8 +259,10 @@ impl App {
         let Ok((read, complete)) = scanned else {
             return false;
         };
-        let fresh = if complete { read.clone() } else { carry_over(&self.displays, &read) };
-        self.corrector.set_unconfirmed(unconfirmed(&fresh, &read));
+        let carried = if self.settle.pending() { &[][..] } else { &self.carried };
+        let fresh = if complete { read.clone() } else { carry_over(&self.displays, &read, carried) };
+        self.carried = unconfirmed(&fresh, &read);
+        self.corrector.set_unconfirmed(self.carried.clone());
         if std::mem::take(&mut self.recount) || fresh != self.displays {
             self.adopt_displays(fresh);
         }
@@ -506,18 +514,28 @@ fn unconfirmed(known: &[Display], read: &[Display]) -> Vec<DisplayId> {
 /// The displays as `read` by a scan that could not read every display: each of `known` as read, or
 /// where it was not, as known, unless a display read has its GDI name now. Displays first read are
 /// last. So with nothing else changed, the displays are as known.
-fn carry_over(known: &[Display], read: &[Display]) -> Vec<Display> {
+///
+/// Nor is one kept again that was kept so before (`carried`): its monitor may never be read again,
+/// swapped for one whose name cannot be read, say, and it would stand in for that one for good.
+/// Let go, the monitor there goes by its GDI name from the next scan on, as at startup (see
+/// [`active_displays`]).
+fn carry_over(known: &[Display], read: &[Display], carried: &[DisplayId]) -> Vec<Display> {
     let as_read = known.iter().filter_map(|known| match read.iter().find(|read| read.id == known.id) {
         Some(read) => Some(read),
-        None => (!read.iter().any(|read| read.gdi_name == known.gdi_name)).then_some(known),
+        None => (!carried.contains(&known.id) && !read.iter().any(|read| read.gdi_name == known.gdi_name))
+            .then_some(known),
     });
     let first_read = read.iter().filter(|read| !known.iter().any(|known| known.id == read.id));
     as_read.chain(first_read).cloned().collect()
 }
 
-/// The managed displays that `fresh` shows out of HDR.
+/// The managed displays that `fresh` shows out of HDR, or cloned to a display out of HDR: a clone
+/// shares the ramp.
 fn left_hdr<'a>(managed: &[DisplayId], fresh: &'a [Display]) -> impl Iterator<Item = &'a Display> {
-    fresh.iter().filter(|display| !display.hdr && managed.contains(&display.id))
+    fresh.iter().filter(|display| {
+        managed.contains(&display.id)
+            && fresh.iter().any(|other| other.gdi_name == display.gdi_name && !other.hdr)
+    })
 }
 
 #[cfg(test)]
@@ -571,7 +589,7 @@ mod tests {
         // Display A could not be read; B was read in full, out of HDR; C is as it was.
         let known = [display("A", true), display("B", true), display("C", true)];
         let read = [display("B", false), known[2].clone()];
-        let fresh = carry_over(&known, &read);
+        let fresh = carry_over(&known, &read, &[]);
         assert_eq!(fresh, [known[0].clone(), read[0].clone(), read[1].clone()], "A is kept, B is followed");
         assert_eq!(unconfirmed(&fresh, &read), [known[0].id.clone()], "no correction goes on A");
         let managed = [known[0].id.clone(), known[1].id.clone(), known[2].id.clone()];
@@ -579,7 +597,7 @@ mod tests {
         assert_eq!(left, ["B"], "B is released, and A is not taken for a display out of HDR");
 
         // With nothing else changed, the displays are as they were.
-        assert_eq!(carry_over(&known, &known[1..]), known);
+        assert_eq!(carry_over(&known, &known[1..], &[]), known);
         // Read in full again: A is where it was.
         assert_eq!(unconfirmed(&fresh, &known), Vec::<DisplayId>::new());
     }
@@ -592,7 +610,7 @@ mod tests {
         let read = [b, known[1].clone()];
         assert_eq!(unconfirmed(&known, &read), [known[0].id.clone()], "no step of A's goes to B");
         // Were another display not read in full, A would still not be kept at a name B is shown at.
-        let fresh = carry_over(&known, &read);
+        let fresh = carry_over(&known, &read, &[]);
         assert_eq!(fresh.iter().map(|d| d.friendly_name.as_str()).collect::<Vec<_>>(), ["C", "B"]);
         // A display renamed in full is followed, not held.
         let renamed =
@@ -609,5 +627,28 @@ mod tests {
         let managed = [fresh[0].id.clone(), fresh[1].id.clone()];
         let left: Vec<&str> = left_hdr(&managed, &fresh).map(|d| d.friendly_name.as_str()).collect();
         assert_eq!(left, ["A"], "C was never managed, B is still HDR");
+        // A and its clone D were both HDR, and A is managed. D leaving HDR takes the ramp with it.
+        let clone = Display { id: DisplayId(r"\\?\DISPLAY#D".to_owned()), ..display("B", false) };
+        let fresh = [display("B", true), clone];
+        let left: Vec<&str> = left_hdr(&managed, &fresh).map(|d| d.friendly_name.as_str()).collect();
+        assert_eq!(left, ["B"]);
+    }
+
+    #[test]
+    fn a_display_that_cannot_be_read_is_kept_by_one_refresh_and_not_for_good() {
+        // A was read by its identity before, and the monitor at its GDI name cannot be read now:
+        // swapped for one whose name lookup never works, say.
+        let known = [display("A", true), display("B", true)];
+        let read = [known[1].clone()];
+        let fresh = carry_over(&known, &read, &[]);
+        assert_eq!(fresh, known);
+        let carried = unconfirmed(&fresh, &read);
+        assert_eq!(carried, [known[0].id.clone()]);
+        // Not read by the next refresh either, it is let go.
+        let fresh = carry_over(&fresh, &read, &carried);
+        assert_eq!(fresh, read, "the scan after lists the monitor there by its GDI name");
+        assert_eq!(unconfirmed(&fresh, &read), Vec::<DisplayId>::new());
+        // One read again is as read, wherever the last refresh had it.
+        assert_eq!(carry_over(&known, &known, &carried), known);
     }
 }

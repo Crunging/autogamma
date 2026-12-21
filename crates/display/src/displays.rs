@@ -190,7 +190,7 @@ fn describe(
             }
             Err(error) => {
                 debug!(code = error.0, %gdi_name, "target name unavailable");
-                if known.iter().any(|display| display.gdi_name == gdi_name && display.id.0 != gdi_name) {
+                if identity_read(known, &gdi_name) {
                     return None;
                 }
                 (String::new(), String::new())
@@ -214,6 +214,12 @@ fn describe(
         id,
         gdi_name,
     })
+}
+
+/// Whether `known` has a monitor at `gdi_name` that was read by its own identity, not by its GDI
+/// name: one whose identity cannot be read now is left out, not taken for another display.
+fn identity_read(known: &[Display], gdi_name: &str) -> bool {
+    known.iter().any(|display| display.gdi_name == gdi_name && display.id.0 != gdi_name)
 }
 
 /// The SDR white level `known` has for display `id`, for when it cannot be read now:
@@ -473,6 +479,16 @@ mod tests {
     fn unmatched_displays_never_match_a_null_monitor() {
         let displays = [display("A", 0)];
         assert!(display_for_monitor(&displays, 0).is_none());
+    }
+
+    #[test]
+    fn a_monitor_whose_identity_cannot_be_read_goes_by_its_gdi_name_unless_it_was_read_before() {
+        let read = Display { gdi_name: r"\\.\DISPLAY1".to_owned(), ..display("A", 0x10) };
+        assert!(identity_read(std::slice::from_ref(&read), r"\\.\DISPLAY1"));
+        assert!(!identity_read(std::slice::from_ref(&read), r"\\.\DISPLAY2"));
+        assert!(!identity_read(&[], r"\\.\DISPLAY1"), "at startup");
+        let by_name = Display { id: DisplayId(read.gdi_name.clone()), ..read };
+        assert!(!identity_read(&[by_name], r"\\.\DISPLAY1"));
     }
 
     #[test]
