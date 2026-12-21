@@ -612,7 +612,9 @@ impl App {
         if let Some(file) = &mut self.config_file {
             match file.save(&config) {
                 Ok(()) => (self.config_error, self.save_error) = (None, None),
-                Err(e @ ConfigError::Write { .. }) => {
+                // Also a file another program held for a moment, as the save read it first: that says
+                // nothing about whether it loads, and nothing would read it again unless it changed.
+                Err(e) if matches!(e, ConfigError::Write { .. }) || e.unread() => {
                     tracing::error!("{e}");
                     self.balloon("Could not save settings", &e.to_string(), true);
                     self.save_error = Some(e);
@@ -1007,7 +1009,7 @@ mod tests {
 
     use super::*;
     use crate::config::Gamma;
-    use crate::scratch::Scratch;
+    use crate::scratch::{Scratch, hold};
 
     /// The tray as its handlers see it, with its settings in `config_file` if any, and no window,
     /// displays, timers or service: nothing it does reaches the notification area or a display.
@@ -1059,6 +1061,27 @@ mod tests {
         app.reload_config_if_changed();
         assert!(!says_unsaved(&app), "{:?}", app.status_lines());
         assert_eq!(app.config, Config { gamma: Gamma::G24, ..Config::default() });
+    }
+
+    #[test]
+    fn a_choice_saved_while_another_program_holds_the_file_is_only_not_saved() {
+        let dir = Scratch::new("tray-save-held");
+        let path = dir.0.join("config.toml");
+        fs::write(&path, "gamma = \"2.4\"\n").unwrap();
+        let mut app = app(Some(ConfigFile::at(path.clone())));
+        app.reload_config_if_changed();
+        // An antivirus scan or a backup, over when the heartbeat next looks.
+        let held = hold(&path);
+        app.update_config(|c| c.paused = true);
+        drop(held);
+        app.reload_config_if_changed();
+        // The file loads, and nothing would read it again to say so.
+        assert!(app.config_error.is_none(), "{:?}", app.config_error);
+        assert!(says_unsaved(&app), "{:?}", app.status_lines());
+
+        app.update_config(|c| c.gamma = Gamma::G22);
+        assert!(!says_unsaved(&app), "{:?}", app.status_lines());
+        assert_eq!(ConfigFile::at(path).load().unwrap(), Config { paused: true, ..Config::default() });
     }
 
     #[test]

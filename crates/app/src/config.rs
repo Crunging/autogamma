@@ -149,7 +149,7 @@ impl ConfigError {
     /// Whether the file could not be read at all, which may last only a moment: another program
     /// (antivirus, a backup, an editor) held it open. A file that was read but is not UTF-8 holds a
     /// mistake, as one that does not parse does.
-    fn unread(&self) -> bool {
+    pub(crate) fn unread(&self) -> bool {
         matches!(self, Self::Read { source, .. } if source.kind() != io::ErrorKind::InvalidData)
     }
 }
@@ -314,7 +314,7 @@ mod tests {
     use autogamma_core::policy::Correction;
 
     use super::*;
-    use crate::scratch::Scratch;
+    use crate::scratch::{Scratch, hold};
 
     fn display(id: &str, source: u8, hdr: bool) -> Display {
         Display {
@@ -424,13 +424,6 @@ mod tests {
         assert!(toml::from_str::<Config>("gamma = \"2.3\"").is_err());
         let error = toml::from_str::<Config>("[policy]\nbrowser_hrd = \"on\"\n").unwrap_err();
         assert!(error.message().contains("unknown field `browser_hrd`"), "{error}");
-    }
-
-    /// Opens `path` the way a program that shares it with nobody does (antivirus, a backup), so
-    /// reading it fails until the returned handle is dropped. Its timestamp still reads.
-    fn hold(path: &Path) -> fs::File {
-        use std::os::windows::fs::OpenOptionsExt as _;
-        fs::OpenOptions::new().read(true).share_mode(0).open(path).unwrap()
     }
 
     /// The user's settings: nothing like the defaults.
