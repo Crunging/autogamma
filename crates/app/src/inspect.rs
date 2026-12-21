@@ -198,7 +198,7 @@ impl Report {
             Some(mode) => mode.to_string(),
             None => format!("{} (guessed from the format)", sc.tentative_mode()),
         };
-        let history = match sc.history {
+        let history = match sc.history() {
             History::Complete => "created while watched",
             History::PreSession => "pre-session",
         };

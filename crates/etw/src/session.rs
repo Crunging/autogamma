@@ -111,16 +111,19 @@ impl Session {
         EtwError::check("EnableTraceEx2(enable)", status)
     }
 
-    /// Asks an enabled provider to log its current state (e.g. DXGI `SwapChain` `DC_Start` rundown).
-    pub fn capture_state(&self, provider: u128, level: u8, keywords: u64) -> Result<(), EtwError> {
-        let guid = GUID::from_u128(provider);
+    /// Asks an enabled provider to log its current state (e.g. DXGI `SwapChain` `DC_Start` rundown), if its
+    /// subscription has rundown keywords.
+    pub fn capture_state(&self, provider: Provider) -> Result<(), EtwError> {
+        let s = provider.subscription();
+        let Some(keywords) = s.rundown_keywords else { return Ok(()) };
+        let guid = GUID::from_u128(provider.guid());
         // SAFETY: `guid` outlives this synchronous call; no parameters are passed.
         let status = unsafe {
             EnableTraceEx2(
                 self.handle,
                 &raw const guid,
                 EVENT_CONTROL_CODE_CAPTURE_STATE.0,
-                level,
+                s.level,
                 keywords,
                 0,
                 0,

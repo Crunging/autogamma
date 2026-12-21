@@ -56,7 +56,7 @@ enum Command {
     ReplayFixture {
         /// The capture file.
         capture: PathBuf,
-        /// The browser window, as `inspect` prints it (`0x3309f4`).
+        /// The browser window, as `inspect` prints it (`0x1a2b3c`).
         #[arg(long, value_parser = parse_hwnd)]
         window: u64,
         /// The browser's GPU process, from the `sc=<pid>:...` lines `inspect` prints.

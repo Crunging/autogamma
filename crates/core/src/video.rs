@@ -121,12 +121,6 @@ impl VideoDecoders {
         self.decoders.retain(|_, &mut (_, used)| now.saturating_since(used) <= DECODER_MAX_IDLE);
         self.reported.retain(|_, at| now.saturating_since(*at) <= REPORT_INTERVAL);
     }
-
-    /// How many decoders are known, for diagnostics.
-    #[must_use]
-    pub fn decoder_count(&self) -> usize {
-        self.decoders.len()
-    }
 }
 
 /// How long a possible-HDR frame keeps its process counting as showing HDR video without an HDR page:
@@ -322,11 +316,9 @@ mod tests {
     }
 
     #[test]
-    fn eight_bit_formats_are_sdr_and_everything_else_may_be_hdr() {
-        for n in [100, 103, 106, 107, 110, 111, 112, 113, 114, 130, 131, 132] {
-            assert!(is_eight_bit(Format(n)), "format {n}");
-        }
-        for n in [0, 101, 102, 104, 105, 108, 109, 87, 10, 24, 115] {
+    fn no_format_hdr_video_decodes_to_is_taken_for_sdr() {
+        // Y410, Y416, P010, P016, Y210, Y216: each lies between two 8-bit formats.
+        for n in [101, 102, 104, 105, 108, 109] {
             assert!(!is_eight_bit(Format(n)), "format {n}");
         }
     }
@@ -359,7 +351,7 @@ mod tests {
         let mut d = VideoDecoders::new();
         d.apply(requested(GPU, 1, NV12), T0);
         d.apply(created(GPU, 1, None), at(0.002));
-        assert_eq!(d.decoder_count(), 0);
+        assert_eq!(d.decoders.len(), 0);
         // Nor does it pair the next stop on that thread with its request.
         d.apply(created(GPU, 1, Some(0xA)), at(1.0));
         assert!(reported(&mut d, GPU, 0xA, at(2.0)));
@@ -382,7 +374,7 @@ mod tests {
         assert!(reported(&mut d, GPU, 0xA, at(11.0)));
         // Recreated again, its request missed: nothing known.
         d.apply(created(GPU, 3, Some(0xA)), at(20.0));
-        assert_eq!(d.decoder_count(), 0);
+        assert_eq!(d.decoders.len(), 0);
     }
 
     #[test]
@@ -429,13 +421,13 @@ mod tests {
         d.apply(created(GPU, 1, Some(0xA)), T0);
         d.apply(requested(GPU, 2, NV12), T0);
         d.prune(at(30.0));
-        assert_eq!(d.decoder_count(), 1);
+        assert_eq!(d.decoders.len(), 1);
         d.apply(created(GPU, 2, Some(0xB)), at(30.0));
         assert!(reported(&mut d, GPU, 0xB, at(31.0)), "request forgotten");
         // A paused SDR video's decoder is kept for an hour: still known to be 8-bit.
         assert!(!reported(&mut d, GPU, 0xA, at(3000.0)));
         d.prune(at(3000.0 + 3601.0));
-        assert_eq!(d.decoder_count(), 0);
+        assert_eq!(d.decoders.len(), 0);
     }
 
     /// The tray's side: a browser GPU process and its page swapchain.

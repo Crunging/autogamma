@@ -37,11 +37,6 @@ pub struct Stabilizer<K> {
 }
 
 impl<K: Copy + Eq> Stabilizer<K> {
-    #[must_use]
-    pub const fn new() -> Self {
-        Self { stable: None, pending: None }
-    }
-
     /// The current stable owner and mode.
     #[must_use]
     pub const fn stable(&self) -> Option<(K, PresentationMode)> {
@@ -129,7 +124,7 @@ mod tests {
     }
 
     fn new() -> Stabilizer<u32> {
-        Stabilizer::new()
+        Stabilizer::default()
     }
 
     #[test]

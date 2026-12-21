@@ -149,7 +149,7 @@ impl Writer<'_> {
         existing.sort_by_key(|s| (s.first_seen, s.key));
         for s in existing {
             let (t, id) = (self.ms(s.first_seen), self.ids.swapchain(s.key));
-            let history = match s.history {
+            let history = match s.history() {
                 History::Complete => "complete",
                 History::PreSession => "pre-session",
             };

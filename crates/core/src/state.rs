@@ -39,7 +39,6 @@ pub struct SwapChain {
     /// The earliest time its start, a rundown or a present shows it existed. Not a color space: one can
     /// be set inside `CreateSwapChain`, before the start event is logged (see [`Self::predates`]).
     pub existed_at: Option<MonoTime>,
-    pub history: History,
     pub first_seen: MonoTime,
     pub last_present: Option<MonoTime>,
     pub presents: u64,
@@ -54,16 +53,21 @@ impl SwapChain {
             color_space_at: None,
             started: None,
             existed_at: None,
-            history: History::PreSession,
             first_seen: t,
             last_present: None,
             presents: 0,
         }
     }
 
+    /// Whether its whole life was observed: its start was seen.
+    #[must_use]
+    pub const fn history(&self) -> History {
+        if self.started.is_some() { History::Complete } else { History::PreSession }
+    }
+
     /// Whether only a `SetColorSpace1` or a present made it, so far: no start or rundown described it.
     fn is_placeholder(&self) -> bool {
-        self.desc.format == Format::UNKNOWN && self.history == History::PreSession
+        self.desc.format == Format::UNKNOWN && self.started.is_none()
     }
 
     /// Whether this holds evidence of a swapchain gone before one created at `t`, so a start at `t`
@@ -89,7 +93,7 @@ impl SwapChain {
     /// The mode DXGI is certain of, or `None` when the color space may have been set before we watched.
     #[must_use]
     pub fn definitive_mode(&self) -> Option<PresentationMode> {
-        let mode = match (self.color_space, self.history) {
+        let mode = match (self.color_space, self.history()) {
             (Some(cs), _) => cs.mode().refine(self.desc.format),
             (None, History::PreSession) => return None,
             // Never called SetColorSpace1: DXGI's default is G10 for FP16 swapchains, G22 otherwise.
@@ -132,12 +136,11 @@ impl SwapChain {
                 color_space_at,
                 started: Some(t),
                 existed_at: Some(t),
-                history: History::Complete,
                 ..Self::placeholder(self.key, t)
             };
             return Effect::Changed;
         }
-        let before = (self.desc, self.history, self.own_color_space());
+        let before = (self.desc, self.started.is_some(), self.own_color_space());
         self.existed(t);
         if rundown {
             self.desc = desc;
@@ -148,10 +151,9 @@ impl SwapChain {
             if self.is_placeholder() {
                 self.desc = desc;
             }
-            self.history = History::Complete;
             self.started = Some(t);
         }
-        Effect::changed_if((self.desc, self.history, self.own_color_space()) != before)
+        Effect::changed_if((self.desc, self.started.is_some(), self.own_color_space()) != before)
     }
 
     /// Whether an event stamped `t` is of the swapchain that was at this address before the one held,
@@ -211,7 +213,7 @@ impl SwapChain {
 impl fmt::Display for SwapChain {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "sc={} fmt={}", self.key, self.desc.format)?;
-        match (self.color_space, self.history) {
+        match (self.color_space, self.history()) {
             (Some(cs), _) => write!(f, " cs={cs}")?,
             (None, History::Complete) => f.write_str(" cs=<default>")?,
             (None, History::PreSession) => f.write_str(" cs=<pre-session>")?,
@@ -588,7 +590,7 @@ mod tests {
             .iter()
             .map(|order| {
                 let (mut service, mut client, mut compactor) =
-                    (PresentationState::new(), PresentationState::new(), Compactor::new());
+                    (PresentationState::new(), PresentationState::new(), Compactor::default());
                 for &i in order {
                     let stamped = Stamped::new(events[i].0, events[i].1);
                     if compactor.admit(&stamped, service.apply(&stamped)) {
@@ -800,10 +802,10 @@ mod tests {
     fn placeholder_from_early_color_space_is_upgraded_by_real_start() {
         let mut s = PresentationState::new();
         apply(&mut s, T0, Observation::ColorSpaceSet { key: KEY, color_space: ColorSpace(1) });
-        assert_eq!(s.swapchain(KEY).unwrap().history, History::PreSession);
+        assert_eq!(s.swapchain(KEY).unwrap().history(), History::PreSession);
         assert_eq!(apply(&mut s, T0, created(Format::B8G8R8A8_UNORM, false)), Effect::Changed);
         let sc = s.swapchain(KEY).unwrap();
-        assert_eq!(sc.history, History::Complete);
+        assert_eq!(sc.history(), History::Complete);
         assert_eq!(sc.color_space, Some(ColorSpace(1)));
         assert_eq!(sc.definitive_mode(), Some(PresentationMode::AutoHdr));
     }
@@ -815,7 +817,7 @@ mod tests {
         let start = T0 + Duration::from_millis(1);
         assert_eq!(apply(&mut s, start, created(Format::B8G8R8A8_UNORM, false)), Effect::Changed);
         let sc = s.swapchain(KEY).unwrap();
-        assert_eq!((sc.history, sc.color_space), (History::Complete, Some(ColorSpace(1))));
+        assert_eq!((sc.history(), sc.color_space), (History::Complete, Some(ColorSpace(1))));
         assert_eq!(sc.first_seen, T0);
     }
 
@@ -829,7 +831,7 @@ mod tests {
         assert_eq!(apply(&mut s, at(5), created(Format::B8G8R8A8_UNORM, false)), Effect::Changed);
         let sc = s.swapchain(KEY).unwrap();
         assert_eq!(sc.desc.format, Format::B8G8R8A8_UNORM);
-        assert_eq!((sc.color_space, sc.history, sc.first_seen), (None, History::Complete, at(5)));
+        assert_eq!((sc.color_space, sc.history(), sc.first_seen), (None, History::Complete, at(5)));
         assert_eq!((sc.last_present, sc.presents), (None, 0));
         assert_eq!(sc.definitive_mode(), Some(PresentationMode::Sdr));
 
@@ -867,7 +869,7 @@ mod tests {
         assert_eq!(apply(&mut s, at(1), created(Format::R10G10B10A2_UNORM, false)), Effect::Changed);
         let sc = s.swapchain(KEY).unwrap();
         assert_eq!((sc.color_space, sc.last_present, sc.presents), (Some(ColorSpace(12)), Some(at(2)), 1));
-        assert_eq!(sc.history, History::Complete);
+        assert_eq!(sc.history(), History::Complete);
     }
 
     #[test]
@@ -878,7 +880,7 @@ mod tests {
         let Observation::SwapChainCreated { desc, .. } = start.1 else { unreachable!() };
         let rundown = (ms(5), Observation::SwapChainCreated { key: KEY, desc, rundown: true });
         assert_eq!(modes_in_every_order(&[start, rundown]), [Some(PresentationMode::AutoHdr); 2]);
-        let history = |s: &PresentationState| s.swapchain(KEY).unwrap().history;
+        let history = |s: &PresentationState| s.swapchain(KEY).unwrap().history();
         assert_eq!(in_every_order(&[start, rundown], history), [History::Complete; 2]);
 
         // A Windows whose start event does not say Auto HDR is attached: the color space set inside
@@ -935,7 +937,7 @@ mod tests {
         let presented = (ms(70), Observation::Presented { key: KEY });
         let seen = in_every_order(&[first, second, rundown, presented], |s| {
             let sc = s.swapchain(KEY).unwrap();
-            (sc.definitive_mode(), sc.history, sc.started)
+            (sc.definitive_mode(), sc.history(), sc.started)
         });
         assert_eq!(seen, [(Some(PresentationMode::ScRgb), History::Complete, Some(ms(60))); 24]);
     }
@@ -1013,7 +1015,7 @@ mod tests {
         assert_eq!(apply(&mut s, at(5), created(Format::R10G10B10A2_UNORM, true)), Effect::Refreshed);
         let sc = s.swapchain(KEY).unwrap();
         assert_eq!(
-            (sc.color_space, sc.history, sc.first_seen),
+            (sc.color_space, sc.history(), sc.first_seen),
             (Some(ColorSpace(12)), History::Complete, T0)
         );
         assert_eq!(sc.last_present, Some(at(1)));
@@ -1024,7 +1026,7 @@ mod tests {
         let mut s = PresentationState::new();
         apply(&mut s, T0, created(Format::R10G10B10A2_UNORM, false));
         assert_eq!(apply(&mut s, T0, created(Format::R10G10B10A2_UNORM, true)), Effect::Refreshed);
-        assert_eq!(s.swapchain(KEY).unwrap().history, History::Complete);
+        assert_eq!(s.swapchain(KEY).unwrap().history(), History::Complete);
     }
 
     #[test]

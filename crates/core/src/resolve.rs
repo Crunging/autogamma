@@ -2,13 +2,14 @@
 //!
 //! Evidence, strongest first:
 //!
-//! 1. **DXGI, definitive**: a swapchain bound to the window (else an unbound one of its process or a
-//!    child GPU process, told apart from the app's other windows by size) whose color space we know:
+//! 1. **DXGI** ([`Source::Dxgi`]): a swapchain bound to the window (else an unbound one of its process or
+//!    a child GPU process, told apart from the app's other windows by size) whose color space we know:
 //!    `SetColorSpace1` seen, or created while watching (DXGI default). Native HDR outranks a
 //!    compositor's HDR output, so a playing HDR video beats its wide-gamut page.
-//! 2. **DWM**: the format and color space DWM composes for the window's last flip surface. Covers
-//!    swapchains created before we started; cannot see browsers' composition swapchains.
-//! 3. **DXGI, tentative**: format of a pre-session swapchain (FP16 = scRGB, 8-bit = SDR).
+//! 2. **DWM** ([`Source::Dwm`]): the format and color space DWM composes for the window's last flip
+//!    surface. Covers swapchains created before we started; cannot see browsers' composition swapchains.
+//! 3. **DXGI format** ([`Source::DxgiFormat`]): the format alone of a swapchain whose color space may
+//!    have been set before we started (FP16 = scRGB, 8-bit = SDR).
 //! 4. **The process's other windows**: their swapchains, when nothing above knows this window.
 //!
 //! HDR presented by a child process of the window's owner is a browser compositor's output encoding,
@@ -73,7 +74,7 @@ pub enum Source {
     None,
     Dxgi,
     Dwm,
-    DxgiRundownFormat,
+    DxgiFormat,
 }
 
 /// How DXGI candidates were tied to the target.
@@ -134,9 +135,9 @@ pub fn resolve(
     // UWP games present into a frame window owned by an unrelated process, so they stay native.
     let compositor = |s: &SwapChain| s.key.pid != target.pid && children().contains(&s.key.pid);
 
-    // 1) Candidates: bound to the window tree, else the process's unbound swapchains, else a child's
-    //    composition swapchains. A swapchain bound to another of the process's windows describes that
-    //    window (an app with windows on two displays), so it only counts as a last resort, below.
+    // Candidates: bound to the window tree, else the process's unbound swapchains, else a child's
+    // composition swapchains. A swapchain bound to another of the process's windows describes that
+    // window (an app with windows on two displays), so it only counts as a last resort, below.
     let client = desktop.client_size(target.window);
     let mut matched_by = MatchedBy::Window;
     let mut candidates: Vec<&SwapChain> =
@@ -172,9 +173,9 @@ pub fn resolve(
     let window_area = client.map(|(w, h)| u64::from(w) * u64::from(h));
     let dxgi = pick_dxgi(candidates, matched_by, window_area, &compositor, video, now);
 
-    // 4) DWM: the surface last consumed for a window in the tree. Not age-limited (DWM is quiet while a
-    //    game is independently flipped). DWM sees the upgraded FP16 buffer under Auto HDR, so the app's
-    //    own swapchain format tells Auto HDR from native scRGB.
+    // DWM: the surface last consumed for a window in the tree. Not age-limited (DWM is quiet while a
+    // game is independently flipped). DWM sees the upgraded FP16 buffer under Auto HDR, so the app's
+    // own swapchain format tells Auto HDR from native scRGB.
     let mut links: Vec<&DwmWindowLink> = state
         .window_links()
         .filter(|l| in_tree(l.hwnd) && l.owner.is_none_or(|p| desktop.owner_of(l.hwnd) == Some(p)))
@@ -195,12 +196,12 @@ pub fn resolve(
         })
     });
 
-    // 5) Combine in priority order and keep the runners-up for diagnostics.
+    // Combine in priority order and keep the runners-up for diagnostics.
     let mut ranked: Vec<Verdict> = [dxgi.definitive, dwm, dxgi.tentative].into_iter().flatten().collect();
     if ranked.is_empty() {
         // Nothing at all about this window (a dialog without a swapchain of its own): take after the
-        // process's other windows. Not after the window's own swapchains: those step 1 found in the
-        // tree were too small to speak for the window (a small video), and still are.
+        // process's other windows. Not after the window's own swapchains: those found in the tree were
+        // too small to speak for the window (a small video), and still are.
         let elsewhere = state
             .swapchains()
             .filter(|s| s.key.pid == target.pid && s.desc.hwnd.is_some_and(|hwnd| !in_tree(hwnd)))
@@ -214,7 +215,7 @@ pub fn resolve(
     let mut chosen = ranked.remove(0);
     chosen.others = ranked
         .iter()
-        .filter(|v| v.source != Source::DxgiRundownFormat && v.mode != PresentationMode::Unknown)
+        .filter(|v| v.source != Source::DxgiFormat && v.mode != PresentationMode::Unknown)
         .map(|v| (v.source, v.mode))
         .collect();
     chosen
@@ -239,17 +240,16 @@ fn pick_dxgi(
     video: &VideoActivity,
     now: MonoTime,
 ) -> DxgiPick {
-    // 2) Videos under a quarter of the window cannot outvote the page, nor auxiliary
-    //    swapchains the main surface. Unknown sizes (placeholders) stay. Chromium drops its page
-    //    swapchain while a video is on top of the page, so a video is measured against the window
-    //    rather than the largest candidate.
+    // Videos under a quarter of the window cannot outvote the page, nor auxiliary swapchains the main
+    // surface. Unknown sizes (placeholders) stay. Chromium drops its page swapchain while a video is on
+    // top of the page, so a video is measured against the window rather than the largest candidate.
     let max_area = |candidates: &[&SwapChain]| candidates.iter().map(|s| s.area()).max().unwrap_or(0);
     let page_area = window_area.filter(|&a| a > 0).unwrap_or_else(|| max_area(&candidates));
     candidates.retain(|s| !s.desc.is_video() || s.area() == 0 || s.area() * VIDEO_AREA_DIVISOR >= page_area);
     let main_area = max_area(&candidates);
     candidates.retain(|s| s.desc.is_video() || s.area() == 0 || s.area() * AUX_AREA_DIVISOR >= main_area);
 
-    // 3) Prefer what is on screen now: presenting, or a video that is paused rather than gone.
+    // Prefer what is on screen now: presenting, or a video that is paused rather than gone.
     let presenting = candidates.iter().any(|s| s.presenting_at(now));
     let pool: Vec<&SwapChain> = if presenting {
         candidates.into_iter().filter(|s| s.desc.is_video() || s.presenting_at(now)).collect()
@@ -295,7 +295,7 @@ fn pick_dxgi(
         pool.iter()
             .map(|s| (*s, effective(s, s.tentative_mode())))
             .max_by_key(rank)
-            .map(|best| verdict(best, Source::DxgiRundownFormat))
+            .map(|best| verdict(best, Source::DxgiFormat))
     } else {
         None
     };
@@ -324,7 +324,7 @@ impl fmt::Display for Source {
             Self::None => "none",
             Self::Dxgi => "DXGI",
             Self::Dwm => "DWM",
-            Self::DxgiRundownFormat => "DXGI format",
+            Self::DxgiFormat => "DXGI format",
         })
     }
 }
@@ -336,12 +336,12 @@ impl fmt::Display for Verdict {
             Evidence::Dxgi { matched_by, presenting, candidates, swapchain } => {
                 let activity = if *presenting { "presenting" } else { "idle" };
                 write!(f, "dxgi[{matched_by}, {activity}, {candidates} sc] ")?;
-                match (self.source, swapchain.color_space, swapchain.history) {
-                    (Source::DxgiRundownFormat, ..) => {
+                match (self.source, swapchain.color_space) {
+                    (Source::DxgiFormat, _) => {
                         f.write_str("format only (color space set before we started)")?;
                     }
-                    (_, Some(cs), _) => write!(f, "SetColorSpace1={cs}")?,
-                    (_, None, _) => f.write_str("default color space")?,
+                    (_, Some(cs)) => write!(f, "SetColorSpace1={cs}")?,
+                    (_, None) => f.write_str("default color space")?,
                 }
                 write!(f, "; {swapchain}")?;
             }
@@ -577,7 +577,7 @@ mod tests {
         let mut w = World::new();
         w.create(100, 0xA, R10G10B10A2, true, 0, T0);
         let v = w.resolve(1, 100, T0);
-        assert_eq!((v.mode, v.source), (Unknown, Source::DxgiRundownFormat));
+        assert_eq!((v.mode, v.source), (Unknown, Source::DxgiFormat));
     }
 
     #[test]
@@ -585,7 +585,7 @@ mod tests {
         let mut w = World::new();
         w.create(100, 0xA, B8G8R8A8, true, 0, T0);
         let v = w.resolve(1, 100, T0);
-        assert_eq!((v.mode, v.source), (Sdr, Source::DxgiRundownFormat));
+        assert_eq!((v.mode, v.source), (Sdr, Source::DxgiFormat));
     }
 
     #[test]

@@ -38,11 +38,6 @@ impl<D> Default for Arbiter<D> {
 }
 
 impl<D: Eq + Hash + Clone> Arbiter<D> {
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     /// Updates ownership. `shown_on(owner)` must return the display a window is currently shown on, or
     /// `None` if it is gone, minimized, hidden or cloaked.
     pub fn update(&mut self, focus: Focus<D>, mut shown_on: impl FnMut(&Owner) -> Option<D>) {
@@ -69,7 +64,7 @@ mod tests {
 
     #[test]
     fn other_display_keeps_its_owner_while_shown() {
-        let mut a = Arbiter::new();
+        let mut a = Arbiter::default();
         let mut where_ = HashMap::from([(GAME.window, 'L'), (CHAT.window, 'R')]);
         a.update(Focus::Window { owner: GAME, display: 'L' }, |o| where_.get(&o.window).copied());
         a.update(Focus::Window { owner: CHAT, display: 'R' }, |o| where_.get(&o.window).copied());
@@ -83,7 +78,7 @@ mod tests {
 
     #[test]
     fn transient_focus_keeps_owners() {
-        let mut a = Arbiter::new();
+        let mut a = Arbiter::default();
         a.update(Focus::Window { owner: GAME, display: 'L' }, |_| Some('L'));
         a.update(Focus::Transient, |_| Some('L'));
         assert_eq!(a.owner(&'L'), Some(GAME));
@@ -91,7 +86,7 @@ mod tests {
 
     #[test]
     fn window_moving_displays_moves_ownership() {
-        let mut a = Arbiter::new();
+        let mut a = Arbiter::default();
         a.update(Focus::Window { owner: GAME, display: 'L' }, |_| Some('L'));
         a.update(Focus::Window { owner: GAME, display: 'R' }, |_| Some('R'));
         assert_eq!(a.owner(&'L'), None);

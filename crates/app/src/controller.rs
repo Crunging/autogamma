@@ -16,8 +16,11 @@ use autogamma_core::video::VideoActivity;
 use autogamma_core::{MonoTime, Pid, PresentationMode, PresentationState};
 
 /// Desktop facts the controller needs beyond what the resolver uses.
-pub trait Environment: Desktop {
+pub trait Environment {
     type Display: Clone + Eq + Hash + fmt::Debug;
+
+    /// What the resolver asks of the desktop.
+    fn desktop(&self) -> &impl Desktop;
 
     /// What has focus now, and on which display.
     fn focus(&self) -> Focus<Self::Display>;
@@ -94,7 +97,7 @@ struct Slot {
 
 impl Slot {
     fn new() -> Self {
-        Self { stabilizer: Stabilizer::new(), issued: None, wanting: None, early_due: None }
+        Self { stabilizer: Stabilizer::default(), issued: None, wanting: None, early_due: None }
     }
 
     /// What the correction should be on its way to ahead of the decision at `now`
@@ -148,8 +151,7 @@ impl Slot {
     /// every decision, there is no mode to keep; and Unknown for want of any swapchain counts as SDR, so a
     /// restarted service that reports none of the game's within the stabilizer's same-owner hold loses it.
     fn mode_for(&self, owner: Option<Owner>, verdict: &Verdict) -> PresentationMode {
-        let no_history =
-            verdict.mode == PresentationMode::Unknown && verdict.source == Source::DxgiRundownFormat;
+        let no_history = verdict.mode == PresentationMode::Unknown && verdict.source == Source::DxgiFormat;
         match self.stabilizer.stable() {
             Some((stable_owner, stable)) if no_history && owner == stable_owner && stable.is_native_hdr() => {
                 stable
@@ -195,7 +197,7 @@ impl<D: Clone + Eq + Hash + fmt::Debug> Controller<D> {
                 let slot = self.slots.entry(display.clone()).or_insert_with(Slot::new);
                 let owner = self.arbiter.owner(display);
                 let verdict = owner.map_or_else(Verdict::unknown, |o| {
-                    resolve(state, video, Target { window: o.window, pid: o.pid }, now, env)
+                    resolve(state, video, Target { window: o.window, pid: o.pid }, now, env.desktop())
                 });
                 let mode = slot.mode_for(owner, &verdict);
                 slot.stabilizer.update(owner, mode, now);
@@ -328,6 +330,10 @@ mod tests {
 
     impl Environment for FakeEnv {
         type Display = &'static str;
+
+        fn desktop(&self) -> &impl Desktop {
+            self
+        }
 
         fn focus(&self) -> Focus<&'static str> {
             if *self.transient.borrow() {
@@ -874,7 +880,7 @@ mod tests {
         let first = rig.tick(at(2.3)).remove(LEFT).unwrap();
         assert_eq!(
             (first.verdict.mode, first.verdict.source),
-            (PresentationMode::Unknown, Source::DxgiRundownFormat)
+            (PresentationMode::Unknown, Source::DxgiFormat)
         );
 
         assert_eq!(rig.run(Some(GAME), 2_300..62_300), NO_CHANGE);
@@ -959,7 +965,7 @@ mod tests {
         assert_eq!((verdict.mode, verdict.source), (PresentationMode::Sdr, Source::Dxgi));
         assert_eq!(rig.run(Some(GAME), 5_100..6_000), NO_CHANGE);
         rig.destroy(SwapChainKey { pid: GAME.pid, ptr: 0x998 }, at(6.0));
-        assert_eq!(rig.tick(at(6.0))[LEFT].verdict.source, Source::DxgiRundownFormat);
+        assert_eq!(rig.tick(at(6.0))[LEFT].verdict.source, Source::DxgiFormat);
         assert_eq!(rig.run(Some(GAME), 6_100..66_000), NO_CHANGE);
         assert_eq!(rig.ctl.issued(&LEFT), Some(Correction::Off));
     }
@@ -979,7 +985,7 @@ mod tests {
         };
         rig.state.apply(&Stamped::new(at(5.0), resized));
         let verdict = rig.tick(at(5.0)).remove(LEFT).unwrap().verdict;
-        assert_eq!((verdict.mode, verdict.source), (PresentationMode::Sdr, Source::DxgiRundownFormat));
+        assert_eq!((verdict.mode, verdict.source), (PresentationMode::Sdr, Source::DxgiFormat));
         assert_eq!(rig.run(Some(GAME), 5_100..8_000), [(7_000, LEFT, Correction::On)]);
     }
 
@@ -995,7 +1001,7 @@ mod tests {
         rig.another_game_swapchain(0x999, Some(ColorSpace::RGB_FULL_G2084_NONE_P2020), at(7.5));
         assert_eq!(rig.run(Some(GAME), 7_500..8_100), [(8_000, LEFT, Correction::Off)]);
         rig.destroy(SwapChainKey { pid: GAME.pid, ptr: 0x999 }, at(8.1));
-        assert_eq!(rig.tick(at(8.1))[LEFT].verdict.source, Source::DxgiRundownFormat);
+        assert_eq!(rig.tick(at(8.1))[LEFT].verdict.source, Source::DxgiFormat);
         assert_eq!(rig.run(Some(GAME), 8_200..68_200), NO_CHANGE);
     }
 
@@ -1053,7 +1059,7 @@ mod tests {
         // The chat window takes the display while the service restarts.
         rig.env.focus(CHAT, LEFT);
         rig.reconnect_to_restarted_service(at(2.3));
-        assert_eq!(rig.tick(at(2.3))[LEFT].verdict.source, Source::DxgiRundownFormat);
+        assert_eq!(rig.tick(at(2.3))[LEFT].verdict.source, Source::DxgiFormat);
         assert_eq!(rig.run(Some(CHAT), 2_400..4_000), [(2_600, LEFT, Correction::On)]);
     }
 

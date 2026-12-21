@@ -9,9 +9,7 @@
 //! information that can stand alone goes in a new variant at the end of [`ServerMessage`], so recordings
 //! of older streams (`inspect --record`) still decode, and [`PROTOCOL_VERSION`] goes up, so an older
 //! client meeting a newer service stops at the greeting instead of failing on the first message it has
-//! no variant for. What belongs in a type already there cannot: protocol 3 removed fields, protocol 4
-//! added some to a swapchain's start, to a resize and to the state kept for a swapchain, and protocol 5
-//! one more to that state, so recordings made with an earlier protocol do not decode.
+//! no variant for. A change to a type already there breaks recordings made with an earlier protocol.
 
 use std::io::{self, Read, Write};
 
@@ -22,7 +20,7 @@ use crate::video::VideoDecoded;
 use crate::{PresentationState, Stamped};
 
 /// Bumped on any incompatible change to [`ServerMessage`] or the types inside it.
-pub const PROTOCOL_VERSION: u16 = 5;
+pub const PROTOCOL_VERSION: u16 = 6;
 
 /// Snapshots are the largest messages; a few thousand objects is a few hundred KiB.
 const MAX_FRAME_LEN: usize = 16 << 20;
@@ -123,8 +121,7 @@ mod tests {
         assert_eq!(tag(&ServerMessage::Health), 3);
         let video = VideoDecoded { time: MonoTime::from_ticks(7), pid: Pid(8176) };
         assert_eq!(tag(&ServerMessage::Video(video)), 4);
-        // A protocol 4 frame, as `inspect --record` saves them, and protocol 5 left video reports alone:
-        // process 8176 decoded a frame that may be HDR at tick 7.
+        // A frame as `inspect --record` saves it: process 8176 decoded a frame that may be HDR at tick 7.
         let recorded = [4u8, 7, 0xF0, 0x3F];
         assert_eq!(postcard::from_bytes::<ServerMessage>(&recorded).unwrap(), ServerMessage::Video(video));
     }
