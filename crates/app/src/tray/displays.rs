@@ -11,6 +11,7 @@ use super::{App, TIMER_DEADLINE, TIMER_DISPLAYS, TIMER_FADE, TIMER_WATCH, outage
 use crate::controller::Assessment;
 use crate::corrector::FADE_STEP;
 use crate::live::LiveEnvironment;
+use crate::logging::news;
 
 impl App {
     pub(super) fn evaluate(&mut self) {
@@ -418,13 +419,6 @@ fn white_levels_apart(known: &[Display], fresh: &[Display]) -> bool {
             .iter()
             .zip(fresh)
             .all(|(a, b)| Display { sdr_white_nits: b.sdr_white_nits, ..a.clone() } == *b)
-}
-
-/// Whether `now` is news after `last`, which it replaces: a display read's first failure, a different
-/// one, and the first success after them are, not every heartbeat in between. Every read fails while
-/// the session is disconnected (remote desktop, another user switched to).
-fn news<T: PartialEq>(last: &mut T, now: T) -> bool {
-    std::mem::replace(last, now) != *last
 }
 
 /// The managed displays that `fresh` shows out of HDR.

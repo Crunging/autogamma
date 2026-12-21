@@ -52,6 +52,12 @@ pub fn to_files(dir: &Path, prefix: &str) -> anyhow::Result<WorkerGuard> {
     Ok(guard)
 }
 
+/// Whether `now` is news after `last`, which it replaces: a failure's first occurrence, a different one,
+/// and the first success after them are, not every check in between.
+pub(crate) fn news<T: PartialEq>(last: &mut T, now: T) -> bool {
+    std::mem::replace(last, now) != *last
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
