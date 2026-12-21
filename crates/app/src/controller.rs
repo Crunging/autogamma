@@ -63,7 +63,7 @@ pub struct Assessment<D> {
     /// does not delay what shows.
     ///
     /// Another app coming to the front starts at once. Under the app the decision rests on, a
-    /// correction about to come on waits [`EARLY_ON_WAIT`], which rides out the moments of SDR an HDR app
+    /// correction about to come on waits `EARLY_ON_WAIT`, which rides out the moments of SDR an HDR app
     /// passes through.
     ///
     /// One about to come off under that app never starts ahead of its decision. A browser starting a
