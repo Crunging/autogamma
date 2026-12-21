@@ -204,8 +204,8 @@ impl App {
     pub(super) fn refresh_displays(&mut self, force: bool) {
         self.recount |= force;
         let read = active_displays();
-        if news(&mut self.displays_unreadable, read.is_err()) {
-            if let Err(e) = &read {
+        if news(&mut self.display_error, read.as_ref().err().map(ToString::to_string)) {
+            if let Some(e) = &self.display_error {
                 tracing::warn!("enumerating displays: {e}");
             } else {
                 tracing::info!("enumerating displays works again");
@@ -420,11 +420,11 @@ fn white_levels_apart(known: &[Display], fresh: &[Display]) -> bool {
             .all(|(a, b)| Display { sdr_white_nits: b.sdr_white_nits, ..a.clone() } == *b)
 }
 
-/// Whether a read of the displays that `failed` is news, given whether they were `unreadable`, which it
-/// updates: the first failure and the first success after failures are, not every heartbeat in between.
-/// Every read fails while the session is disconnected (remote desktop, another user switched to).
-fn news(unreadable: &mut bool, failed: bool) -> bool {
-    std::mem::replace(unreadable, failed) != failed
+/// Whether `now` is news after `last`, which it replaces: a display read's first failure, a different
+/// one, and the first success after them are, not every heartbeat in between. Every read fails while
+/// the session is disconnected (remote desktop, another user switched to).
+fn news<T: PartialEq>(last: &mut T, now: T) -> bool {
+    std::mem::replace(last, now) != *last
 }
 
 /// The managed displays that `fresh` shows out of HDR.
@@ -452,10 +452,10 @@ mod tests {
 
     #[test]
     fn displays_that_cannot_be_read_are_logged_when_that_starts_and_ends() {
-        let mut unreadable = false;
-        let failed = [false, true, true, true, false, false, true];
-        let logged: Vec<bool> = failed.into_iter().map(|failed| news(&mut unreadable, failed)).collect();
-        assert_eq!(logged, [false, true, false, false, true, false, true]);
+        let mut last = None;
+        let reads = [None, Some("a"), Some("a"), Some("b"), None, None, Some("a")];
+        let logged: Vec<bool> = reads.into_iter().map(|read| news(&mut last, read)).collect();
+        assert_eq!(logged, [false, true, false, true, true, false, true]);
     }
 
     #[test]

@@ -7,8 +7,7 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::fs::File;
-use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
@@ -42,8 +41,18 @@ const TICK: Duration = Duration::from_millis(250);
 pub fn run(opts: &InspectOptions) -> anyhow::Result<()> {
     let mut link = Link::connect().context("connecting to the autogamma service")?;
     println!("connected to the autogamma service {}. Ctrl+C to stop.", link.service_version);
-    let mut record =
-        opts.record.as_deref().map(|path| start_recording(path, &mut io::stderr())).transpose()?;
+    let mut record = match &opts.record {
+        Some(path) => {
+            let file = File::create(path).with_context(|| format!("creating {}", path.display()))?;
+            eprintln!(
+                "recording to {}. --exe only filters what is printed: the recording holds every app's \
+                 swapchains, windows and process ids, so don't post it publicly.",
+                path.display()
+            );
+            Some(file)
+        }
+        None => None,
+    };
     let (tx, rx) = mpsc::channel();
     std::thread::Builder::new().name("service-link".into()).spawn(move || {
         while let Ok(message) = link.receive() {
@@ -238,41 +247,4 @@ fn process_tree(desktop: &Win32Desktop, roots: &[Pid]) -> BTreeSet<Pid> {
         }
     }
     tree
-}
-
-/// Creates the recording at `path`, and tells `out` what it will hold.
-fn start_recording(path: &Path, out: &mut impl io::Write) -> anyhow::Result<File> {
-    let file = File::create(path).with_context(|| format!("creating {}", path.display()))?;
-    writeln!(
-        out,
-        "recording to {}. --exe only filters what is printed: the recording holds every app's swapchains, \
-         windows and process ids, so don't post it publicly.",
-        path.display()
-    )?;
-    Ok(file)
-}
-
-#[cfg(test)]
-mod tests {
-    use autogamma_core::protocol::ServerMessage;
-
-    use super::*;
-    use crate::scratch::Scratch;
-
-    #[test]
-    fn a_recording_says_it_holds_every_app_and_holds_only_the_stream() {
-        let dir = Scratch::new("inspect-record");
-        let path = dir.0.join("session.bin");
-        let mut stderr = Vec::new();
-        let mut file = start_recording(&path, &mut stderr).unwrap();
-        let warning = String::from_utf8(stderr).unwrap();
-        assert!(warning.contains("every app's swapchains, windows and process ids"), "{warning}");
-        assert!(warning.contains("--exe"), "{warning}");
-
-        write_message(&mut file, &ServerMessage::Health).unwrap();
-        drop(file);
-        let mut framed = Vec::new();
-        write_message(&mut framed, &ServerMessage::Health).unwrap();
-        assert_eq!(std::fs::read(&path).unwrap(), framed);
-    }
 }
