@@ -80,6 +80,21 @@ pub enum Observation {
     },
 }
 
+impl Observation {
+    /// The swapchain it is about, if it is about one.
+    #[must_use]
+    pub const fn swapchain(&self) -> Option<SwapChainKey> {
+        match *self {
+            Self::SwapChainCreated { key, .. }
+            | Self::SwapChainDestroyed { key }
+            | Self::ColorSpaceSet { key, .. }
+            | Self::BuffersResized { key, .. }
+            | Self::Presented { key } => Some(key),
+            _ => None,
+        }
+    }
+}
+
 /// An observation and the (event) time it happened.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct Stamped {

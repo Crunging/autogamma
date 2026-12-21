@@ -15,7 +15,9 @@ use autogamma_core::decode::{Decoded, Provider, RawEvent, VideoEvent, decode};
 use autogamma_core::protocol::ServerMessage;
 use autogamma_core::video::VideoDecoders;
 use autogamma_core::{MonoTime, Observation, PresentationState, Stamped};
-use autogamma_etw::{Consumer, EtwError, EventRecord, Session};
+use autogamma_etw::{Consumer, EtwError, EventRecord, Session, SessionStats};
+
+use crate::logging::news;
 
 /// Session name used by the service.
 pub const SERVICE_SESSION: &str = "autogamma";
@@ -176,12 +178,7 @@ impl Pump {
         if !consumer.wait_attached(Duration::from_secs(5)) {
             tracing::warn!("ETW consumer not attached after 5 s; requesting rundown anyway");
         }
-        for provider in Provider::ALL {
-            let sub = provider.subscription();
-            if let Some(keywords) = sub.rundown_keywords {
-                session.capture_state(provider.guid(), sub.level, keywords)?;
-            }
-        }
+        request_rundown(&session)?;
         tracing::info!(session = name, "ETW pump running");
 
         let stop = Arc::new((Mutex::new(false), Condvar::new()));
@@ -227,10 +224,23 @@ impl Drop for Pump {
     }
 }
 
-/// Wakes every [`HEALTH_INTERVAL`] to prune, log lost events and send health, and at once on a stop.
+/// Asks the providers that can for what already exists: the swapchains, as rundown events.
+fn request_rundown(session: &Session) -> Result<(), EtwError> {
+    for provider in Provider::ALL {
+        let sub = provider.subscription();
+        if let Some(keywords) = sub.rundown_keywords {
+            session.capture_state(provider.guid(), sub.level, keywords)?;
+        }
+    }
+    Ok(())
+}
+
+/// Wakes every [`HEALTH_INTERVAL`] to prune, ask for a rundown after lost events and send health, and at
+/// once on a stop.
 fn maintenance_loop(hub: &Hub, session: &Session, stop: &(Mutex<bool>, Condvar)) {
     let (flag, wake) = stop;
     let mut lost = (0u64, 0u64);
+    let mut rundown_error = None;
     let mut stopped = flag.lock().unwrap_or_else(PoisonError::into_inner);
     loop {
         stopped = wake
@@ -240,17 +250,42 @@ fn maintenance_loop(hub: &Hub, session: &Session, stop: &(Mutex<bool>, Condvar))
         if *stopped {
             return;
         }
-        let stats = session.stats().unwrap_or_else(|e| {
-            tracing::warn!("querying ETW session: {e}");
-            autogamma_etw::SessionStats::default()
-        });
-        let now_lost = (u64::from(stats.events_lost), u64::from(stats.realtime_buffers_lost));
-        if now_lost != lost {
-            tracing::warn!(events_lost = now_lost.0, buffers_lost = now_lost.1, "ETW is dropping events");
-            lost = now_lost;
+        // A rundown describes only swapchains that exist, so it can restore what was lost with the
+        // events and nothing else. A destroy among them stays lost: a swapchain the rundown leaves out
+        // may be one whose process has yet to answer, and forgetting a live swapchain is worse than
+        // keeping a dead one.
+        if newly_lost(&mut lost, session.stats()) {
+            let failed = request_rundown(session).err().map(|e| e.to_string());
+            if news(&mut rundown_error, failed)
+                && let Some(e) = &rundown_error
+            {
+                tracing::warn!("requesting a rundown after lost events: {e}");
+            }
         }
         hub.maintain(autogamma_etw::now());
     }
+}
+
+/// Whether the session's counts of lost events and buffers went up since `lost`, which follows them.
+fn newly_lost(lost: &mut (u64, u64), stats: Result<SessionStats, EtwError>) -> bool {
+    let stats = match stats {
+        Ok(stats) => stats,
+        Err(e) => {
+            tracing::warn!("querying ETW session: {e}");
+            return false;
+        }
+    };
+    let now_lost = (u64::from(stats.events_lost), u64::from(stats.realtime_buffers_lost));
+    if now_lost == *lost {
+        return false;
+    }
+    *lost = now_lost;
+    tracing::warn!(
+        events_lost = lost.0,
+        buffers_lost = lost.1,
+        "ETW is dropping events; asking for a rundown"
+    );
+    true
 }
 
 #[cfg(test)]
@@ -399,6 +434,20 @@ mod tests {
         let sent = reports(&rx);
         assert!(sent.is_empty(), "{sent:?}");
         assert_eq!(hub.lock().video.decoder_count(), 1);
+    }
+
+    #[test]
+    fn a_failed_query_is_no_news_of_lost_events() {
+        let mut lost = (0, 0);
+        let stats = |events_lost, realtime_buffers_lost| {
+            Ok(SessionStats { events_lost, realtime_buffers_lost, ..SessionStats::default() })
+        };
+        assert!(!newly_lost(&mut lost, stats(0, 0)));
+        assert!(newly_lost(&mut lost, stats(3, 1)));
+        assert!(!newly_lost(&mut lost, stats(3, 1)));
+        assert!(!newly_lost(&mut lost, Err(EtwError::AccessDenied)));
+        assert!(!newly_lost(&mut lost, stats(3, 1)), "the counts are where they were");
+        assert!(newly_lost(&mut lost, stats(4, 1)));
     }
 
     #[test]

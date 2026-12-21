@@ -41,9 +41,7 @@ impl Replica {
                 let unowned: Vec<Hwnd> =
                     self.state.window_links().filter(|l| l.owner.is_none()).map(|l| l.hwnd).collect();
                 for hwnd in unowned {
-                    if let Some(pid) = owner_of(hwnd) {
-                        self.state.annotate_window_owner(hwnd, pid);
-                    }
+                    self.annotate_owner(hwnd, &owner_of);
                 }
                 true
             }
@@ -55,13 +53,21 @@ impl Replica {
                 self.video.observe(&self.state, &stamped);
                 if let Observation::DwmWindowFlip { hwnd, .. } = stamped.observation
                     && self.state.window_link(hwnd).is_some_and(|l| l.owner.is_none())
-                    && let Some(pid) = owner_of(hwnd)
                 {
-                    self.state.annotate_window_owner(hwnd, pid);
+                    self.annotate_owner(hwnd, &owner_of);
                 }
                 effect == Effect::Changed
             }
             ServerMessage::Video(report) => self.video.decoded(&self.state, report),
+        }
+    }
+
+    /// Records who owns the window `hwnd` links, or drops the link if the window is gone: it was heard of
+    /// after the window closed, and a window given the handle later is not it.
+    fn annotate_owner(&mut self, hwnd: Hwnd, owner_of: impl Fn(Hwnd) -> Option<Pid>) {
+        match owner_of(hwnd) {
+            Some(pid) => self.state.annotate_window_owner(hwnd, pid),
+            None => self.state.forget_window(hwnd),
         }
     }
 
@@ -158,17 +164,27 @@ mod tests {
         assert!(replica.apply(flip(0x10), |_| Some(Pid(42))));
         assert!(!replica.apply(flip(0x10), |_| Some(Pid(99))), "a repeat flip is a refresh");
         assert_eq!(replica.state().window_link(Hwnd(0x10)).unwrap().owner, Some(Pid(42)));
+        // A flip delivered after its window closed links nothing: a window given the handle later would
+        // take on its surface.
+        replica.apply(flip(0x20), |_| None);
+        assert!(replica.state().window_link(Hwnd(0x20)).is_none());
     }
 
     #[test]
     fn snapshot_links_get_owners_and_prune_drops_recycled_handles() {
         let mut hub_side = PresentationState::new();
-        if let ServerMessage::Event(s) = flip(0x10) {
-            hub_side.apply(&s);
+        for hwnd in [0x10, 0x20] {
+            if let ServerMessage::Event(s) = flip(hwnd) {
+                hub_side.apply(&s);
+            }
         }
         let mut replica = Replica::new();
-        replica.apply(ServerMessage::Snapshot(Box::new(hub_side)), |_| Some(Pid(42)));
+        // The window of 0x20 has closed.
+        replica.apply(ServerMessage::Snapshot(Box::new(hub_side)), |hwnd| {
+            (hwnd == Hwnd(0x10)).then_some(Pid(42))
+        });
         assert_eq!(replica.state().window_link(Hwnd(0x10)).unwrap().owner, Some(Pid(42)));
+        assert!(replica.state().window_link(Hwnd(0x20)).is_none());
 
         // The handle now belongs to pid 7.
         replica.prune(T, |link| link.owner == Some(Pid(7)));
