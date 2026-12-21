@@ -95,10 +95,21 @@ pub fn download(offer: &Offer) -> anyhow::Result<PathBuf> {
 /// The elevated half: installs the release staged in `dir` over the current installation and returns
 /// the installed tray executable.
 pub fn install_staged(dir: &Path) -> anyhow::Result<PathBuf> {
-    let installed = current_version();
+    let lock = install::SetupLock::take()?;
+    // Looked at under the lock: the installation may have been updated since this copy started, or
+    // since its tray offered the release.
+    let installed = baseline(install::installed_version(&install::install_dir()?), current_version())?;
     let (version, payload) = load_staged(dir, RELEASE_PUBLIC_KEY, installed)?;
     tracing::info!(from = %installed, to = %version, "installing update");
-    install::deploy(Some(&payload))
+    install::deploy(Some(&payload), &lock)
+}
+
+/// What a staged release must be newer than: the version `installed` now, or with nothing installed,
+/// the version `running` this helper. An installed copy whose version cannot be read is not updated
+/// over, which might go back a version: that is for a deliberate repair (`install`).
+fn baseline(installed: io::Result<Option<Version>>, running: Version) -> anyhow::Result<Version> {
+    let installed = installed.context("the installed autogamma's version cannot be read")?;
+    Ok(installed.unwrap_or(running))
 }
 
 /// Reads and checks a staged release. `dir` is writable by the unelevated user, so nothing in it is
@@ -209,6 +220,21 @@ mod tests {
         let key = stage(&dir.0, "0.3.0", RELEASE);
         std::fs::remove_file(dir.0.join("autogamma-cli.exe")).unwrap();
         assert!(load_staged(&dir.0, &key, installed).is_err(), "a listed file is missing");
+    }
+
+    #[test]
+    fn a_staged_release_must_be_newer_than_what_is_installed_now() {
+        let (running, staged, installed) = ("0.3.0".parse().unwrap(), "0.4.0", "0.5.0".parse().unwrap());
+        let dir = Scratch::new("staged-behind");
+        let key = stage(&dir.0, staged, RELEASE);
+        // The tray offered 0.4.0 to its own 0.3.0, but 0.5.0 was installed meanwhile.
+        let installed = baseline(Ok(Some(installed)), running).unwrap();
+        assert!(load_staged(&dir.0, &key, installed).is_err(), "would go back a version");
+        // Nothing installed: newer than this helper is enough.
+        assert!(load_staged(&dir.0, &key, baseline(Ok(None), running).unwrap()).is_ok());
+        // An installed version that cannot be read is not guessed at.
+        let unreadable = baseline(Err(io::Error::from(io::ErrorKind::InvalidData)), running).unwrap_err();
+        assert!(format!("{unreadable:#}").contains("cannot be read"), "{unreadable:#}");
     }
 
     #[test]
