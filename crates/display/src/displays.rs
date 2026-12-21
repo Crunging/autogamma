@@ -95,7 +95,7 @@ pub struct Display {
     /// GDI source name (`\\.\DISPLAYn`): what gamma ramps are read and written through. It can
     /// change whenever the topology does.
     pub gdi_name: String,
-    /// The monitor's EDID name (e.g. `AW3425DW`), or the GDI name when the monitor reports none
+    /// The monitor's EDID name (e.g. `ACME 27HDR`), or the GDI name when the monitor reports none
     /// (common for internal panels).
     pub friendly_name: String,
     /// The desktop monitor handle (`HMONITOR`) showing this display, as an integer to compare

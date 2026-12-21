@@ -40,8 +40,7 @@
 //!   anything, and identity has been written at every check by then. Where no ramp of ours is
 //!   known, a write that went through ends the release at once.
 //!
-//! Otherwise only a new ramp or the display going away ends a release. A display whose new ramp
-//! could not be written may still hold an older one of ours, so shutdown owes it identity as well.
+//! Otherwise only a new ramp or the display going away ends a release.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -79,7 +78,8 @@ impl RampDevice for GdiRamps {
 /// [`verify_and_restore_unless`](Self::verify_and_restore_unless) re-asserts the ramp whenever the
 /// hardware no longer holds it. A display set back to `None` is *releasing* until its release ends,
 /// as the [module docs](crate::controller) describe. A display whose ramp write failed is
-/// *unsettled*: nothing re-asserts it (the caller retries what it wants), but
+/// *unsettled*: its state is unknown and nothing re-asserts a ramp the caller has moved on from (the
+/// caller retries what it wants), but it may still hold an earlier ramp of ours, so
 /// [`release_all`](Self::release_all) restores identity on it.
 ///
 /// Nothing is restored on drop, because writing hardware during unwinding is the wrong time
@@ -95,8 +95,10 @@ pub struct GammaController<D = GdiRamps> {
     /// Displays [`release_if_ours`](Self::release_if_ours) could not read: whether a correction of
     /// ours shows there is still to be seen, at the checks.
     unseen: HashMap<DisplayId, Unseen>,
-    /// The GDI name each display was found to transform ramps at. A driver that transforms ramps
-    /// keeps doing so, so the display is not verified when it is corrected again.
+    /// The GDI name each display was found to transform ramps at: the same write read back as the
+    /// same other ramp twice, [`TRANSFORM_SPAN`] apart. A driver that transforms ramps keeps doing so,
+    /// so what is written there is not read back, and re-asserting a ramp that can never match does
+    /// not rewrite (and flash) the display on every check.
     transforming: HashMap<DisplayId, String>,
 }
 
@@ -151,11 +153,6 @@ struct Guard {
     ramp: GammaRamp,
     /// The ramp `ramp` is a step of, while a fade passes through ([`GammaController::pass`]).
     whole: Option<GammaRamp>,
-    /// Cleared once the same write reads back as the same other ramp twice, [`TRANSFORM_SPAN`]
-    /// apart: the driver
-    /// transforms ramps, and re-asserting a ramp that can never match would rewrite (and flash)
-    /// the display on every check.
-    verifiable: bool,
     /// Set while the last write of `ramp` did not show on read-back.
     retry: Option<Retry>,
     /// Set while `ramp` is owed a write whatever read-back shows: a rewrite
@@ -196,12 +193,11 @@ enum Echo {
 }
 
 impl Guard {
-    fn new(gdi_name: &str, ramp: &GammaRamp, whole: Option<&GammaRamp>, verifiable: bool) -> Self {
+    fn new(gdi_name: &str, ramp: &GammaRamp, whole: Option<&GammaRamp>) -> Self {
         Self {
             gdi_name: gdi_name.to_owned(),
             ramp: ramp.clone(),
             whole: whole.cloned(),
-            verifiable,
             retry: None,
             forced: false,
         }
@@ -218,10 +214,15 @@ impl Guard {
         self.retry.as_ref().is_some_and(|retry| retry.waiting(now))
     }
 
-    /// Writes `self.ramp` again, and reads it back unless the driver transforms ramps. `before` is
-    /// what the display showed just before, if known.
-    fn rewrite<D: RampDevice>(&self, device: &mut D, before: Option<&GammaRamp>) -> Result<Echo, RampError> {
-        if self.verifiable {
+    /// Writes `self.ramp` again, and reads it back if `verifiable`. `before` is what the display
+    /// showed just before, if known.
+    fn rewrite<D: RampDevice>(
+        &self,
+        device: &mut D,
+        verifiable: bool,
+        before: Option<&GammaRamp>,
+    ) -> Result<Echo, RampError> {
+        if verifiable {
             write_checked(device, &self.gdi_name, &self.ramp, before)
         } else {
             device.write(&self.gdi_name, &self.ramp).map(|()| Echo::Took)
@@ -253,7 +254,6 @@ impl Guard {
                         deviation = after.max_abs_diff(&self.ramp),
                         "gamma ramp read-back never matches what was written; no longer verifying this display"
                     );
-                    self.verifiable = false;
                     transforming.insert(id.clone(), self.gdi_name.clone());
                     self.retry = None;
                     return false;
@@ -309,6 +309,12 @@ fn backoff(misses: u32) -> Duration {
     RETRY_FIRST.saturating_mul(1 << doublings).min(RETRY_MAX)
 }
 
+/// Whether what is written to `id` at `gdi_name` is read back: unless its driver was found to
+/// transform ramps there.
+fn verifiable(transforming: &HashMap<DisplayId, String>, id: &DisplayId, gdi_name: &str) -> bool {
+    transforming.get(id).is_none_or(|name| name != gdi_name)
+}
+
 /// Writes `ramp` to `gdi_name` and reads it back. `before` is what the display showed just
 /// before, if known.
 fn write_checked<D: RampDevice>(
@@ -351,7 +357,7 @@ impl Owed {
         // A fade that was cut short leaves one of its steps: of the ramp that was fading, or of
         // the one last written, whose fade on may not have landed either.
         let whole = self.whole.as_ref().or(self.ours.as_ref());
-        let step = whole.is_some_and(|whole| whole.shows_in_part(&after, RAMP_MATCH_TOLERANCE));
+        let step = whole.is_some_and(|whole| whole.shows_in_part(&after));
         if after.matches(&GammaRamp::IDENTITY, RAMP_MATCH_TOLERANCE) {
             // A late step is this near identity, and so may identity be as this driver shows it.
             return if step && self.faint_step_is_owed(now) {
@@ -362,7 +368,7 @@ impl Owed {
         }
         self.faint_since = None;
         if !step && !self.ours.as_ref().is_some_and(|ours| after.matches(ours, RAMP_MATCH_TOLERANCE)) {
-            if !after.is_hdr_correction(RAMP_MATCH_TOLERANCE) {
+            if !after.is_hdr_correction() {
                 debug!(display = %id, ramp = ?after, "gamma ramp after identity is not a correction of ours; done");
                 return Ok(());
             }
@@ -439,18 +445,11 @@ impl<D: RampDevice> GammaController<D> {
     /// crashed run is cleared too. Identity also discards any calibration ramp another tool
     /// loaded, so only call this for displays you manage.
     ///
-    /// A ramp is read back after it is written, along with what the display showed before, so a
-    /// write that does not show is retried at the next check and a driver that transforms ramps
-    /// is recognized (see [`verify_and_restore_unless`](Self::verify_and_restore_unless)).
-    ///
-    /// If writing a ramp fails, the display is left unguarded and unsettled. Its state is unknown,
-    /// and re-asserting a ramp the caller has moved on from would be wrong, but it may still hold
-    /// an earlier ramp of ours, so [`release_all`](Self::release_all) restores identity on it.
-    ///
-    /// Identity is read back too. Until that ends the release (see the
-    /// [module docs](crate::controller)), the display is releasing and the error says why
+    /// A ramp is read back before and after it is written, so a write that does not show is retried
+    /// at the next check. If the write fails, the display is left unguarded and unsettled. Identity
+    /// is read back too: until that ends the release, the display is releasing and the error says why
     /// ([`RampError::Ignored`] while a ramp of ours shows). Asking for identity again meanwhile
-    /// writes it again, and carries on the same release rather than starting another.
+    /// carries on the same release rather than starting another.
     pub fn set(&mut self, display: &Display, ramp: Option<&GammaRamp>) -> Result<(), RampError> {
         // (Bound up front: tracing's macros import a `display` function that would shadow it.)
         let Display { id, gdi_name, .. } = display;
@@ -476,14 +475,7 @@ impl<D: RampDevice> GammaController<D> {
     pub fn adopt(&mut self, display: &Display, ramp: &GammaRamp) {
         let Display { id, gdi_name, .. } = display;
         self.take_owed(id, gdi_name);
-        let guard = Guard::new(gdi_name, ramp, None, self.verifiable(id, gdi_name));
-        self.guarded.insert(id.clone(), guard);
-    }
-
-    /// Whether what is written to `id` at `gdi_name` is read back: unless its driver was found to
-    /// transform ramps there. One that does keeps doing so.
-    fn verifiable(&self, id: &DisplayId, gdi_name: &str) -> bool {
-        self.transforming.get(id).is_none_or(|name| name != gdi_name)
+        self.guarded.insert(id.clone(), Guard::new(gdi_name, ramp, None));
     }
 
     /// Restores identity on `display` if it shows a correction [`GammaRamp::hdr_correction`]
@@ -526,7 +518,7 @@ impl<D: RampDevice> GammaController<D> {
         if current.matches(&GammaRamp::IDENTITY, RAMP_MATCH_TOLERANCE) {
             return Ok(false);
         }
-        if !current.is_hdr_correction(RAMP_MATCH_TOLERANCE) {
+        if !current.is_hdr_correction() {
             debug!(display = %id, ramp = ?current, "gamma ramp is not a correction of ours; leaving it");
             return Ok(false);
         }
@@ -571,10 +563,11 @@ impl<D: RampDevice> GammaController<D> {
 
     /// Writes `ramp` to `id` and guards it, or leaves `id` unsettled if the write fails.
     fn write_guarded(&mut self, id: &DisplayId, gdi_name: &str, ramp: &GammaRamp) -> Result<(), RampError> {
-        let mut guard = Guard::new(gdi_name, ramp, None, self.verifiable(id, gdi_name));
+        let mut guard = Guard::new(gdi_name, ramp, None);
         let earlier = self.take_owed(id, gdi_name);
-        let before = if guard.verifiable { self.device.read(gdi_name).ok() } else { None };
-        let echo = match guard.rewrite(&mut self.device, before.as_ref()) {
+        let verifiable = verifiable(&self.transforming, id, gdi_name);
+        let before = if verifiable { self.device.read(gdi_name).ok() } else { None };
+        let echo = match guard.rewrite(&mut self.device, verifiable, before.as_ref()) {
             Ok(echo) => echo,
             Err(error) => {
                 self.unsettled.insert(id.clone(), earlier);
@@ -585,12 +578,6 @@ impl<D: RampDevice> GammaController<D> {
         guard.record(id, echo, None, &mut self.transforming);
         self.guarded.insert(id.clone(), guard);
         Ok(())
-    }
-
-    /// [`verify_and_restore_unless`](Self::verify_and_restore_unless), holding no display.
-    #[cfg(test)]
-    fn verify_and_restore(&mut self, now: Instant) -> usize {
-        self.verify_and_restore_unless(now, |_| false)
     }
 
     /// Reads back every guarded display's ramp and rewrites any that no longer match what was
@@ -621,9 +608,9 @@ impl<D: RampDevice> GammaController<D> {
         self.retry_releases(now);
         self.look_again(now);
         let mut restored = 0;
-        let owed = |id: &DisplayId, guard: &Guard| (guard.verifiable || guard.forced) && !held(id);
-        for (id, guard) in self.guarded.iter_mut().filter(|(id, guard)| owed(id, guard)) {
-            if guard.backing_off(now) {
+        for (id, guard) in &mut self.guarded {
+            let verifiable = verifiable(&self.transforming, id, &guard.gdi_name);
+            if !(verifiable || guard.forced) || held(id) || guard.backing_off(now) {
                 continue;
             }
             let current = match self.device.read(&guard.gdi_name) {
@@ -652,7 +639,7 @@ impl<D: RampDevice> GammaController<D> {
                     );
                 }
             }
-            match guard.rewrite(&mut self.device, current.as_ref()) {
+            match guard.rewrite(&mut self.device, verifiable, current.as_ref()) {
                 Ok(echo) => {
                     if guard.record(id, echo, Some(now), &mut self.transforming) {
                         restored += 1;
@@ -687,8 +674,9 @@ impl<D: RampDevice> GammaController<D> {
             if held(id) {
                 continue;
             }
-            let before = if guard.verifiable { self.device.read(&guard.gdi_name).ok() } else { None };
-            match guard.rewrite(&mut self.device, before.as_ref()) {
+            let verifiable = verifiable(&self.transforming, id, &guard.gdi_name);
+            let before = if verifiable { self.device.read(&guard.gdi_name).ok() } else { None };
+            match guard.rewrite(&mut self.device, verifiable, before.as_ref()) {
                 Ok(echo) => {
                     debug!(display = %id, gdi_name = %guard.gdi_name, "re-asserted gamma ramp");
                     if guard.record(id, echo, Some(now), &mut self.transforming) {
@@ -761,7 +749,7 @@ impl<D: RampDevice> GammaController<D> {
             if current.gdi_name != guard.gdi_name {
                 debug!(display = %id, from = %guard.gdi_name, to = %current.gdi_name, "display was renamed");
                 guard.gdi_name.clone_from(&current.gdi_name);
-                guard.verifiable = true;
+                self.transforming.remove(id);
                 guard.retry = None;
             }
             true
@@ -850,7 +838,7 @@ impl<D: RampDevice> GammaController<D> {
             return Ok(Some(false));
         }
         let shown = self.device.read(&display.gdi_name)?;
-        Ok(Some(if guard.verifiable {
+        Ok(Some(if verifiable(&self.transforming, &display.id, &guard.gdi_name) {
             shown.matches(&guard.ramp, RAMP_MATCH_TOLERANCE)
         } else {
             !shown.matches(&GammaRamp::IDENTITY, RAMP_MATCH_TOLERANCE)
@@ -868,7 +856,7 @@ impl<D: RampDevice> GammaController<D> {
     /// If the write fails, the display is left unguarded and unsettled, as after `set`.
     pub fn pass(&mut self, display: &Display, ramp: &GammaRamp, whole: &GammaRamp) -> Result<(), RampError> {
         let Display { id, gdi_name, .. } = display;
-        let guard = Guard::new(gdi_name, ramp, Some(whole), self.verifiable(id, gdi_name));
+        let guard = Guard::new(gdi_name, ramp, Some(whole));
         let earlier = self.take_owed(id, gdi_name);
         if let Err(error) = self.device.write(gdi_name, ramp) {
             self.unsettled.insert(id.clone(), earlier);
@@ -908,65 +896,7 @@ mod tests {
     use super::*;
     use crate::displays::Rect;
     use crate::lut::{GammaTarget, RAMP_SIZE};
-
-    /// Simulated ramp hardware. Never touches a real display.
-    #[derive(Default)]
-    struct FakeRamps {
-        hardware: HashMap<String, GammaRamp>,
-        /// Every accepted write, including ignored and garbled ones.
-        writes: Vec<(String, GammaRamp)>,
-        /// Applied to every written ramp, like a driver that quantizes or remaps.
-        transform: Option<fn(&GammaRamp) -> GammaRamp>,
-        unreadable: bool,
-        /// The next this many reads fail, like a display caught mid mode change.
-        failed_reads: usize,
-        reject_writes: bool,
-        /// The next this many writes succeed but leave the hardware as it was, like a display
-        /// that is still waking up.
-        ignore_writes: usize,
-        /// The next write lands as this ramp instead, like a driver caught mid mode change.
-        garble_next: Option<GammaRamp>,
-        /// Reads report the last ramp written rather than what the hardware holds, like a driver
-        /// that reset the ramp on wake without saying so.
-        stale_reads: bool,
-    }
-
-    impl FakeRamps {
-        fn on(&self, gdi_name: &str) -> &GammaRamp {
-            self.hardware.get(gdi_name).unwrap_or(&GammaRamp::IDENTITY)
-        }
-    }
-
-    impl RampDevice for FakeRamps {
-        fn read(&mut self, gdi_name: &str) -> Result<GammaRamp, RampError> {
-            if self.unreadable || self.failed_reads > 0 {
-                self.failed_reads = self.failed_reads.saturating_sub(1);
-                return Err(RampError::Read(gdi_name.to_owned()));
-            }
-            let last_written = self.writes.iter().rev().find(|(name, _)| name == gdi_name);
-            match last_written {
-                Some((_, ramp)) if self.stale_reads => Ok(ramp.clone()),
-                _ => Ok(self.on(gdi_name).clone()),
-            }
-        }
-
-        fn write(&mut self, gdi_name: &str, ramp: &GammaRamp) -> Result<(), RampError> {
-            if self.reject_writes {
-                return Err(RampError::Write(gdi_name.to_owned()));
-            }
-            self.writes.push((gdi_name.to_owned(), ramp.clone()));
-            if self.ignore_writes > 0 {
-                self.ignore_writes -= 1;
-                return Ok(());
-            }
-            let stored = self
-                .garble_next
-                .take()
-                .unwrap_or_else(|| self.transform.map_or_else(|| ramp.clone(), |transform| transform(ramp)));
-            self.hardware.insert(gdi_name.to_owned(), stored);
-            Ok(())
-        }
-    }
+    use crate::testing::{FakeRamps, kept_bits};
 
     /// `secs` into the test, on a clock shared by all tests.
     fn at(secs: u64) -> Instant {
@@ -995,9 +925,14 @@ mod tests {
     }
 
     impl GammaController<FakeRamps> {
+        /// [`verify_and_restore_unless`](Self::verify_and_restore_unless), holding no display.
+        fn verify_and_restore(&mut self, now: Instant) -> usize {
+            self.verify_and_restore_unless(now, |_| false)
+        }
+
         /// Whether `id` is guarded and its read-back is still verified. `None` if it is not guarded.
         fn is_verifiable(&self, id: &DisplayId) -> Option<bool> {
-            self.guarded.get(id).map(|guard| guard.verifiable)
+            self.guarded.get(id).map(|guard| verifiable(&self.transforming, id, &guard.gdi_name))
         }
     }
 
@@ -1471,22 +1406,14 @@ mod tests {
         assert!(!ctl.owes_identity());
     }
 
-    /// A driver that keeps `BITS` bits per entry: nothing reads back quite as it was written.
-    fn kept_bits<const BITS: u32>(ramp: &GammaRamp) -> GammaRamp {
-        let mut kept = ramp.clone();
-        for word in kept.red.iter_mut().chain(&mut kept.green).chain(&mut kept.blue) {
-            *word &= u16::MAX << (16 - BITS);
-        }
-        kept
-    }
-
     #[test]
     fn a_fade_step_is_still_owed_on_a_driver_that_rounds() {
         // Nothing reads back as written, so a shallow step is not told from identity by its shape.
         // The step last asked for is known as it was written, an earlier and deeper one by shape.
         for (shown, dropped) in [(0.2, None), (0.5, Some(0.3))] {
             let (mut ctl, d1) = (controller(), display(1));
-            ctl.device.transform = Some(kept_bits::<8>);
+            // A driver that keeps 8 bits per entry: nothing reads back quite as it was written.
+            ctl.device.transform = Some(|ramp| kept_bits(ramp.clone(), 8, false));
             ctl.set(&d1, Some(&correction())).unwrap();
             ctl.pass(&d1, &step(shown), &correction()).unwrap();
             if let Some(dropped) = dropped {
@@ -1497,7 +1424,7 @@ mod tests {
             assert!(matches!(ctl.set(&d1, None), Err(RampError::Ignored(_))), "{shown}");
 
             ctl.verify_and_restore(at(0));
-            assert_eq!(ctl.device.on(&d1.gdi_name), &kept_bits::<8>(&GammaRamp::IDENTITY));
+            assert_eq!(ctl.device.on(&d1.gdi_name), &kept_bits(GammaRamp::IDENTITY, 8, false));
             assert!(!ctl.owes_identity(), "identity as the driver rounds it");
         }
     }
@@ -1521,7 +1448,7 @@ mod tests {
         let (mut ctl, d1) = (controller(), display(1));
         ctl.device.transform = Some(darker_shadows);
         ctl.set(&d1, Some(&correction())).unwrap();
-        assert!(correction().shows_in_part(&darker_shadows(&GammaRamp::IDENTITY), RAMP_MATCH_TOLERANCE));
+        assert!(correction().shows_in_part(&darker_shadows(&GammaRamp::IDENTITY)));
         // For a while it is taken for a step the display has yet to let go of.
         assert!(matches!(ctl.set(&d1, None), Err(RampError::Ignored(_))));
         ctl.verify_and_restore(at(0));
@@ -1537,7 +1464,9 @@ mod tests {
 
     #[test]
     fn identity_as_a_driver_rounds_it_ends_a_release() {
-        for transform in [kept_bits::<8>, kept_bits::<10>] {
+        let drivers: [fn(&GammaRamp) -> GammaRamp; 2] =
+            [|ramp| kept_bits(ramp.clone(), 8, false), |ramp| kept_bits(ramp.clone(), 10, false)];
+        for transform in drivers {
             let (mut ctl, d1) = (controller(), display(1));
             ctl.device.transform = Some(transform);
             ctl.set(&d1, Some(&correction())).unwrap();
@@ -1574,7 +1503,7 @@ mod tests {
         ctl.device.hardware.insert(d1.gdi_name.clone(), GammaRamp::IDENTITY);
         assert_eq!(ctl.holds(&d1).unwrap(), Some(false));
         // A driver that changes ramps on the way in: a reset shows there too, and nothing else.
-        ctl.guarded.get_mut(&d1.id).unwrap().verifiable = false;
+        ctl.transforming.insert(d1.id.clone(), d1.gdi_name.clone());
         assert_eq!(ctl.holds(&d1).unwrap(), Some(false));
         ctl.device.hardware.insert(d1.gdi_name.clone(), theirs());
         assert_eq!(ctl.holds(&d1).unwrap(), Some(true));
