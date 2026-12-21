@@ -4,6 +4,7 @@
 //! installed copy a download no newer than it starts in its place. And Start with Windows, which is
 //! always the installed copy's.
 
+use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
@@ -17,7 +18,7 @@ use super::link::LinkStatus;
 use super::modal::{Dialog, FollowUp};
 use super::{App, Done, claim, claim_instance, close_running, message_box};
 use crate::config;
-use crate::install::{self, autostart};
+use crate::install::{self, ServiceAvailability, autostart};
 
 /// What the elevated helper (this executable, run as administrator) is asked to do.
 #[derive(Debug)]
@@ -99,8 +100,11 @@ impl App {
             return false;
         }
         let first_install = matches!(task, HelperTask::Install { first_install: true, .. });
-        if first_install {
-            before_first_install(&mut Run, &installed_tray());
+        // Before the prompt: a setup that finishes after this tray has gone (Exit, signing out), or
+        // fails once its service is registered, still has the installed copy start at sign-in, to say
+        // how the service is and to repair it.
+        if first_install && let Some(installed) = installed_tray() {
+            keep_autostart(&mut Run, &installed, true);
         }
         let arguments = task.arguments();
         let started =
@@ -108,7 +112,7 @@ impl App {
         if started {
             self.helper = Some(task);
         } else if first_install {
-            after_failed_first_install(&mut Run, &installed_tray());
+            after_failed_first_install(&mut Run, is_set_up());
         }
         started
     }
@@ -136,15 +140,17 @@ impl App {
     pub(super) fn on_service_found(&mut self) {
         if install::replaces_installation() {
             self.start_helper(HelperTask::Install { first_install: false, automatic: true });
-        } else if install::running_installed() {
-            keep_autostart(&mut Run, &installed_tray(), false);
+        } else if install::running_installed()
+            && let Some(installed) = installed_tray()
+        {
+            keep_autostart(&mut Run, &installed, false);
         }
     }
 
     /// Start with Windows, from the menu: for the installed copy, which this one may not be (it may be
     /// a download, run before the service was set up).
     pub(super) fn set_autostart(&mut self, enable: bool) {
-        if let Err(e) = set_autostart(&mut Run, enable, &installed_tray()) {
+        if let Err(e) = set_autostart(&mut Run, enable, installed_tray().as_deref()) {
             self.balloon("Could not change Start with Windows", &format!("{e:#}"), true);
         }
     }
@@ -162,7 +168,7 @@ impl App {
         if let HelperTask::Install { first_install: true, .. } = task
             && !matches!(outcome, HelperOutcome::Exited(0) | HelperOutcome::Busy)
         {
-            after_failed_first_install(&mut Run, &installed_tray());
+            after_failed_first_install(&mut Run, is_set_up());
         }
         match (task, outcome) {
             (HelperTask::Update { .. }, _) => self.on_update_installed(outcome),
@@ -205,7 +211,7 @@ impl App {
     }
 
     fn after_install(&mut self, first_install: bool) {
-        let installed = installed_tray();
+        let Some(installed) = installed_tray() else { return };
         keep_autostart(&mut Run, &installed, first_install);
         if install::running_installed() {
             self.balloon("autogamma is set up", "Gamma now follows what each display shows.", false);
@@ -246,10 +252,16 @@ impl App {
     }
 }
 
-/// `%ProgramFiles%\autogamma\autogamma.exe`, whether there is one or not.
-fn installed_tray() -> PathBuf {
-    // The known folder is always there; a path that leads nowhere is what a failure to find it means.
-    install::install_dir().unwrap_or_default().join("autogamma.exe")
+/// `%ProgramFiles%\autogamma\autogamma.exe`, whether there is one or not. `None` if the folder cannot
+/// be found.
+fn installed_tray() -> Option<PathBuf> {
+    install::install_dir().ok().map(|dir| dir.join("autogamma.exe"))
+}
+
+/// Whether autogamma is set up: its service is registered. Its files alone may be what an uninstall
+/// could not remove. Not knowing counts as set up, so nothing is turned off on a guess.
+fn is_set_up() -> bool {
+    !matches!(install::service_availability(), Ok(ServiceAvailability::NotInstalled))
 }
 
 /// Start with Windows, as what follows sees it: the current user's `Run` entry, or a value in tests.
@@ -294,34 +306,26 @@ fn see_setup_log() -> String {
     }
 }
 
-/// Before a first install asks for administrator approval: Start with Windows on, for the copy it is
-/// about to install. A setup that then finishes without this tray (closed meanwhile), or fails once the
-/// files are in place, still has the installed copy start at sign-in, to report how the service is
-/// and to repair it.
-fn before_first_install(startup: &mut impl Startup, installed: &Path) {
-    keep_autostart(startup, installed, true);
-}
-
-/// After a first install that did not succeed (declined, failed, or never run): Start with Windows
-/// stays on only if the installed copy is there to start.
-fn after_failed_first_install(startup: &mut impl Startup, installed: &Path) {
-    if !installed.exists()
-        && let Err(e) = startup.disable()
-    {
+/// After a first install that did not succeed (declined, failed, or never run), which turned Start with
+/// Windows on before it asked: it stays on only if autogamma is `set_up` after all.
+fn after_failed_first_install(startup: &mut impl Startup, set_up: bool) {
+    if !set_up && let Err(e) = startup.disable() {
         tracing::warn!("turning off Start with Windows: {e}");
     }
 }
 
 /// Turns Start with Windows on, for the `installed` copy, or off. Nothing changes if it already is as
 /// asked: the menu that asked may have been open since before it changed.
-fn set_autostart(startup: &mut impl Startup, enable: bool, installed: &Path) -> anyhow::Result<()> {
+fn set_autostart(startup: &mut impl Startup, enable: bool, installed: Option<&Path>) -> anyhow::Result<()> {
     if enable == startup.is_enabled() {
         return Ok(());
     }
     if !enable {
         return Ok(startup.disable()?);
     }
-    anyhow::ensure!(installed.exists(), "autogamma is not set up yet. Set up its background service first.");
+    let Some(installed) = installed.filter(|path| path.exists()) else {
+        anyhow::bail!("autogamma is not set up yet. Set up its background service first.");
+    };
     Ok(startup.enable(installed)?)
 }
 
@@ -371,11 +375,17 @@ fn uninstalled_but(left: &[String]) -> String {
 }
 
 /// A copy run from outside the installation, of the same or an older version than the installed copy
-/// (see [`install::installed_instead`]), starts the installed copy in its place. `mutex`, this copy's
+/// (see [`install::installed_compared`]), starts the installed copy in its place. `mutex`, this copy's
 /// claim to be the tray, goes to the installed copy, or comes back if this copy is to be the tray after
 /// all: there is nothing it stands back for, or the installed copy did not start.
 pub(super) fn stand_back_for_installed(mutex: Owned<HANDLE>) -> Option<Owned<HANDLE>> {
-    let Some(installed) = install::installed_instead() else { return Some(mutex) };
+    if !matches!(install::installed_compared(), Some(Ordering::Equal | Ordering::Greater)) {
+        return Some(mutex);
+    }
+    let (Ok(exe), Some(installed)) = (std::env::current_exe(), installed_tray()) else { return Some(mutex) };
+    if install::is_itself(&exe, &installed) {
+        return Some(mutex);
+    }
     drop(mutex);
     match start(&installed, &[]) {
         Ok(_) => {
@@ -453,7 +463,7 @@ pub(super) fn upgrade_under_running_tray() -> i32 {
 
 /// Starts the installed copy's tray, with Start with Windows as the user left it.
 fn start_installed() -> anyhow::Result<()> {
-    let installed = installed_tray();
+    let installed = installed_tray().context("locating the installation")?;
     keep_autostart(&mut Run, &installed, false);
     start(&installed, &[]).with_context(|| format!("starting {}", installed.display()))?;
     Ok(())
@@ -579,21 +589,18 @@ mod tests {
     }
 
     #[test]
-    fn a_first_install_starts_at_sign_in_unless_it_left_nothing_to_start() {
-        let dir = Scratch::new("startup-first");
-        let installed = dir.0.join("autogamma.exe");
-        let mut startup = None;
-        // Before the prompt: a setup that finishes after this tray is closed still starts at sign-in.
-        before_first_install(&mut startup, &installed);
-        assert_eq!(startup.as_deref(), Some(installed.as_path()));
-        // Declined, or failed before the files were in place: there is nothing to start.
-        after_failed_first_install(&mut startup, &installed);
+    fn a_failed_first_install_keeps_start_with_windows_only_once_its_service_is_registered() {
+        let installed = Path::new(r"C:\Program Files\autogamma\autogamma.exe");
+        // Turned on before the prompt, as a first install does.
+        let mut startup = Some(installed.to_owned());
+        // Declined, or failed before the service was registered: nothing is set up to start, even if
+        // files an uninstall could not remove are there.
+        after_failed_first_install(&mut startup, false);
         assert_eq!(startup, None);
-        // Failed once they were (the service did not start): the installed copy says so at sign-in.
-        before_first_install(&mut startup, &installed);
-        fs::write(&installed, "").unwrap();
-        after_failed_first_install(&mut startup, &installed);
-        assert_eq!(startup.as_deref(), Some(installed.as_path()));
+        // Failed once it was (the service did not start): the installed copy says so at sign-in.
+        let mut startup = Some(installed.to_owned());
+        after_failed_first_install(&mut startup, true);
+        assert_eq!(startup.as_deref(), Some(installed));
     }
 
     #[test]
@@ -618,18 +625,20 @@ mod tests {
         let dir = Scratch::new("startup-menu");
         let installed = dir.0.join("autogamma.exe");
         let mut startup = None;
-        let e = set_autostart(&mut startup, true, &installed).unwrap_err();
-        assert!(e.to_string().contains("not set up yet"), "{e}");
+        for nowhere in [Some(installed.as_path()), None] {
+            let e = set_autostart(&mut startup, true, nowhere).unwrap_err();
+            assert!(e.to_string().contains("not set up yet"), "{e}");
+        }
         assert_eq!(startup, None);
         // Asked for from a download, it still starts the installed copy, which outlasts the download.
         fs::write(&installed, "").unwrap();
-        set_autostart(&mut startup, true, &installed).unwrap();
+        set_autostart(&mut startup, true, Some(&installed)).unwrap();
         assert_eq!(startup.as_deref(), Some(installed.as_path()));
-        set_autostart(&mut startup, false, &installed).unwrap();
+        set_autostart(&mut startup, false, Some(&installed)).unwrap();
         assert_eq!(startup, None);
         // Off is off, installed or not.
         fs::remove_file(&installed).unwrap();
-        set_autostart(&mut startup, false, &installed).unwrap();
+        set_autostart(&mut startup, false, Some(&installed)).unwrap();
         assert_eq!(startup, None);
     }
 

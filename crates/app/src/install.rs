@@ -3,9 +3,9 @@
 //!
 //! `install` (elevated) copies the binaries to `%ProgramFiles%\autogamma`, registers the service as
 //! auto-start `LocalSystem` with only the privileges it needs, starts it, and from then on restarts it
-//! on failure, and adds the tray to the Start menu. The service, once running, lists the installation in
-//! Installed apps ([`list_in_installed_apps`]). `uninstall` (elevated) reverses all of that. Nothing else
-//! on the system is changed. Each holds the [`SetupLock`] throughout, so two never change the
+//! on failure. The service, once running, lists the installation in Installed apps, and a version new
+//! there in the Start menu ([`list_in_installed_apps`]). `uninstall` (elevated) reverses all of that.
+//! Nothing else on the system is changed. Each holds the [`SetupLock`] throughout, so two never change the
 //! installation at once.
 
 mod installed_apps;
@@ -98,37 +98,25 @@ pub fn replaces_installation() -> bool {
     installed_compared() == Some(Ordering::Less)
 }
 
-/// The installed tray, if this copy is another of the same or an older version: running it asks for
-/// nothing more than starting the installed copy would (a download run again to bring autogamma back
-/// after Exit, say), which is then what it does.
+/// How the installed copy's version compares with this copy's, if this copy is not it. `None` if
+/// nothing (else) is installed, or its version cannot be read: not known to be older, it is not
+/// replaced, which could go back a version, and not known to be as new, it is not started in this
+/// copy's place.
 #[must_use]
-pub fn installed_instead() -> Option<PathBuf> {
-    let installed = install_dir().ok()?.join("autogamma.exe");
-    instead(&std::env::current_exe().ok()?, installed, installed_compared())
-}
-
-/// `installed`, if this copy (`exe`) stands back for it, the installed copy's version comparing with
-/// this copy's as `compared`. Never for itself, should the paths fail to resolve for [`same_path`]:
-/// the installed copy would start itself, over and over.
-fn instead(exe: &Path, installed: PathBuf, compared: Option<Ordering>) -> Option<PathBuf> {
-    let itself = exe.as_os_str().eq_ignore_ascii_case(&installed);
-    (!itself && matches!(compared, Some(Ordering::Equal | Ordering::Greater))).then_some(installed)
-}
-
-/// How the installed copy's version compares with this copy's, if this copy is not it.
-fn installed_compared() -> Option<Ordering> {
+pub fn installed_compared() -> Option<Ordering> {
     let (Ok(exe), Ok(target)) = (std::env::current_exe(), install_dir()) else { return None };
-    compared(other_installed(&exe, &target), crate::update::current_version())
+    let installed = other_installed(&exe, &target)
+        .inspect_err(|e| tracing::warn!("reading the installed copy's version: {e}"))
+        .ok()??;
+    Some(installed.cmp(&crate::update::current_version()))
 }
 
-/// How `installed`, the installed copy's version, compares with `this`. `None` if nothing (else) is
-/// installed, or its version cannot be read: not known to be older, it is not replaced, which could go
-/// back a version, and not known to be as new, it is not run in this copy's place.
-fn compared(installed: io::Result<Option<Version>>, this: Version) -> Option<Ordering> {
-    installed
-        .inspect_err(|e| tracing::warn!("reading the installed copy's version: {e}"))
-        .ok()?
-        .map(|installed| installed.cmp(&this))
+/// Whether `exe` is `installed`, as written, without resolving either path as [`same_path`] must, which
+/// can fail. A copy that starts the installed one in its place checks this too: the installed copy
+/// would otherwise start itself, over and over.
+#[must_use]
+pub fn is_itself(exe: &Path, installed: &Path) -> bool {
+    exe.as_os_str().eq_ignore_ascii_case(installed)
 }
 
 /// What a release up to 0.2.2 counts as: those carry no version, and every build that can ask is newer.
@@ -265,14 +253,7 @@ pub fn deploy(payload: Option<&Payload>, _lock: &SetupLock) -> anyhow::Result<Pa
     let mut scm = Scm::open(&target)?;
     transact(payload, &target, &mut scm, rename_patiently)?;
     tracing::info!(dir = %target.display(), "installed and started the service");
-    let tray = target.join("autogamma.exe");
-    // Made again by every repair and update, should it have been deleted. Without it the installation
-    // works as well, only autogamma is harder to find after Exit.
-    let shortcut = || -> anyhow::Result<()> { Ok(start_menu::create(&start_menu::path()?, &tray)?) };
-    if let Err(e) = shortcut() {
-        tracing::warn!("adding autogamma to the Start menu: {e:#}");
-    }
-    Ok(tray)
+    Ok(target.join("autogamma.exe"))
 }
 
 /// The service manager steps [`transact`] takes, so tests can fail each one.
@@ -460,10 +441,31 @@ pub fn list_in_installed_apps() -> anyhow::Result<()> {
         return Ok(());
     }
     let dir = install_dir()?;
+    list(&mut installed_apps::Registry::installed_apps(), &dir, crate::VERSION, || {
+        let tray = dir.join("autogamma.exe");
+        let shortcut = || -> anyhow::Result<()> { Ok(start_menu::create(&start_menu::path()?, &tray)?) };
+        if let Err(e) = shortcut() {
+            tracing::warn!("adding autogamma to the Start menu: {e:#}");
+        }
+    })
+}
+
+/// Makes `entry` list autogamma `version`, installed in `dir`. A version it did not list before (a
+/// first install, an update) also gets its Start menu shortcut (`add_shortcut`): here, rather than in
+/// setup, since an update from 0.3.0 is set up by 0.3.0. Only then, so a shortcut the user deleted does
+/// not come back at every start.
+fn list(
+    entry: &mut impl installed_apps::Store,
+    dir: &Path,
+    version: &str,
+    add_shortcut: impl FnOnce(),
+) -> anyhow::Result<()> {
+    if entry.get("DisplayVersion") != Some(installed_apps::Value::Text(version.into())) {
+        add_shortcut();
+    }
     let size =
         BINARIES.iter().filter_map(|name| std::fs::metadata(dir.join(name)).ok()).map(|m| m.len()).sum();
-    let mut entry = installed_apps::Registry::installed_apps();
-    installed_apps::sync(&mut entry, &installed_apps::values(&dir, crate::VERSION, size))
+    installed_apps::sync(entry, &installed_apps::values(dir, version, size))
         .context("listing autogamma in Installed apps")
 }
 
@@ -975,25 +977,25 @@ mod tests {
     use crate::scratch::Scratch;
 
     #[test]
-    fn a_download_replaces_an_older_installation_and_stands_back_for_any_other() {
-        let version = |s: &str| s.parse::<Version>().unwrap();
+    fn the_installed_copy_is_itself_however_its_path_is_written() {
         let tray = Path::new(r"C:\Program Files\autogamma\autogamma.exe");
-        // What a 0.4.0 download does with the version installed: replace it, or start it instead.
-        let run = |installed: io::Result<Option<&str>>| {
-            let compared = compared(installed.map(|v| v.map(version)), version("0.4.0"));
-            let download = Path::new(r"C:\Downloads\autogamma.exe");
-            (compared == Some(Ordering::Less), instead(download, tray.to_owned(), compared).is_some())
-        };
-        assert_eq!(run(Ok(Some("0.3.0"))), (true, false), "upgraded");
-        // Rather than a second tray, from Downloads, beside the installed copy's service.
-        assert_eq!(run(Ok(Some("0.4.0"))), (false, true), "the same version");
-        assert_eq!(run(Ok(Some("0.5.0"))), (false, true), "a newer one");
-        // Nothing to stand back for, or nothing known about it: the download is the tray, as before.
-        assert_eq!(run(Ok(None)), (false, false));
-        assert_eq!(run(Err(io::ErrorKind::InvalidData.into())), (false, false));
-        // The installed copy never stands back for itself, however its path is written.
-        let itself = Path::new(r"c:\program files\AUTOGAMMA\autogamma.exe");
-        assert_eq!(instead(itself, tray.to_owned(), Some(Ordering::Equal)), None);
+        assert!(is_itself(Path::new(r"c:\program files\AUTOGAMMA\autogamma.exe"), tray));
+        assert!(!is_itself(Path::new(r"C:\Downloads\autogamma.exe"), tray));
+    }
+
+    #[test]
+    fn a_version_new_to_installed_apps_adds_the_start_menu_shortcut_and_no_other_start_does() {
+        let dir = Scratch::new("listed");
+        installed(&dir);
+        let mut entry = installed_apps::Fake::default();
+        let mut added = Vec::new();
+        // A first install, and an update, even one an earlier version's helper made.
+        for version in ["0.4.0", "0.4.0", "0.5.0", "0.5.0"] {
+            list(&mut entry, &dir.0, version, || added.push(version)).unwrap();
+        }
+        // Not every start, nor a repair: a shortcut the user deleted stays deleted.
+        assert_eq!(added, ["0.4.0", "0.5.0"]);
+        assert_eq!(entry.values.get("DisplayVersion"), Some(&installed_apps::Value::Text("0.5.0".into())));
     }
 
     #[test]

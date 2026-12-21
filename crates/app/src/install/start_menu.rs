@@ -4,23 +4,21 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
-    IPersistFile,
-};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile};
 use windows::Win32::UI::Shell::{FOLDERID_CommonPrograms, IShellLinkW, ShellLink};
 use windows::core::{HSTRING, Interface as _};
 
-use crate::win::known_folder;
+use crate::win::{ComApartment, known_folder};
 
 /// `%ProgramData%\Microsoft\Windows\Start Menu\Programs\autogamma.lnk`.
 pub(super) fn path() -> io::Result<PathBuf> {
     Ok(known_folder(&FOLDERID_CommonPrograms)?.join("autogamma.lnk"))
 }
 
-/// Makes `link` a shortcut that starts `exe`, replacing whatever is there.
+/// Makes `link` a shortcut that starts `exe`, replacing whatever is there. The service does, on the
+/// thread it starts on, which has no COM until this enters it, and none after.
 pub(super) fn create(link: &Path, exe: &Path) -> windows::core::Result<()> {
-    let _com = Com::init()?;
+    let _com = ComApartment::sta();
     let shortcut = shell_link()?;
     // SAFETY: a valid string, for the length of the call.
     unsafe { shortcut.SetPath(&HSTRING::from(exe.as_os_str())) }?;
@@ -42,29 +40,10 @@ pub(super) fn remove(link: &Path) -> io::Result<()> {
     }
 }
 
-/// A new, empty shell link object. COM must be initialized on this thread.
+/// A new, empty shell link object. COM must be entered on this thread.
 fn shell_link() -> windows::core::Result<IShellLinkW> {
-    // SAFETY: the shell's own in-process class, created on a thread with COM initialized.
+    // SAFETY: the shell's own in-process class, created on a thread in COM.
     unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER) }
-}
-
-/// COM, initialized on this thread until dropped.
-struct Com;
-
-impl Com {
-    fn init() -> windows::core::Result<Self> {
-        // SAFETY: no preconditions. Success (S_FALSE included, already initialized) is balanced by the
-        // drop below.
-        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.ok()?;
-        Ok(Self)
-    }
-}
-
-impl Drop for Com {
-    fn drop(&mut self) {
-        // SAFETY: balances the successful CoInitializeEx in `init`, on the same thread.
-        unsafe { CoUninitialize() };
-    }
 }
 
 #[cfg(test)]
@@ -76,7 +55,7 @@ mod tests {
 
     /// What the shortcut at `link` starts, read back the way the shell reads it.
     fn target(link: &Path) -> PathBuf {
-        let _com = Com::init().unwrap();
+        let _com = ComApartment::sta();
         let shortcut = shell_link().unwrap();
         // SAFETY: a valid path, for the length of the call.
         unsafe { shortcut.cast::<IPersistFile>().unwrap().Load(&HSTRING::from(link.as_os_str()), STGM_READ) }
@@ -96,7 +75,7 @@ mod tests {
         create(&link, &installed).unwrap();
         assert_eq!(target(&link), installed);
 
-        // A repair or an update makes it again over one that no longer leads there.
+        // An update makes it again over one that no longer leads there.
         let elsewhere = menu.0.join("elsewhere.exe");
         std::fs::copy(&installed, &elsewhere).unwrap();
         create(&link, &elsewhere).unwrap();
