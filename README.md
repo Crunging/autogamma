@@ -54,32 +54,34 @@ Requires Windows 11 with HDR turned on for at least one display.
 1. Download `autogamma.exe` from the [latest release](https://github.com/Crunging/autogamma/releases/latest),
    or build it (see below).
 2. Run it and approve the administrator prompt. This copies the `autogamma.exe` you ran, and nothing
-   else from its folder, to `C:\Program Files\autogamma`, registers the `autogamma` service, starts
-   autogamma with Windows and lists it under **Settings > Apps > Installed apps**. It then runs from
-   the notification area. `autogamma-cli.exe` is installed beside it by the next update, which checks
-   every file it installs; until then, run it from where you downloaded it.
+   else from its folder, to `C:\Program Files\autogamma`, registers the `autogamma` service and starts
+   autogamma with Windows. The service adds autogamma to the Start menu and lists it under
+   **Settings > Apps > Installed apps**. autogamma then runs from the notification area.
+   `autogamma-cli.exe` is installed beside it by the next update, which checks every file it installs;
+   until then, run it from where you downloaded it.
 
 If you decline the prompt, autogamma offers it once more; after that, **Set up background service…** in
 its menu does it.
 
 **Uninstall** from **Settings > Apps > Installed apps**, or with **Uninstall autogamma…** in its menu.
-Either way the service, the installed files, the Installed apps entry and Start with Windows go, gamma
-returns to normal and autogamma closes. Windows deletes `autogamma.exe` at the next restart if it was
-still running. Your settings file and the logs are kept.
+Either way the service, the installed files, the Start menu shortcut, the Installed apps entry and
+Start with Windows go, gamma returns to normal and autogamma closes. Windows deletes `autogamma.exe` at
+the next restart if it was still running. Your settings file and the logs are kept.
 
 **Updates:** once a day autogamma checks this repository's releases. When a newer one is out, the menu
 offers **Update to autogamma X.Y.Z…**; nothing is downloaded or installed until you choose it and
 approve the administrator prompt. Every release carries a manifest signed with the project's
 [minisign](https://jedisct1.github.io/minisign/) key, and the installed copy verifies that signature
 and each file's SHA-256 before replacing anything. Turn the daily check off under **Updates** in the
-menu, or with `check_for_updates = false` in the settings file.
+menu, or with `check_for_updates = false` in the settings file. It also pauses while the settings file
+has an error.
 
 **Upgrading by hand:** running a newer `autogamma.exe` that you downloaded yourself replaces an older
 installed copy. Approve the administrator prompt, and the installed version closes and the new one
 takes over from `C:\Program Files\autogamma`. This installs the file you ran without checking it against
 the signed manifest, as a first install does, and removes an installed `autogamma-cli.exe` until the next
-update brings the matching one. Running a download of the same or an older version does not replace the
-installed copy, and an older version is never installed over a newer one: to go back, uninstall first.
+update brings the matching one. Running a download of the same or an older version starts the installed
+copy instead, and an older version is never installed over a newer one: to go back, uninstall first.
 
 Settings live in `%APPDATA%\autogamma\config.toml` (also reachable from the menu). If an edit leaves
 an error in it, the menu says on which line and nothing overwrites the file; the fix applies within
