@@ -236,6 +236,12 @@ impl Entry {
     }
 }
 
+/// The owner and DACL of what is at `path`, for tests of what other modules make.
+#[cfg(test)]
+pub(crate) fn security_of(path: &Path) -> io::Result<(String, String)> {
+    Entry::open(path).map_err(io::Error::other)?.security()
+}
+
 fn sid_string(sid: PSID) -> io::Result<String> {
     let mut text = PWSTR::null();
     // SAFETY: `sid` is a valid SID; `text` receives a LocalAlloc'd string.
