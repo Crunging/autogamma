@@ -702,11 +702,13 @@ impl<D: RampDevice> GammaController<D> {
         shown
     }
 
-    /// Starts the pacing of every guarded display's pending rewrite over: the next check writes
-    /// it, and a miss waits [`RETRY_FIRST`] again rather than up to [`RETRY_MAX`]. Call this once
-    /// display events settle, when a display that ignored writes may take them again.
+    /// Starts the pacing of every guarded display's pending rewrite, and of every leftover look,
+    /// over: the next check tries again, and a miss waits [`RETRY_FIRST`] again rather than up to
+    /// [`RETRY_MAX`]. Call this once display events settle, when a display that ignored writes or
+    /// reads may take them again.
     pub fn restart_retries(&mut self) {
-        for retry in self.guarded.values_mut().filter_map(|guard| guard.retry.as_mut()) {
+        let guards = self.guarded.values_mut().filter_map(|guard| guard.retry.as_mut());
+        for retry in guards.chain(self.unseen.values_mut().map(|unseen| &mut unseen.retry)) {
             retry.restart();
         }
     }
@@ -1676,6 +1678,23 @@ mod tests {
         assert_eq!(looked_at, [0, 1, 3, 7]);
         assert!(ctl.device.on(&d1.gdi_name).is_identity());
         assert!(!ctl.owes_identity());
+    }
+
+    #[test]
+    fn a_leftover_look_is_not_kept_waiting_once_the_displays_settle() {
+        let (mut ctl, d1) = (controller(), display(1));
+        ctl.device.hardware.insert(d1.gdi_name.clone(), correction());
+        ctl.device.unreadable = true;
+        assert!(ctl.release_if_ours(&d1).is_err());
+        ctl.device.unreadable = false;
+        // Looks at 0, 1 and 3 fail, and the next would wait until 7.
+        ctl.device.failed_reads = 3;
+        for second in 0..=3 {
+            ctl.verify_and_restore(at(second));
+        }
+        ctl.restart_retries();
+        ctl.verify_and_restore(at(4));
+        assert!(ctl.device.on(&d1.gdi_name).is_identity());
     }
 
     #[test]
