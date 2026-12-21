@@ -36,8 +36,18 @@ jobs:
       - name: Test
         run: cargo test --workspace --locked
 
+      # What only the built executables show (imports from System32 only, icon, version, manifest),
+      # read back from release builds, which link with LTO. Before Build: the test build has the
+      # dev-dependencies' features too, and overwrites target/release.
+      - name: Test the release executables
+        run: cargo test --release --locked --package autogamma --test dll_search --test resources
+
       - name: Build
         run: cargo build --release --locked --package autogamma
+
+      # So that nothing is compiled, and no build script run, once the key is in the environment.
+      - name: Build the signing tool
+        run: cargo build --locked --package xtask
 
       - name: Sign
         shell: bash
@@ -46,7 +56,7 @@ jobs:
         run: |
           mkdir dist
           cp target/release/autogamma.exe target/release/autogamma-cli.exe dist/
-          cargo xtask sign-release --dir dist --tag "$GITHUB_REF_NAME"
+          target/debug/xtask.exe sign-release --dir dist --tag "$GITHUB_REF_NAME"
 
       - name: Publish
         shell: bash
