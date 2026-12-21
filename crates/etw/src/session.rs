@@ -177,8 +177,8 @@ fn stale_gone(stopped: Result<SessionStats, EtwError>) -> Result<(), EtwError> {
 }
 
 /// The most buffers a session may have on a machine with `processors` logical processors. ETW reserves
-/// two per processor, and raises a maximum below that to it: a fixed maximum would leave nothing for
-/// bursts with 32 processors.
+/// at least two per processor and only promises a maximum at least that, so room for bursts is counted
+/// on top of them.
 const fn max_buffers(processors: u32) -> u32 {
     2 * processors + BURST_BUFFERS
 }
