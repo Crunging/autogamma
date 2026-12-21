@@ -19,13 +19,12 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, bail};
 use autogamma_release::Version;
 use windows::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, ERROR_SHARING_VIOLATION, ERROR_SUCCESS,
-    GENERIC_WRITE, HANDLE,
+    ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, ERROR_SHARING_VIOLATION, ERROR_SUCCESS, GENERIC_WRITE, HANDLE,
 };
 use windows::Win32::Security::SECURITY_ATTRIBUTES;
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, DELETE, FILE_FLAG_DELETE_ON_CLOSE, FILE_SHARE_NONE, FILE_SHARE_READ,
-    MOVEFILE_DELAY_UNTIL_REBOOT, MoveFileExW, OPEN_ALWAYS,
+    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_NONE, FILE_SHARE_READ, MOVEFILE_DELAY_UNTIL_REBOOT,
+    MoveFileExW, OPEN_ALWAYS,
 };
 use windows::Win32::System::Registry::{
     HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
@@ -743,10 +742,12 @@ fn delete_at_reboot(path: &Path) {
 /// session or copy of autogamma started them. A helper that is cancelled or crashes lets go with its
 /// process.
 ///
-/// A file no one else may open while it is held, in the service's log folder, where only SYSTEM and
-/// Administrators can make one. It is deleted once let go of. One the deletion never reached (the PC
-/// lost power while it was held) lets only SYSTEM and Administrators open it, so a user who may read
-/// that folder cannot hold it open in every later helper's way.
+/// `setup.lock` in the service's log folder, opened with no sharing. Only SYSTEM and Administrators can
+/// make files there, and this one is owned by Administrators and opens for nothing to anyone else, so
+/// no one else can hold it open in a helper's way. Anyone who may list the folder can still open it for
+/// its attributes (NTFS allows that whatever the DACL), but that does not stand in an exclusive open's
+/// way. So the file stays between setups: deleted on close, it would be left pending deletion, which
+/// refuses every open, for as long as such a handle was held.
 #[derive(Debug)]
 pub struct SetupLock {
     /// `None` without a folder safe to keep it in (see [`take`](Self::take)).
@@ -758,8 +759,9 @@ pub struct SetupLock {
 /// to start again).
 const LOCK_PATIENCE: Duration = Duration::from_mins(2);
 
-/// SYSTEM and Administrators only, not the folder's Users read: see [`SetupLock`].
-const LOCK_SDDL: &str = "D:P(A;;FA;;;SY)(A;;FA;;;BA)";
+/// Owned by Administrators, as the folder is, so an administrator's own unelevated programs do not get
+/// to change it as its owner; for SYSTEM and Administrators only, not the folder's Users read.
+const LOCK_SDDL: &str = "O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)";
 
 impl SetupLock {
     /// Takes the lock, waiting a while for another helper to let go of it. Needs elevation.
@@ -794,24 +796,19 @@ impl SetupLock {
             let opened = unsafe {
                 CreateFileW(
                     &HSTRING::from(path.as_os_str()),
-                    GENERIC_WRITE.0 | DELETE.0,
+                    GENERIC_WRITE.0,
                     FILE_SHARE_NONE,
                     Some(&raw const attributes),
                     OPEN_ALWAYS,
-                    FILE_FLAG_DELETE_ON_CLOSE,
+                    FILE_ATTRIBUTE_NORMAL,
                     None,
                 )
             };
             match opened {
                 // SAFETY: a fresh handle we exclusively own.
                 Ok(handle) => return Ok(Self { _file: Some(unsafe { Owned::new(handle) }) }),
-                // Held by another helper, or let go of but not deleted yet, something else (antivirus,
-                // say) having it open still.
-                Err(e)
-                    if [ERROR_SHARING_VIOLATION, ERROR_ACCESS_DENIED]
-                        .iter()
-                        .any(|code| e.code() == code.to_hresult()) =>
-                {
+                // Held by another helper.
+                Err(e) if e.code() == ERROR_SHARING_VIOLATION.to_hresult() => {
                     if Instant::now() >= deadline {
                         bail!("another autogamma setup is still running. Try again once it has finished.");
                     }
@@ -1308,19 +1305,21 @@ mod tests {
         assert_eq!(std::fs::read_to_string(dir.0.join("autogamma.exe")).unwrap(), "this");
     }
 
+    /// A lock file of the test's own in `dir`. Only an elevated process may make one owned by
+    /// Administrators, and setup opens whatever file is there, as it is.
+    fn lock_file(dir: &Scratch) -> PathBuf {
+        let path = dir.0.join("setup.lock");
+        std::fs::write(&path, "").unwrap();
+        path
+    }
+
     #[test]
     fn a_second_setup_waits_for_the_first_and_gives_up_after_a_while() {
         let dir = Scratch::new("setup-lock");
+        lock_file(&dir);
         let first = SetupLock::take_in(&dir.0, Duration::ZERO).unwrap();
         let busy = SetupLock::take_in(&dir.0, Duration::from_millis(300)).unwrap_err();
         assert!(format!("{busy:#}").contains("another autogamma setup"), "{busy:#}");
-        // Should it outlast its helper (the PC losing power), only SYSTEM and Administrators may open it.
-        match crate::protected_dir::security_of(&dir.0.join("setup.lock")) {
-            // Elevated, as setup is.
-            Ok((_, dacl)) => assert_eq!(dacl, LOCK_SDDL),
-            // Not, as a standard user is not: not even for its security, which no share mode refuses.
-            Err(e) => assert!(!is_elevated(), "{e}"),
-        }
 
         // The first finishes (or is cancelled, or crashes: its process lets go all the same) while the
         // second waits.
@@ -1331,8 +1330,37 @@ mod tests {
         std::thread::sleep(Duration::from_millis(300));
         drop(first);
         waiting.join().unwrap().unwrap();
-        // Nothing is left for anyone to hold open in the next helper's way.
-        assert!(dir.names().is_empty(), "{:?}", dir.names());
+        assert_eq!(dir.names(), ["setup.lock"], "kept for the next setup");
+    }
+
+    #[test]
+    fn a_handle_to_the_lock_files_attributes_does_not_stand_in_a_setups_way() {
+        let dir = Scratch::new("setup-lock-attributes");
+        let path = lock_file(&dir);
+        let first = SetupLock::take_in(&dir.0, Duration::ZERO).unwrap();
+        // What anyone who may list the folder may open, whatever the file's DACL, and keep open.
+        let attributes = std::fs::OpenOptions::new()
+            .access_mode(windows::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES.0)
+            .open(&path)
+            .unwrap();
+        drop(first);
+        SetupLock::take_in(&dir.0, Duration::ZERO).expect("the next setup is not held up");
+        drop(attributes);
+    }
+
+    /// Needs a process that may make a file owned by Administrators: an elevated one, as setup is and
+    /// as in CI.
+    #[test]
+    fn the_lock_file_is_owned_and_opened_by_administrators_and_system_alone() {
+        if !is_elevated() {
+            assert!(std::env::var_os("CI").is_none(), "CI runs elevated, so this must run there");
+            eprintln!("skipped: needs an elevated process");
+            return;
+        }
+        let dir = Scratch::new("setup-lock-security");
+        let _lock = SetupLock::take_in(&dir.0, Duration::ZERO).unwrap();
+        let (owner, dacl) = crate::protected_dir::security_of(&dir.0.join("setup.lock")).unwrap();
+        assert_eq!((owner.as_str(), dacl.as_str()), ("S-1-5-32-544", "D:P(A;;FA;;;SY)(A;;FA;;;BA)"));
     }
 
     #[test]
