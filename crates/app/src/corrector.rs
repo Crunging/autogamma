@@ -313,16 +313,9 @@ impl<D: RampDevice> Corrector<D> {
         self.gamma.release_if_ours(display)
     }
 
-    /// Restores identity everywhere we wrote. Call on shutdown and pause.
-    pub fn release_all(&mut self) -> Vec<(DisplayId, RampError)> {
-        self.fades.clear();
-        self.asked.clear();
-        self.gamma.release_all()
-    }
-
-    /// Restores identity everywhere we wrote, as [`Self::release_all`] does, and on each of
-    /// `displays` that shows a correction this app makes though this run did not write it (one a
-    /// crashed run left behind), leaving any other ramp alone.
+    /// Restores identity everywhere we wrote, and on each of `displays` that shows a correction this
+    /// app makes though this run did not write it (one a crashed run left behind), leaving any other
+    /// ramp alone.
     pub fn release_all_and_leftovers<'a>(
         &mut self,
         displays: impl IntoIterator<Item = &'a Display>,
@@ -668,7 +661,7 @@ mod tests {
         let mut b = bench();
         b.leave(full(200.0));
         assert!(b.corrector.fade_to(&b.screen, Correction::Off, b.t0).unwrap());
-        assert!(b.corrector.release_all().is_empty());
+        assert!(b.corrector.release_all_and_leftovers(&[]).is_empty());
         assert!(b.shown().is_identity());
     }
 
@@ -679,7 +672,7 @@ mod tests {
         assert!(!b.corrector.fade_to(&b.screen, Correction::On, b.t0).unwrap());
         assert_eq!(b.written(), 0);
         assert!(b.corrector.is_correcting(&b.screen.id));
-        assert!(b.corrector.release_all().is_empty());
+        assert!(b.corrector.release_all_and_leftovers(&[]).is_empty());
         assert!(b.shown().is_identity());
     }
 
@@ -854,7 +847,7 @@ mod tests {
         b.corrector.release(&b.screen).unwrap();
         assert_eq!(b.corrector.asked(&b.screen.id), None);
         b.corrector.apply(&b.screen, Correction::On).unwrap();
-        assert!(b.corrector.release_all().is_empty());
+        assert!(b.corrector.release_all_and_leftovers(&[]).is_empty());
         assert_eq!(b.corrector.asked(&b.screen.id), None);
         b.corrector.apply(&b.screen, Correction::On).unwrap();
         b.corrector.update_displays(&[]);
