@@ -137,9 +137,21 @@ impl<D: RampDevice> Corrector<D> {
     ///
     /// A fade whose step fails is not carried on through more failing writes: it is finished at
     /// once, and reported if that fails too.
-    pub fn step(&mut self, now: Instant) -> (Vec<(DisplayId, RampError)>, Option<Duration>) {
+    ///
+    /// A fade on a display `held` names waits where it is, writing nothing, for as long as it is
+    /// held: that display may not be where its GDI name points any more.
+    pub fn step(
+        &mut self,
+        now: Instant,
+        held: impl Fn(&DisplayId) -> bool,
+    ) -> (Vec<(DisplayId, RampError)>, Option<Duration>) {
         let mut failed = Vec::new();
         for mut fade in std::mem::take(&mut self.fades) {
+            if held(&fade.display.id) {
+                fade.moved = now;
+                self.fades.push(fade);
+                continue;
+            }
             let part = now.saturating_duration_since(fade.moved).as_secs_f64() / FADE.as_secs_f64();
             fade.moved = now;
             fade.steps += 1;
@@ -476,7 +488,7 @@ mod tests {
 
         /// Steps the fades at `after` from the start. Returns whether they are all done, none failed.
         fn step(&mut self, after: Duration) -> bool {
-            let (failed, wait) = self.corrector.step(self.t0 + after);
+            let (failed, wait) = self.corrector.step(self.t0 + after, |_| false);
             assert!(failed.is_empty(), "{failed:?}");
             assert!(wait.is_none_or(|wait| wait == FADE_STEP));
             wait.is_none()
@@ -638,7 +650,7 @@ mod tests {
         b.ramps.0.borrow_mut().ignore_writes = true;
         b.corrector.fade_to(&b.screen, Correction::Off, b.t0).unwrap();
         assert!(!b.step(FADE / 4));
-        let (failed, _) = b.corrector.step(b.t0 + FADE / 2);
+        let (failed, _) = b.corrector.step(b.t0 + FADE / 2, |_| false);
         assert_eq!(failed.len(), 1);
         assert!(b.corrector.is_releasing(&b.screen.id));
         // The decision is handed out again meanwhile (a settings change, say).
@@ -652,6 +664,27 @@ mod tests {
         b.corrector.verify_and_restore(|_| false);
         assert!(b.shown().is_identity());
         assert!(!b.corrector.owes_identity());
+    }
+
+    #[test]
+    fn a_fade_on_a_held_display_waits_where_it_is() {
+        let mut b = bench();
+        b.corrector.fade_to(&b.screen, Correction::On, b.t0).unwrap();
+        assert!(!b.step(FADE / 4));
+        let a_quarter = b.shown();
+        let written = b.written();
+        // The display's GDI name may point at another display for now.
+        let (failed, wait) = b.corrector.step(b.t0 + FADE / 2, |_| true);
+        assert_eq!((failed.len(), wait), (0, Some(FADE_STEP)));
+        assert_eq!(b.written(), written, "nothing is written while it is held");
+        // Let go, it carries on from a quarter of the way, not from where the time would have
+        // taken it.
+        assert!(!b.step(FADE * 3 / 4));
+        let half = b.shown().max_abs_diff(&GammaRamp::IDENTITY);
+        assert!(half > a_quarter.max_abs_diff(&GammaRamp::IDENTITY) && half < full_depth());
+        assert!(!b.step(FADE), "it ends as much later as it waited");
+        assert!(b.step(FADE * 5 / 4));
+        assert_eq!(b.shown(), full(200.0));
     }
 
     #[test]
@@ -796,7 +829,7 @@ mod tests {
         b.corrector.fade_to(&b.screen, Correction::On, b.t0).unwrap();
         assert!(!b.step(FADE / 4));
         b.ramps.0.borrow_mut().reject_writes = true;
-        let (failed, wait) = b.corrector.step(b.t0 + FADE / 2);
+        let (failed, wait) = b.corrector.step(b.t0 + FADE / 2, |_| false);
         assert_eq!(failed.iter().map(|(id, _)| id).collect::<Vec<_>>(), [&b.screen.id]);
         assert_eq!(wait, None, "a fade is not carried on through writes that fail");
         assert!(!b.corrector.is_fading());
@@ -836,7 +869,7 @@ mod tests {
         b.corrector.fade_to(&b.screen, Correction::Off, b.t0).unwrap();
         assert!(!b.step(FADE / 4));
         b.ramps.0.borrow_mut().unreadable = true;
-        let (_, wait) = b.corrector.step(b.t0 + FADE / 2);
+        let (_, wait) = b.corrector.step(b.t0 + FADE / 2, |_| false);
         assert_eq!(wait, None);
         assert!(b.shown().is_identity());
     }
@@ -849,7 +882,7 @@ mod tests {
         b.corrector.fade_to(&b.screen, Correction::Off, b.t0).unwrap();
         assert!(!b.step(FADE / 4));
         // The steps do not show, so the fade ends, and identity does not show either.
-        let (failed, wait) = b.corrector.step(b.t0 + FADE / 2);
+        let (failed, wait) = b.corrector.step(b.t0 + FADE / 2, |_| false);
         assert_eq!((failed.len(), wait), (1, None));
         assert!(b.corrector.is_releasing(&b.screen.id));
         assert_eq!(
@@ -878,7 +911,7 @@ mod tests {
         }
         b.ramps.0.borrow_mut().ignore_writes = true;
         for at in (half + 10..=half + 50).step_by(10) {
-            let _ = b.corrector.step(b.t0 + ms(at));
+            let _ = b.corrector.step(b.t0 + ms(at), |_| false);
         }
         b.ramps.0.borrow_mut().ignore_writes = false;
         assert!(!b.corrector.is_fading());
@@ -905,7 +938,7 @@ mod tests {
                 for at in (10..=1000).step_by(10) {
                     b.ramps.0.borrow_mut().ignore_writes = at > last_shown && at <= last_shown + dropped;
                     if b.corrector.is_fading() {
-                        let _ = b.corrector.step(b.t0 + ms(at));
+                        let _ = b.corrector.step(b.t0 + ms(at), |_| false);
                     }
                     if at % 100 == 0 {
                         b.corrector.verify_and_restore(|_| false);

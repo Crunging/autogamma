@@ -9,7 +9,7 @@ use std::fmt;
 use std::io;
 use std::ptr;
 
-use tracing::{debug, warn};
+use tracing::debug;
 use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO, DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL,
     DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
@@ -109,6 +109,7 @@ pub struct Display {
     pub hdr: bool,
     /// The SDR content brightness in nits (Windows' "SDR content brightness" slider),
     /// [sanitized](sanitize_sdr_white). [`DEFAULT_SDR_WHITE_NITS`] if Windows does not report it.
+    /// Where it cannot be read, the level last known for the display (see [`active_displays`]).
     pub sdr_white_nits: f64,
 }
 
@@ -124,17 +125,37 @@ pub enum EnumerateError {
     /// `EnumDisplayMonitors` failed.
     #[error("could not enumerate desktop monitors")]
     EnumMonitors(#[source] io::Error),
+    /// A display's GDI source name, monitor identity or HDR state could not be read, as can happen
+    /// while the topology changes: what it is now is not known. Holds the displays that were read
+    /// in full.
+    #[error("some displays could not be read in full")]
+    Incomplete(Vec<Display>),
 }
 
-/// Enumerates the active displays, in display-configuration path order.
+/// Enumerates the active displays, in display-configuration path order. `known` is the displays
+/// as last read: a display whose SDR white level cannot be read now keeps the one it had there.
 ///
 /// A display cloned to several monitors appears once per monitor, and the entries share
-/// `gdi_name` and `hmonitor`. A path whose GDI source cannot be resolved is skipped with a
-/// warning: without a GDI name there is nothing to read or write.
-pub fn active_displays() -> Result<Vec<Display>, EnumerateError> {
+/// `gdi_name` and `hmonitor`.
+///
+/// # Errors
+///
+/// [`EnumerateError::Incomplete`] if a display could not be read in full. One taken for another
+/// display (its GDI name for its identity, SDR for its HDR state) would look like a change that
+/// never happened.
+pub fn active_displays(known: &[Display]) -> Result<Vec<Display>, EnumerateError> {
     let paths = query_active_paths()?;
     let monitors = desktop_monitors()?;
-    Ok(paths.iter().filter_map(|path| describe(path, &monitors)).collect())
+    let mut complete = true;
+    let displays = paths
+        .iter()
+        .filter_map(|path| {
+            let display = describe(path, &monitors, known);
+            complete &= display.is_some();
+            display
+        })
+        .collect();
+    if complete { Ok(displays) } else { Err(EnumerateError::Incomplete(displays)) }
 }
 
 /// The first display shown on desktop monitor `hmonitor` (e.g. from `MonitorFromWindow`).
@@ -146,18 +167,19 @@ pub fn display_for_monitor(displays: &[Display], hmonitor: isize) -> Option<&Dis
     displays.iter().find(|display| display.hmonitor == hmonitor)
 }
 
-fn describe(path: &DISPLAYCONFIG_PATH_INFO, monitors: &[DesktopMonitor]) -> Option<Display> {
+/// The display on `path`, or `None` if it cannot be read in full.
+fn describe(
+    path: &DISPLAYCONFIG_PATH_INFO,
+    monitors: &[DesktopMonitor],
+    known: &[Display],
+) -> Option<Display> {
     let source = &path.sourceInfo;
     let target = &path.targetInfo;
 
     let gdi_name = match device_info::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>(source.adapterId, source.id) {
         Ok(name) => from_wide_buf(&name.viewGdiDeviceName),
         Err(error) => {
-            warn!(
-                code = error.0,
-                source = source.id,
-                "skipping a display whose GDI source name is unavailable"
-            );
+            debug!(code = error.0, source = source.id, "GDI source name unavailable");
             return None;
         }
     };
@@ -169,9 +191,10 @@ fn describe(path: &DISPLAYCONFIG_PATH_INFO, monitors: &[DesktopMonitor]) -> Opti
             }
             Err(error) => {
                 debug!(code = error.0, %gdi_name, "target name unavailable");
-                (String::new(), String::new())
+                return None;
             }
         };
+    let hdr = hdr_active(target.adapterId, target.id)?;
     let id = DisplayId(if device_path.is_empty() { gdi_name.clone() } else { device_path });
     let friendly_name = if edid_name.is_empty() { gdi_name.clone() } else { edid_name };
 
@@ -181,14 +204,24 @@ fn describe(path: &DISPLAYCONFIG_PATH_INFO, monitors: &[DesktopMonitor]) -> Opti
     }
 
     Some(Display {
-        id,
         friendly_name,
         hmonitor: monitor.map_or(0, |monitor| monitor.handle.0.addr().cast_signed()),
         rect: monitor.map_or_else(Rect::default, |monitor| monitor.rect),
-        hdr: hdr_active(target.adapterId, target.id),
-        sdr_white_nits: sdr_white_nits(target.adapterId, target.id),
+        hdr,
+        sdr_white_nits: sdr_white_nits(target.adapterId, target.id)
+            .unwrap_or_else(|| known_white(known, &id)),
+        id,
         gdi_name,
     })
+}
+
+/// The SDR white level `known` has for display `id`, for when it cannot be read now:
+/// [`DEFAULT_SDR_WHITE_NITS`] for a display not read before.
+fn known_white(known: &[Display], id: &DisplayId) -> f64 {
+    known
+        .iter()
+        .find(|display| display.id == *id)
+        .map_or(DEFAULT_SDR_WHITE_NITS, |display| display.sdr_white_nits)
 }
 
 /// The active paths, retried when the topology changes between sizing and filling the buffers.
@@ -204,6 +237,11 @@ fn query_active_paths() -> Result<Vec<DISPLAYCONFIG_PATH_INFO>, EnumerateError> 
         };
         if status != ERROR_SUCCESS {
             return Err(os_error(status));
+        }
+        // No display is on (a session without one): there is nothing to fill, and empty buffers
+        // are not worth handing to the API.
+        if path_count == 0 {
+            return Ok(Vec::new());
         }
 
         let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
@@ -232,41 +270,42 @@ fn query_active_paths() -> Result<Vec<DISPLAYCONFIG_PATH_INFO>, EnumerateError> 
     Err(EnumerateError::TopologyUnstable)
 }
 
-/// Whether the target is outputting HDR.
+/// Whether the target is outputting HDR. `None` if that cannot be read.
 ///
 /// Windows 11 24H2 added `DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2`, whose `activeColorMode`
 /// tells HDR from WCG (SDR with Auto Color Management) directly. On older builds the v1 query
 /// sets `advancedColorEnabled` for both. There, ACM also sets `wideColorEnforced`, which plain
 /// HDR does not.
-fn hdr_active(adapter: LUID, target_id: u32) -> bool {
+fn hdr_active(adapter: LUID, target_id: u32) -> Option<bool> {
     if let Ok(info) = device_info::<AdvancedColorInfo2>(adapter, target_id) {
-        return info.active_color_mode == ADVANCED_COLOR_MODE_HDR;
+        return Some(info.active_color_mode == ADVANCED_COLOR_MODE_HDR);
     }
     match device_info::<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>(adapter, target_id) {
         Ok(info) => {
             // SAFETY: both union variants are a plain u32 (a bitfield struct or its raw value),
             // so every bit pattern is a valid `value`.
             let flags = unsafe { info.Anonymous.value };
-            flags & ADVANCED_COLOR_ENABLED != 0 && flags & WIDE_COLOR_ENFORCED == 0
+            Some(flags & ADVANCED_COLOR_ENABLED != 0 && flags & WIDE_COLOR_ENFORCED == 0)
         }
         Err(error) => {
-            debug!(code = error.0, target_id, "advanced color state unavailable; assuming SDR");
-            false
+            debug!(code = error.0, target_id, "advanced color state unavailable");
+            None
         }
     }
 }
 
-/// The target's SDR white level in nits. Windows reports it in thousandths of 80 nits, and
-/// Gloam converts it as `value / 1000.0 * 80.0` (kept in that order for identical rounding).
-fn sdr_white_nits(adapter: LUID, target_id: u32) -> f64 {
+/// The target's SDR white level in nits, or `None` if it cannot be read. Windows reports it in
+/// thousandths of 80 nits, and Gloam converts it as `value / 1000.0 * 80.0` (kept in that order
+/// for identical rounding).
+fn sdr_white_nits(adapter: LUID, target_id: u32) -> Option<f64> {
     match device_info::<DISPLAYCONFIG_SDR_WHITE_LEVEL>(adapter, target_id) {
         Ok(level) if level.SDRWhiteLevel != 0 => {
-            sanitize_sdr_white(f64::from(level.SDRWhiteLevel) / 1000.0 * 80.0)
+            Some(sanitize_sdr_white(f64::from(level.SDRWhiteLevel) / 1000.0 * 80.0))
         }
-        Ok(_) => DEFAULT_SDR_WHITE_NITS,
+        Ok(_) => Some(DEFAULT_SDR_WHITE_NITS),
         Err(error) => {
             debug!(code = error.0, target_id, "SDR white level unavailable");
-            DEFAULT_SDR_WHITE_NITS
+            None
         }
     }
 }
@@ -433,6 +472,14 @@ mod tests {
     fn unmatched_displays_never_match_a_null_monitor() {
         let displays = [display("A", 0)];
         assert!(display_for_monitor(&displays, 0).is_none());
+    }
+
+    #[test]
+    fn a_white_level_that_cannot_be_read_is_the_one_last_known() {
+        let known = [Display { sdr_white_nits: 320.0, ..display("A", 0x10) }];
+        assert!((known_white(&known, &known[0].id) - 320.0).abs() < f64::EPSILON);
+        let new = DisplayId("B".to_owned());
+        assert!((known_white(&known, &new) - DEFAULT_SDR_WHITE_NITS).abs() < f64::EPSILON);
     }
 
     #[test]

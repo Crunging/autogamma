@@ -39,7 +39,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use autogamma_core::policy::Correction;
-use autogamma_display::{Display, DisplayId, active_displays};
+use autogamma_display::{Display, DisplayId, EnumerateError, active_displays};
 use windows::Win32::Foundation::{
     ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, WAIT_OBJECT_0, WPARAM,
 };
@@ -303,6 +303,11 @@ struct App {
     status: LinkStatus,
     desktop: Win32Desktop,
     displays: Vec<Display>,
+    /// Displays the last display scan did not show as they are in `displays` (the same identity at
+    /// the same GDI name), or could not read: until one does, nothing is written to them, as their
+    /// GDI name may point at another display now (a dock or a KVM switch hands names on). Taking a
+    /// correction off is the exception (see [`Corrector::verify_and_restore`]).
+    unconfirmed: Vec<DisplayId>,
     managed: Vec<DisplayId>,
     /// Whether `managed` must be worked out again at the next display scan that succeeds, whatever it
     /// finds. A settings change asks for it (an exclusion added or removed), and a scan that fails
@@ -364,12 +369,16 @@ impl App {
                 (None, Config::default())
             }
         };
-        let displays = active_displays();
+        let displays = active_displays(&[]);
         let display_error = displays.as_ref().err().map(ToString::to_string);
-        let displays = displays.unwrap_or_else(|e| {
-            tracing::error!("enumerating displays: {e}");
-            Vec::new()
-        });
+        let displays = match displays {
+            // Those that could not be read are found by the heartbeat's next scan.
+            Ok(displays) | Err(EnumerateError::Incomplete(displays)) => displays,
+            Err(e) => {
+                tracing::error!("enumerating displays: {e}");
+                Vec::new()
+            }
+        };
         let announced = updates::announced_file()
             .inspect_err(|e| tracing::warn!("no place to remember announced updates: {e}"))
             .ok();
@@ -400,6 +409,7 @@ impl App {
             desktop: Win32Desktop::new(),
             corrector,
             displays,
+            unconfirmed: Vec::new(),
             managed,
             recount: false,
             display_error: None,
@@ -586,7 +596,9 @@ impl App {
         if old.check_for_updates != self.config.check_for_updates {
             self.update_checks_changed();
         }
-        self.controller.reissue_all();
+        if redecides(&old, &self.config) {
+            self.controller.reissue_all();
+        }
         self.evaluate();
     }
 
@@ -773,9 +785,11 @@ impl App {
     /// Idempotent.
     ///
     /// Identity goes wherever a correction of ours may show: where this run wrote one, and where an
-    /// earlier run left one on a managed display.
+    /// earlier run left one on a managed display. The displays are read again first: a GDI name may
+    /// have passed to another display since the last scan.
     fn shutdown(&mut self, tries: u32) {
         self.leaving = true;
+        self.follow_displays();
         let managed: Vec<Display> =
             self.displays.iter().filter(|d| self.managed.contains(&d.id)).cloned().collect();
         for (id, e) in self.corrector.release_for_good(&managed, tries, EXIT_RETRY) {
@@ -791,6 +805,14 @@ impl App {
         // SAFETY: our window. A dialog it owns goes with it.
         let _ = unsafe { DestroyWindow(self.hwnd) };
     }
+}
+
+/// Whether going from settings `old` to `new` changes what the decisions made write, so each is
+/// made again: a new curve, or resuming. What the policy decides is decided again at every
+/// evaluation anyway, a change of excluded displays makes them again once the displays are read
+/// (see [`App::refresh_displays`]), and the other settings write nothing.
+fn redecides(old: &Config, new: &Config) -> bool {
+    old.gamma != new.gamma || old.paused != new.paused
 }
 
 /// A menu or dialog, ready to open.
@@ -1037,5 +1059,18 @@ mod tests {
         app.reload_config_if_changed();
         assert!(!says_unsaved(&app), "{:?}", app.status_lines());
         assert_eq!(app.config, Config { gamma: Gamma::G24, ..Config::default() });
+    }
+
+    #[test]
+    fn only_settings_that_change_what_is_written_decide_everything_again() {
+        let old = Config::default();
+        assert!(!redecides(&old, &old.clone()), "a reload that changes nothing");
+        assert!(!redecides(&old, &Config { check_for_updates: false, ..old.clone() }));
+        let mut policy = old.clone();
+        policy.policy.set_app_override("game.exe", Some(Correction::Off));
+        assert!(!redecides(&old, &policy), "decided again at every evaluation");
+        assert!(redecides(&old, &Config { gamma: Gamma::G24, ..old.clone() }));
+        assert!(redecides(&old, &Config { paused: true, ..old.clone() }));
+        assert!(redecides(&Config { paused: true, ..old.clone() }, &old));
     }
 }
