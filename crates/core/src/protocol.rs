@@ -20,7 +20,7 @@ use crate::video::VideoDecoded;
 use crate::{PresentationState, Stamped};
 
 /// Bumped on any incompatible change to [`ServerMessage`] or the types inside it.
-pub const PROTOCOL_VERSION: u16 = 5;
+pub const PROTOCOL_VERSION: u16 = 6;
 
 /// Snapshots are the largest messages; a few thousand objects is a few hundred KiB.
 const MAX_FRAME_LEN: usize = 16 << 20;
