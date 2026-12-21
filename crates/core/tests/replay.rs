@@ -196,7 +196,7 @@ fn apply(state: &mut PresentationState, video: &mut VideoActivity, stamped: &Sta
 fn replay(text: &str) -> Vec<(f64, PresentationMode)> {
     let fixture = parse(text);
     let desktop = FakeDesktop(&fixture);
-    let mut stabilizer: Stabilizer<()> = Stabilizer::new();
+    let mut stabilizer: Stabilizer<()> = Stabilizer::default();
     let mut state = PresentationState::new();
     let mut video = VideoActivity::new();
     for stamped in &fixture.starting {

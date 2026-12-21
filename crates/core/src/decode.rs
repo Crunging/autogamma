@@ -747,11 +747,12 @@ mod tests {
         let mut d = Vec::new();
         let ptrs = |d: &mut Vec<u8>, count: u8| (0..count).for_each(|_| push_ptr(d, width, 0xA));
         let u32s = push_u32s;
-        ptrs(&mut d, 4); // swapchain, factory, device, output
+        push_ptr(&mut d, width, 0x00AB_CDEF); // swapchain
+        ptrs(&mut d, 3); // factory, device, output
         d.extend([buffers, buffers]); // UserBackbufferCount, BackbufferCount
         ptrs(&mut d, buffers + 2); // ppBackBuffers, pPrimary, pProxyPrimary
         u32s(&mut d, &[1920, 1080, 0, 0, 24, 0, 0, 1, 0, 0x20]); // Width to Usage
-        ptrs(&mut d, 1); // OutputWindow
+        push_ptr(&mut d, width, 0x0006_0606); // OutputWindow
         u32s(&mut d, &[1, 4, 0x800, 1]); // Windowed, SwapEffect, Flags, Redirected
         d.extend([0; 16]); // LogicalSurfaceHandle, BindId
         ptrs(&mut d, 2 * buffers + 1); // BackbufferHandles, BackbufferEventHandles, FenceHandle
@@ -796,13 +797,15 @@ mod tests {
                 for (effects, auto_hdr) in [(0x2, true), (0x3, true), (0x0, false), (0x5, false)] {
                     let what = format!("{width:?}, {buffers} buffers, mask {effects:#x}");
                     let start = swapchain_start(width, buffers, effects);
-                    let Observation::SwapChainCreated { desc, .. } = decoded(dxgi::SWAPCHAIN_START, &start)
+                    let Observation::SwapChainCreated { key, desc, .. } =
+                        decoded(dxgi::SWAPCHAIN_START, &start)
                     else {
                         panic!("not a start")
                     };
+                    assert_eq!((key.ptr, desc.hwnd), (0x00AB_CDEF, Some(Hwnd(0x0006_0606))), "{what}");
                     assert_eq!(
-                        (desc.format, desc.flags, desc.auto_hdr),
-                        (ten_bit, 0x800, auto_hdr),
+                        ((desc.width, desc.height), desc.format, desc.flags, desc.auto_hdr),
+                        ((1920, 1080), ten_bit, 0x800, auto_hdr),
                         "{what}"
                     );
 
@@ -841,45 +844,9 @@ mod tests {
 
     #[test]
     fn failed_resize_is_ignored() {
-        let mut data = vec![0u8; 8];
-        data.extend_from_slice(&0x887A_0001_u32.to_le_bytes()); // DXGI_ERROR_INVALID_CALL
-        data.extend_from_slice(&[0, 0]); // no buffers
-        data.extend_from_slice(&[0; 16 + 16]);
+        let mut data = resize_buffers(PointerSize::Eight, 2, 0);
+        data[8..12].copy_from_slice(&0x887A_0001_u32.to_le_bytes()); // DXGI_ERROR_INVALID_CALL
         assert_eq!(run(Provider::Dxgi, dxgi::RESIZE_BUFFERS_STOP, 0, 1, &data), None);
-    }
-
-    #[test]
-    fn thirty_two_bit_swapchain_pointers() {
-        // A 32-bit game: 4-byte pointers, two back buffers.
-        let mut d = Vec::new();
-        let ptr = |d: &mut Vec<u8>, v: u32| d.extend_from_slice(&v.to_le_bytes());
-        ptr(&mut d, 0x00AB_CDEF);
-        for v in [1, 2, 3] {
-            ptr(&mut d, v);
-        }
-        d.extend_from_slice(&[2, 2]);
-        for v in [0x10, 0x11, 4, 5] {
-            ptr(&mut d, v);
-        }
-        for v in [1920u32, 1080, 60, 1, 24, 0, 0, 1, 0, 0x20] {
-            d.extend_from_slice(&v.to_le_bytes());
-        }
-        ptr(&mut d, 0x0006_0606); // OutputWindow
-        for v in [1u32, 4, 0x800] {
-            d.extend_from_slice(&v.to_le_bytes());
-        }
-        let ev = RawEvent {
-            pid: Pid(7),
-            pointer_size: PointerSize::Four,
-            ..event(Provider::Dxgi, dxgi::SWAPCHAIN_START, 0, &d)
-        };
-        let Ok(Some(Decoded::Observation(Observation::SwapChainCreated { key, desc, .. }))) = decode(&ev)
-        else {
-            panic!()
-        };
-        assert_eq!(key.ptr, 0x00AB_CDEF);
-        assert_eq!(desc.hwnd, Some(Hwnd(0x0006_0606)));
-        assert_eq!((desc.width, desc.format, desc.flags), (1920, Format(24), 0x800));
     }
 
     fn candidate_attributes() -> Vec<u8> {
@@ -1114,12 +1081,5 @@ mod tests {
             ..event(Provider::Direct3D11, 1785, 0, &[0; 4])
         };
         assert_eq!(decode(&ev), Ok(None));
-    }
-
-    #[test]
-    fn provider_guids_round_trip() {
-        for p in Provider::ALL {
-            assert_eq!(Provider::from_guid(p.guid()), Some(p));
-        }
     }
 }

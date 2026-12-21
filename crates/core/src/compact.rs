@@ -23,11 +23,6 @@ pub struct Compactor {
 }
 
 impl Compactor {
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     /// Whether to forward `s`, given what applying it to the state did.
     pub fn admit(&mut self, s: &Stamped, effect: Effect) -> bool {
         let subject = subject_of(&s.observation);
@@ -89,7 +84,7 @@ mod tests {
     #[test]
     fn presents_are_thinned_to_heartbeats_and_replica_stays_equivalent() {
         let (mut origin, mut replica) = (PresentationState::new(), PresentationState::new());
-        let mut c = Compactor::new();
+        let mut c = Compactor::default();
         let key = SwapChainKey::new(1, 0xA);
         let mut forwarded = 0;
         for frame in 0..600u64 {
@@ -107,7 +102,7 @@ mod tests {
 
     #[test]
     fn changes_always_pass_and_ignored_never_do() {
-        let mut c = Compactor::new();
+        let mut c = Compactor::default();
         let s = Stamped::new(T0, Observation::DwmWindowFlip { hwnd: Hwnd(1), surface: SurfaceLuid(1) });
         assert!(c.admit(&s, Effect::Changed));
         assert!(c.admit(&s, Effect::Changed));

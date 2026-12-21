@@ -195,7 +195,7 @@ mod tests {
     /// returns when the replica asked for a tick.
     fn ticks_for_presents(times: impl IntoIterator<Item = MonoTime>) -> Vec<MonoTime> {
         let key = SwapChainKey::new(10, 0xA);
-        let (mut service, mut compactor) = (PresentationState::new(), Compactor::new());
+        let (mut service, mut compactor) = (PresentationState::new(), Compactor::default());
         let mut replica = Replica::new();
         replica.apply(ServerMessage::Snapshot(Box::default()), |_| None);
         times

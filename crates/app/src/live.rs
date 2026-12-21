@@ -1,8 +1,8 @@
 //! The controller's [`Environment`] over the real desktop and the current display list.
 
+use autogamma_core::Pid;
 use autogamma_core::arbiter::{Focus, Owner};
 use autogamma_core::resolve::Desktop;
-use autogamma_core::{Hwnd, Pid};
 use autogamma_display::{Display, DisplayId, display_for_monitor};
 use windows::Win32::Graphics::Gdi::HMONITOR;
 
@@ -21,30 +21,12 @@ impl LiveEnvironment<'_> {
     }
 }
 
-impl Desktop for LiveEnvironment<'_> {
-    fn root_of(&self, hwnd: Hwnd) -> Option<Hwnd> {
-        self.desktop.root_of(hwnd)
-    }
-
-    fn owner_of(&self, hwnd: Hwnd) -> Option<Pid> {
-        self.desktop.owner_of(hwnd)
-    }
-
-    fn children_of(&self, pid: Pid) -> Vec<Pid> {
-        self.desktop.children_of(pid)
-    }
-
-    fn client_size(&self, hwnd: Hwnd) -> Option<(u32, u32)> {
-        self.desktop.client_size(hwnd)
-    }
-
-    fn windows_of(&self, pid: Pid) -> Vec<Hwnd> {
-        self.desktop.windows_of(pid)
-    }
-}
-
 impl Environment for LiveEnvironment<'_> {
     type Display = DisplayId;
+
+    fn desktop(&self) -> &impl Desktop {
+        self.desktop
+    }
 
     fn focus(&self) -> Focus<DisplayId> {
         let Some(window) = foreground_window() else { return Focus::Transient };

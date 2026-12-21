@@ -5,8 +5,8 @@
 //! to a client.
 
 use std::collections::HashSet;
-use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError, channel, sync_channel};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -57,7 +57,7 @@ impl Default for Hub {
         Self {
             inner: Mutex::new(HubInner {
                 state: PresentationState::new(),
-                compactor: Compactor::new(),
+                compactor: Compactor::default(),
                 video: VideoDecoders::new(),
                 subscribers: Vec::new(),
                 bad_layouts: HashSet::new(),
@@ -151,7 +151,7 @@ impl HubInner {
 #[derive(Debug)]
 pub struct Pump {
     hub: Arc<Hub>,
-    stop: Arc<(Mutex<bool>, Condvar)>,
+    stop: Sender<()>,
     maintenance: Option<JoinHandle<()>>,
     consumer: Option<Consumer>,
     session: Option<Arc<Session>>,
@@ -181,12 +181,12 @@ impl Pump {
         request_rundown(&session)?;
         tracing::info!(session = name, "ETW pump running");
 
-        let stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let (stop, stopped) = channel();
         let maintenance = {
-            let (hub, session, stop) = (Arc::clone(&hub), Arc::clone(&session), Arc::clone(&stop));
+            let (hub, session) = (Arc::clone(&hub), Arc::clone(&session));
             std::thread::Builder::new()
                 .name("etw-maintenance".into())
-                .spawn(move || maintenance_loop(&hub, &session, &stop))
+                .spawn(move || maintenance_loop(&hub, &session, &stopped))
                 .map_err(|e| EtwError::Win32 { call: "spawn maintenance thread", source: e.into() })?
         };
         Ok(Self {
@@ -206,11 +206,7 @@ impl Pump {
 
 impl Drop for Pump {
     fn drop(&mut self) {
-        {
-            let (flag, wake) = &*self.stop;
-            *flag.lock().unwrap_or_else(PoisonError::into_inner) = true;
-            wake.notify_all();
-        }
+        let _ = self.stop.send(());
         if let Some(thread) = self.maintenance.take() {
             let _ = thread.join();
         }
@@ -226,30 +222,15 @@ impl Drop for Pump {
 
 /// Asks the providers that can for what already exists: the swapchains, as rundown events.
 fn request_rundown(session: &Session) -> Result<(), EtwError> {
-    for provider in Provider::ALL {
-        let sub = provider.subscription();
-        if let Some(keywords) = sub.rundown_keywords {
-            session.capture_state(provider.guid(), sub.level, keywords)?;
-        }
-    }
-    Ok(())
+    Provider::ALL.into_iter().try_for_each(|provider| session.capture_state(provider))
 }
 
-/// Wakes every [`HEALTH_INTERVAL`] to prune, ask for a rundown after lost events and send health, and at
-/// once on a stop.
-fn maintenance_loop(hub: &Hub, session: &Session, stop: &(Mutex<bool>, Condvar)) {
-    let (flag, wake) = stop;
+/// Wakes every [`HEALTH_INTERVAL`] to prune, ask for a rundown after lost events and send health, and
+/// returns at once on a stop.
+fn maintenance_loop(hub: &Hub, session: &Session, stopped: &Receiver<()>) {
     let mut lost = (0u64, 0u64);
     let mut rundown_error = None;
-    let mut stopped = flag.lock().unwrap_or_else(PoisonError::into_inner);
-    loop {
-        stopped = wake
-            .wait_timeout_while(stopped, HEALTH_INTERVAL, |stopped| !*stopped)
-            .unwrap_or_else(PoisonError::into_inner)
-            .0;
-        if *stopped {
-            return;
-        }
+    every(HEALTH_INTERVAL, stopped, || {
         // A rundown describes only swapchains that exist, so it can restore what was lost with the
         // events and nothing else. A destroy among them stays lost: a swapchain the rundown leaves out
         // may be one whose process has yet to answer, and forgetting a live swapchain is worse than
@@ -263,6 +244,14 @@ fn maintenance_loop(hub: &Hub, session: &Session, stop: &(Mutex<bool>, Condvar))
             }
         }
         hub.maintain(autogamma_etw::now());
+    });
+}
+
+/// Calls `tick` every `interval` until something is sent on `stopped` or its sender is gone, and returns
+/// at once then.
+fn every(interval: Duration, stopped: &Receiver<()>, mut tick: impl FnMut()) {
+    while stopped.recv_timeout(interval) == Err(RecvTimeoutError::Timeout) {
+        tick();
     }
 }
 
@@ -367,30 +356,19 @@ mod tests {
         hub.on_raw(&raw, at(ms));
     }
 
-    /// A decoder at 0xD0 created at `from` ms with `output` (a DXGI format number), then decoding at
-    /// 60 fps for 1.2 s.
-    fn play(hub: &Hub, output: u32, from: u64) {
-        let mut start = vec![0u8; 8 + 16 + 4 + 4];
-        start.extend(output.to_le_bytes());
-        start.extend([0u8; 8 + 8 + 8]); // the configuration and ppDecoder
-        let mut stop = 0u32.to_le_bytes().to_vec();
-        stop.extend(0xD0u64.to_le_bytes());
-        d3d11(
-            hub,
-            d3d11::CREATE_VIDEO_DECODER_START,
-            d3d11::TASK_CREATE_VIDEO_DECODER,
-            OPCODE_START,
-            &start,
-            from,
-        );
-        d3d11(
-            hub,
-            d3d11::CREATE_VIDEO_DECODER_STOP,
-            d3d11::TASK_CREATE_VIDEO_DECODER,
-            OPCODE_STOP,
-            &stop,
-            from + 2,
-        );
+    /// A decoder at 0xD0 created at `from` ms with `output` (a DXGI format number), or with its creation
+    /// missed, then decoding at 60 fps for 1.2 s.
+    fn play(hub: &Hub, output: Option<u32>, from: u64) {
+        if let Some(output) = output {
+            let mut start = vec![0u8; 8 + 16 + 4 + 4];
+            start.extend(output.to_le_bytes());
+            start.extend([0u8; 8 + 8 + 8]); // the configuration and ppDecoder
+            let mut stop = 0u32.to_le_bytes().to_vec();
+            stop.extend(0xD0u64.to_le_bytes());
+            let task = d3d11::TASK_CREATE_VIDEO_DECODER;
+            d3d11(hub, d3d11::CREATE_VIDEO_DECODER_START, task, OPCODE_START, &start, from);
+            d3d11(hub, d3d11::CREATE_VIDEO_DECODER_STOP, task, OPCODE_STOP, &stop, from + 2);
+        }
         let mut frame = 0x1000u64.to_le_bytes().to_vec();
         frame.extend(0xD0u64.to_le_bytes());
         frame.extend([0u8; 8 + 4 + 8]); // the output view, ContentKeySize and pContentKey
@@ -420,20 +398,51 @@ mod tests {
     fn possible_hdr_frames_are_reported_twice_a_second_and_8_bit_ones_not_at_all() {
         let hub = Hub::default();
         let rx = hub.subscribe();
-        play(&hub, 104, 0); // P010
+        play(&hub, Some(104), 0); // P010
         let sent = reports(&rx);
         assert_eq!(sent.len(), 3, "{sent:?}");
         assert!(sent.iter().all(|r| r.pid == Pid(20)), "{sent:?}");
-        assert_eq!(hub.lock().video.decoder_count(), 1);
 
         // The process exits; a new one under its ID decodes NV12 with a decoder at the same address.
-        hub.lock().ingest(Stamped::new(at(5_000), Observation::ProcessExited { pid: Pid(20) }));
-        assert_eq!(hub.lock().video.decoder_count(), 0);
-        hub.lock().ingest(Stamped::new(at(6_000), Observation::ProcessStarted { pid: Pid(20) }));
-        play(&hub, 103, 6_000); // NV12
+        let restart = |ms| {
+            hub.lock().ingest(Stamped::new(at(ms), Observation::ProcessExited { pid: Pid(20) }));
+            hub.lock().ingest(Stamped::new(at(ms + 1_000), Observation::ProcessStarted { pid: Pid(20) }));
+        };
+        restart(5_000);
+        play(&hub, Some(103), 6_000); // NV12
         let sent = reports(&rx);
         assert!(sent.is_empty(), "{sent:?}");
-        assert_eq!(hub.lock().video.decoder_count(), 1);
+
+        // Its decoders go with it: the next one's, its creation missed, may be HDR.
+        restart(8_000);
+        play(&hub, None, 9_000);
+        assert_eq!(reports(&rx).len(), 3);
+    }
+
+    #[test]
+    fn maintenance_ticks_until_stopped_and_stops_at_once() {
+        let run = |interval| {
+            let (stop, stopped) = channel();
+            let ticks = std::thread::spawn(move || {
+                let mut ticks = 0;
+                every(interval, &stopped, || ticks += 1);
+                ticks
+            });
+            (stop, ticks)
+        };
+        let (stop, ticking) = run(Duration::from_millis(1));
+        std::thread::sleep(Duration::from_millis(50));
+        stop.send(()).unwrap();
+        assert!(ticking.join().unwrap() > 0);
+
+        // A stop does not wait out the interval, whether the pump says so or is gone.
+        let started = std::time::Instant::now();
+        let (stop, told) = run(HEALTH_INTERVAL);
+        stop.send(()).unwrap();
+        let (stop, gone) = run(HEALTH_INTERVAL);
+        drop(stop);
+        assert_eq!((told.join().unwrap(), gone.join().unwrap()), (0, 0));
+        assert!(started.elapsed() < HEALTH_INTERVAL / 2, "{:?}", started.elapsed());
     }
 
     #[test]
