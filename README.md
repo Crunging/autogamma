@@ -56,7 +56,7 @@ Requires Windows 11 with HDR turned on for at least one display.
 2. Run it and approve the administrator prompt. This copies the `autogamma.exe` you ran, and nothing
    else from its folder, to `C:\Program Files\autogamma`, registers the `autogamma` service and starts
    autogamma with Windows. The service adds autogamma to the Start menu and lists it under
-   **Settings > Apps > Installed apps**. autogamma then runs from the notification area.
+   **Settings > Apps > Installed apps**. autogamma then runs from the system tray.
    `autogamma-cli.exe` is installed beside it by the next update, which checks every file it installs;
    until then, run it from where you downloaded it.
 

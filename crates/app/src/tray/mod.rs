@@ -890,7 +890,7 @@ impl Handler for App {
             Event::LinkChanged => self.on_link_status(),
             Event::WorkDone => self.drain_work(),
             Event::AnotherInstance => {
-                self.balloon("autogamma is already running", "It lives in the notification area.", false);
+                self.balloon("autogamma is already running", "It's in the system tray.", false);
             }
             Event::Heartbeat => self.heartbeat(),
             // Win32 timers repeat; `evaluate` re-arms this one when another deadline is due.

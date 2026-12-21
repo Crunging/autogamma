@@ -330,7 +330,7 @@ fn set_autostart(startup: &mut impl Startup, enable: bool, installed: Option<&Pa
 const SETUP_DECLINED: &str = "autogamma is not set up yet, so it is not correcting anything. It needs a small \
                               background service to tell HDR apps from SDR ones.\n\nSet it up now? Windows \
                               will ask for administrator approval. You can also do it later from the \
-                              autogamma icon in the notification area.";
+                              autogamma icon in the system tray.";
 
 /// After the permission prompt of a newer download, run with the installed copy's tray closed, was
 /// declined. This copy carries on as the tray, `correcting` if the older service is one it can use.
@@ -357,7 +357,7 @@ fn install_failed(detail: &str, upgrade: bool) -> String {
     } else {
         format!(
             "The background service could not be set up.\n\n{detail}\n\nTo try again, click the \
-             autogamma icon in the notification area."
+             autogamma icon in the system tray."
         )
     }
 }
@@ -446,7 +446,7 @@ pub(super) fn upgrade_under_running_tray() -> i32 {
             Some(Err(e)) => format!("autogamma was updated, but the new version did not start.\n\n{e:#}"),
             // The installed copy would find that one still up, and leave it in charge.
             None => "autogamma was updated, but the older version is still running. Exit it from its icon \
-                     in the notification area, then start this copy again."
+                     in the system tray, then start this copy again."
                 .to_owned(),
         },
         outcome => match outcome.failure() {
@@ -480,9 +480,7 @@ pub fn uninstall(quiet: bool) -> bool {
             left.push(format!("Start with Windows could not be turned off: {e}"));
         }
         if !close_running() {
-            left.push(
-                "autogamma is still running. Exit it from its icon in the notification area.".to_owned(),
-            );
+            left.push("autogamma is still running. Exit it from its icon in the system tray.".to_owned());
         }
         if left.is_empty() {
             return true;
@@ -565,9 +563,9 @@ mod tests {
         // The menu has no entry to upgrade a service that works, so neither text points at it.
         for text in [upgrade_declined(true), upgrade_declined(false), install_failed("why", true)] {
             assert!(text.contains("this copy"), "{text}");
-            assert!(!text.contains("notification area"), "{text}");
+            assert!(!text.contains("system tray"), "{text}");
         }
-        assert!(install_failed("why", false).contains("notification area"));
+        assert!(install_failed("why", false).contains("system tray"));
     }
 
     /// Start with Windows as a value: the program it starts, if on.
