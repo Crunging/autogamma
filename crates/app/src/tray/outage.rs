@@ -31,6 +31,11 @@ impl Outage {
         self.released = true;
         true
     }
+
+    /// Whether the displays have been handed back during this outage.
+    pub(super) const fn released(&self) -> bool {
+        self.released
+    }
 }
 
 #[cfg(test)]

@@ -1,10 +1,11 @@
 //! Display events, and what follows once the displays have settled after them.
 //!
 //! Topology, mode and HDR changes arrive in bursts, so the displays are re-read once the events
-//! stop. Until then the heartbeat leaves the displays alone: one may be switching out of HDR, and
-//! re-asserting a correction there would put it on an SDR signal. Waking from sleep, unlocking and
-//! a display powering back on can also leave a driver's gamma ramp reset while read-back still
-//! reports the one written before, so after those every guarded ramp is written again.
+//! stop. Until then no correction is put back: a display may be switching out of HDR, and
+//! re-asserting a correction there would put it on an SDR signal. One that would not come off is
+//! still retried. Waking from sleep, unlocking and a display powering back on can also leave a
+//! driver's gamma ramp reset while read-back still reports the one written before, so after those
+//! every guarded ramp is written again.
 
 use std::time::{Duration, Instant};
 
