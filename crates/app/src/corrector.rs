@@ -76,6 +76,9 @@ impl<D: RampDevice> Corrector<D> {
     /// already: [`step`](Self::step) then carries it there, and this returns `true`.
     /// Otherwise this is [`apply`](Self::apply). A fade already running there carries on from
     /// where it is, turned round if need be.
+    ///
+    /// Off where a correction is still coming off writes nothing: the guard writes identity there
+    /// at every check until it shows, and another write now would only fail again and say so.
     pub fn fade_to(
         &mut self,
         display: &Display,
@@ -87,6 +90,10 @@ impl<D: RampDevice> Corrector<D> {
             fade.toward = correction;
             self.asked.insert(display.id.clone(), correction);
             return Ok(true);
+        }
+        if correction == Correction::Off && self.gamma.is_releasing(&display.id) {
+            self.asked.insert(display.id.clone(), correction);
+            return Ok(false);
         }
         let level = if self.shows_correction(display, correction) { 1.0 } else { 0.0 };
         let fade =
@@ -104,7 +111,7 @@ impl<D: RampDevice> Corrector<D> {
     /// Windows resets the ramp under a game that takes the display: a correction faded off from
     /// what was last written would first be written back over the game. And an earlier run that
     /// was killed leaves its correction behind: that one is carried on from, not faded on again
-    /// from nothing.
+    /// from nothing, and is this run's to keep or take off from then on, as if it had written it.
     ///
     /// A display that cannot be read cannot be watched for a reset either. It is taken to be where
     /// it is going (`toward`), so nothing is faded there and its correction is written at once, as
@@ -114,7 +121,11 @@ impl<D: RampDevice> Corrector<D> {
             Ok(Some(held)) => held,
             Ok(None) => {
                 let whole = self.correction(display);
-                self.gamma.shows(display, &whole)
+                let shows = self.gamma.shows(display, &whole);
+                if shows {
+                    self.gamma.adopt(display, &whole);
+                }
+                shows
             }
             Err(_) => toward == Correction::On,
         }
@@ -206,9 +217,12 @@ impl<D: RampDevice> Corrector<D> {
     }
 
     /// Writes every correction again, for after a wake, an unlock or a display powering on, when
-    /// a driver may have dropped a ramp without read-back showing it.
-    pub fn reassert(&mut self) -> usize {
-        self.gamma.reassert(Instant::now())
+    /// a driver may have dropped a ramp without read-back showing it. On a display `held` names,
+    /// or one that is fading, it is written at the first check where it is neither.
+    pub fn reassert(&mut self, held: impl Fn(&DisplayId) -> bool) -> usize {
+        let fades = &self.fades;
+        let held = |id: &DisplayId| held(id) || fades.iter().any(|fade| fade.display.id == *id);
+        self.gamma.reassert(Instant::now(), held)
     }
 
     /// Starts the pacing of pending rewrites over, for once display events settle: a display
@@ -262,6 +276,26 @@ impl<D: RampDevice> Corrector<D> {
         self.fades.clear();
         self.asked.clear();
         self.gamma.release_all_and_leftovers(displays)
+    }
+
+    /// [`release_all_and_leftovers`](Self::release_all_and_leftovers), tried up to `tries` times,
+    /// `apart` apart, until every release has ended: for leaving, when nothing will retry them
+    /// after. Returns the displays whose release has still not ended, each with why.
+    pub fn release_for_good(
+        &mut self,
+        displays: &[Display],
+        tries: u32,
+        apart: Duration,
+    ) -> Vec<(DisplayId, RampError)> {
+        let mut failures = self.release_all_and_leftovers(displays);
+        for _ in 1..tries {
+            if failures.is_empty() {
+                break;
+            }
+            std::thread::sleep(apart);
+            failures = self.release_all_and_leftovers(displays);
+        }
+        failures
     }
 
     /// Whether any display may hold a ramp of ours, including one whose last write failed.
@@ -355,6 +389,8 @@ mod tests {
         written: Vec<GammaRamp>,
         reads: usize,
         reject_writes: bool,
+        /// The next this many writes fail.
+        failing_writes: usize,
         /// Writes go through and change nothing, as on a display that is still waking up.
         ignore_writes: bool,
         unreadable: bool,
@@ -376,7 +412,8 @@ mod tests {
 
         fn write(&mut self, gdi_name: &str, ramp: &GammaRamp) -> Result<(), RampError> {
             let mut state = self.0.borrow_mut();
-            if state.reject_writes {
+            if state.reject_writes || state.failing_writes > 0 {
+                state.failing_writes = state.failing_writes.saturating_sub(1);
                 return Err(RampError::Write(gdi_name.to_owned()));
             }
             state.written.push(ramp.clone());
@@ -556,6 +593,102 @@ mod tests {
         assert!(b.step(FADE));
         assert!(b.shown().is_identity());
         assert!(!b.corrector.owes_identity());
+    }
+
+    #[test]
+    fn a_correction_an_earlier_run_left_and_windows_reset_before_the_first_step_stays_off() {
+        let mut b = bench();
+        b.leave(full(200.0));
+        assert!(b.corrector.fade_to(&b.screen, Correction::Off, b.t0).unwrap());
+        // A game takes the display before the fade's first step.
+        b.leave(GammaRamp::IDENTITY);
+        let written = b.written();
+        assert!(b.step(FADE / 4));
+        assert!(b.only_identity_since(written), "nothing of it is written back");
+        assert!(b.shown().is_identity());
+    }
+
+    #[test]
+    fn a_correction_an_earlier_run_left_comes_off_at_exit_before_the_first_step() {
+        let mut b = bench();
+        b.leave(full(200.0));
+        assert!(b.corrector.fade_to(&b.screen, Correction::Off, b.t0).unwrap());
+        assert!(b.corrector.release_all().is_empty());
+        assert!(b.shown().is_identity());
+    }
+
+    #[test]
+    fn a_correction_an_earlier_run_left_and_kept_on_is_not_written_again() {
+        let mut b = bench();
+        b.leave(full(200.0));
+        assert!(!b.corrector.fade_to(&b.screen, Correction::On, b.t0).unwrap());
+        assert_eq!(b.written(), 0);
+        assert!(b.corrector.is_correcting(&b.screen.id));
+        assert!(b.corrector.release_all().is_empty());
+        assert!(b.shown().is_identity());
+    }
+
+    #[test]
+    fn asking_again_for_a_correction_to_come_off_while_it_is_coming_off_writes_nothing() {
+        // The display drops writes as the correction fades off: identity does not take, and the
+        // guard writes it again at every check, for as long as it may take (a step so faint it
+        // may be how the display shows identity is given ten seconds).
+        let mut b = bench();
+        b.corrector.apply(&b.screen, Correction::On).unwrap();
+        b.ramps.0.borrow_mut().ignore_writes = true;
+        b.corrector.fade_to(&b.screen, Correction::Off, b.t0).unwrap();
+        assert!(!b.step(FADE / 4));
+        let (failed, _) = b.corrector.step(b.t0 + FADE / 2);
+        assert_eq!(failed.len(), 1);
+        assert!(b.corrector.is_releasing(&b.screen.id));
+        // The decision is handed out again meanwhile (a settings change, say).
+        let written = b.written();
+        for _ in 0..10 {
+            assert!(!b.corrector.fade_to(&b.screen, Correction::Off, b.t0 + FADE).unwrap());
+        }
+        assert_eq!(b.written(), written);
+        assert_eq!(b.corrector.asked(&b.screen.id), Some(Correction::Off));
+        b.ramps.0.borrow_mut().ignore_writes = false;
+        b.corrector.verify_and_restore(|_| false);
+        assert!(b.shown().is_identity());
+        assert!(!b.corrector.owes_identity());
+    }
+
+    #[test]
+    fn a_wake_rewrite_waits_for_a_fade() {
+        let mut b = bench();
+        b.corrector.apply(&b.screen, Correction::On).unwrap();
+        b.corrector.fade_to(&b.screen, Correction::Off, b.t0).unwrap();
+        assert!(!b.step(FADE / 4));
+        let written = b.written();
+        assert_eq!(b.corrector.reassert(|_| false), 0);
+        assert_eq!(b.written(), written, "its next step writes it again");
+        assert!(b.step(FADE));
+        assert!(b.shown().is_identity());
+    }
+
+    #[test]
+    fn leaving_retries_what_did_not_come_off() {
+        let mut b = bench();
+        b.corrector.apply(&b.screen, Correction::On).unwrap();
+        b.ramps.0.borrow_mut().failing_writes = 2;
+        let screens = [b.screen.clone()];
+        assert!(b.corrector.release_for_good(&screens, 3, Duration::ZERO).is_empty());
+        assert!(b.shown().is_identity());
+
+        // One an earlier run left too.
+        let mut b = bench();
+        b.leave(full(200.0));
+        b.ramps.0.borrow_mut().failing_writes = 1;
+        assert!(b.corrector.release_for_good(&screens, 2, Duration::ZERO).is_empty());
+        assert!(b.shown().is_identity());
+
+        // Tried once, as when the session ends: what did not come off is reported.
+        let mut b = bench();
+        b.corrector.apply(&b.screen, Correction::On).unwrap();
+        b.ramps.0.borrow_mut().failing_writes = 1;
+        assert_eq!(b.corrector.release_for_good(&screens, 1, Duration::ZERO).len(), 1);
+        assert_eq!(b.shown(), full(200.0));
     }
 
     #[test]

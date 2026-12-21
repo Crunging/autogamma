@@ -35,7 +35,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use autogamma_core::policy::Correction;
@@ -106,6 +106,11 @@ const TIMER_WATCH: usize = 4;
 const TIMER_FADE: usize = 6;
 
 const TRAY_ID: u32 = 1;
+
+/// How many times exiting writes identity where a correction has not come off yet, and how long
+/// apart: nothing retries it once the tray is gone.
+const EXIT_TRIES: u32 = 5;
+const EXIT_RETRY: Duration = Duration::from_millis(100);
 
 thread_local! {
     static APP: Dispatch<App> = const { Dispatch::new() };
@@ -506,9 +511,9 @@ impl App {
         if self.beats.is_multiple_of(replica::PRUNE_INTERVAL.as_secs()) {
             self.shared.replica().prune(autogamma_etw::now(), replica::live_window);
         }
-        // Also while paused or disconnected: nothing is guarded then, but a correction whose removal
-        // failed is retried until it is gone.
-        if !settling && !self.watch.active(now) {
+        // Also while paused, disconnected or settling: nothing is guarded then, but a correction
+        // whose removal failed is retried until it is gone.
+        if !self.watch.active(now) {
             self.restore_ramps();
         }
         self.update_tick();
@@ -764,10 +769,16 @@ impl App {
 
     // ---- leaving ----------------------------------------------------------------------------
 
-    /// Restores identity everywhere and removes the icon, for good. Idempotent.
-    fn shutdown(&mut self) {
+    /// Restores identity everywhere, trying up to `tries` times, and removes the icon, for good.
+    /// Idempotent.
+    ///
+    /// Identity goes wherever a correction of ours may show: where this run wrote one, and where an
+    /// earlier run left one on a managed display.
+    fn shutdown(&mut self, tries: u32) {
         self.leaving = true;
-        for (id, e) in self.corrector.release_all() {
+        let managed: Vec<Display> =
+            self.displays.iter().filter(|d| self.managed.contains(&d.id)).cloned().collect();
+        for (id, e) in self.corrector.release_for_good(&managed, tries, EXIT_RETRY) {
             tracing::warn!(display = %id, "restoring identity: {e}");
         }
         self.hooks.clear();
@@ -776,7 +787,7 @@ impl App {
 
     fn exit(&mut self) {
         tracing::info!("exiting");
-        self.shutdown();
+        self.shutdown(EXIT_TRIES);
         // SAFETY: our window. A dialog it owns goes with it.
         let _ = unsafe { DestroyWindow(self.hwnd) };
     }
@@ -863,9 +874,10 @@ impl Handler for App {
             Event::Unlocked => self.display_event(DisplayEvent::Unlocked),
             // `taskkill` without /F, or anything else asking us to close: leave cleanly.
             Event::Close => self.exit(),
+            // Windows waits for no one here.
             Event::EndSession => {
                 tracing::info!("the session is ending");
-                self.shutdown();
+                self.shutdown(1);
             }
             Event::TaskbarCreated => {
                 // Explorer restarted (or the DPI changed): the icon is gone and may need a new size.

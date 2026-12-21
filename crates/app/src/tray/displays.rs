@@ -195,7 +195,7 @@ impl App {
         self.corrector.restart_retries();
         self.refresh_displays(false);
         if reassert {
-            let shown = self.corrector.reassert();
+            let shown = self.corrector.reassert(self.held());
             tracing::info!(shown, "re-applied gamma ramps after the displays woke");
         }
     }
@@ -236,6 +236,11 @@ impl App {
         self.corrector.update_displays(&fresh);
         self.displays = fresh;
         self.managed = managed;
+        // Nothing is decided for a display found while paused, or while the service is gone, and it
+        // may show a correction an earlier run left there.
+        if self.config.paused || self.outage.released() {
+            self.release_leftovers();
+        }
         self.controller.reissue_all();
         self.evaluate();
     }
@@ -269,29 +274,35 @@ impl App {
         }
     }
 
-    /// Puts back every correction something else replaced. Returns whether there was one.
-    ///
-    /// Not on a display whose correction is on and about to come off: a native HDR game coming to
-    /// the front is also when Windows resets the ramp, and the correction put back would darken the
-    /// game until its verdict has held long enough to take it off again. And on no display just
-    /// after a monitor's settings changed (see [`super::watch`]). A correction that would not come
-    /// off is retried all the same.
+    /// Puts back every correction something else replaced, except where [`Self::held`]. Returns
+    /// whether there was one. A correction that would not come off is retried all the same.
     pub(super) fn restore_ramps(&mut self) -> bool {
-        let quiet = !self.watch.may_restore(Instant::now());
-        let (assessments, controller) = (&self.assessments, &self.controller);
-        let held = |display: &DisplayId| {
-            quiet
-                || assessments.iter().any(|a| {
-                    a.display == *display
-                        && a.pending == Some(Correction::Off)
-                        && controller.issued(display) == Some(Correction::On)
-                })
-        };
-        let restored = self.corrector.verify_and_restore(held);
+        let restored = self.corrector.verify_and_restore(self.held());
         if restored > 0 {
             tracing::info!(restored, "re-applied gamma ramps something else overwrote");
         }
         restored > 0
+    }
+
+    /// The displays whose correction is not put back for now, if something replaced it.
+    ///
+    /// Not on a display whose correction is on and about to come off: a native HDR game coming to
+    /// the front is also when Windows resets the ramp, and the correction put back would darken the
+    /// game until its verdict has held long enough to take it off again. And on no display while
+    /// display events settle (see [`super::settle`]), or just after a monitor's settings changed
+    /// (see [`super::watch`]).
+    fn held(&self) -> impl Fn(&DisplayId) -> bool + use<> {
+        let quiet = self.settle.pending() || !self.watch.may_restore(Instant::now());
+        let held: Vec<DisplayId> = self
+            .assessments
+            .iter()
+            .filter(|a| {
+                a.pending == Some(Correction::Off)
+                    && self.controller.issued(&a.display) == Some(Correction::On)
+            })
+            .map(|a| a.display.clone())
+            .collect();
+        move |display| quiet || held.contains(display)
     }
 
     /// Something happened that Windows may follow with a ramp reset: check the ramps closely for a
@@ -387,8 +398,9 @@ impl App {
         self.controller.forget_decisions();
     }
 
-    /// Clears a correction an earlier run left on a managed display, for a paused start: paused
-    /// means untouched by us, and a ramp another program loaded is not ours to clear.
+    /// Clears a correction an earlier run left on a managed display, for a paused start and a display
+    /// found while nothing decides for it: paused means untouched by us, and a ramp another program
+    /// loaded is not ours to clear.
     pub(super) fn release_leftovers(&mut self) {
         for id in &self.managed {
             if let Some(screen) = self.displays.iter().find(|d| d.id == *id)
