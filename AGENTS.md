@@ -13,7 +13,8 @@ CLI), `xtask` (signing, replay fixtures).
 - Detection stays out-of-process ETW, keyed by the PID and name in event headers. No DLL injection,
   hooking, path queries or reading other processes' memory: it must be safe beside kernel anti-cheat.
 - Don't run `autogamma.exe`, install, uninstall, write gamma ramps or start ETW sessions on a
-  developer's machine. `autogamma-cli displays` and `inspect` are read-only. Install testing belongs in CI.
+  developer's machine; install testing belongs in CI. `autogamma-cli displays` and `inspect` are
+  read-only.
 - Never commit recordings or traces: they hold every app's windows and PIDs.
 - Bump `PROTOCOL_VERSION` on any wire change.
 - Keep it lean: the smallest clean fix, no speculative machinery, comments that say why.
