@@ -326,6 +326,7 @@ impl Drop for GdiBitmap {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::display;
 
     #[test]
     fn a_service_the_helper_is_working_on_is_not_called_a_problem() {
@@ -367,15 +368,6 @@ mod tests {
 
     #[test]
     fn excluded_hdr_displays_are_not_called_missing() {
-        let display = |name: &str, hdr: bool| Display {
-            id: DisplayId(format!(r"\\?\DISPLAY#{name}")),
-            gdi_name: format!(r"\\.\{name}"),
-            friendly_name: name.to_owned(),
-            hmonitor: 1,
-            rect: autogamma_display::Rect::default(),
-            hdr,
-            sdr_white_nits: 203.0,
-        };
         let (hdr, other, sdr) = (display("A", true), display("B", true), display("C", false));
         assert_eq!(unmanaged_line(&[], &[]), Some("No HDR displays: nothing to correct"));
         let none = [sdr.clone()];

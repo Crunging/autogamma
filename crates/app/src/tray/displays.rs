@@ -540,21 +540,8 @@ fn left_hdr<'a>(managed: &[DisplayId], fresh: &'a [Display]) -> impl Iterator<It
 
 #[cfg(test)]
 mod tests {
-    use autogamma_display::Rect;
-
     use super::*;
-
-    fn display(name: &str, hdr: bool) -> Display {
-        Display {
-            id: DisplayId(format!(r"\\?\DISPLAY#{name}")),
-            gdi_name: format!(r"\\.\{name}"),
-            friendly_name: name.to_owned(),
-            hmonitor: 1,
-            rect: Rect::default(),
-            hdr,
-            sdr_white_nits: 203.0,
-        }
-    }
+    use crate::test_support::display;
 
     #[test]
     fn a_scan_that_cannot_read_every_display_is_logged_when_that_starts_and_ends() {

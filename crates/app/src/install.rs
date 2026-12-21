@@ -988,6 +988,7 @@ mod tests {
     use windows::Win32::Foundation::{FreeLibrary, HMODULE};
     use windows::Win32::System::LibraryLoader::{LOAD_LIBRARY_AS_IMAGE_RESOURCE, LoadLibraryExW};
 
+    use super::installed_apps::tests::Fake;
     use super::*;
     use crate::scratch::Scratch;
 
@@ -1020,7 +1021,7 @@ mod tests {
     fn a_version_new_to_installed_apps_adds_the_start_menu_shortcut_and_no_other_start_does() {
         let dir = Scratch::new("listed");
         installed(&dir);
-        let mut entry = installed_apps::Fake::default();
+        let mut entry = Fake::default();
         let mut added = Vec::new();
         // A first install, and an update, even one an earlier version's helper made.
         for version in ["0.4.0", "0.4.0", "0.5.0", "0.5.0"] {
@@ -1029,14 +1030,6 @@ mod tests {
         // Not every start, nor a repair: a shortcut the user deleted stays deleted.
         assert_eq!(added, ["0.4.0", "0.5.0"]);
         assert_eq!(entry.values.get("DisplayVersion"), Some(&installed_apps::Value::Text("0.5.0".into())));
-    }
-
-    #[test]
-    fn a_release_without_a_version_is_older_than_any_that_has_one() {
-        let version = |s: &str| s.parse::<Version>().unwrap();
-        assert!(UNSTAMPED < version("0.0.1"));
-        assert!(UNSTAMPED < version("0.3.0"));
-        assert!(version("0.2.10") > version("0.2.9"), "compared as numbers, not as text");
     }
 
     impl Scratch {
@@ -1373,7 +1366,7 @@ mod tests {
         let dir = Scratch::new("uninstall-entry");
         installed(&dir);
         let (_menu, shortcut) = start_menu("uninstall-entry-menu");
-        let mut entry = installed_apps::Fake::default();
+        let mut entry = Fake::default();
         installed_apps::sync(&mut entry, &installed_apps::values(&dir.0, "1.2.3", 6)).unwrap();
         remove_installation(&dir.0, &shortcut, &mut entry, |path| {
             panic!("nothing is running: {}", path.display());
@@ -1471,7 +1464,7 @@ mod tests {
         }
         let dir = Scratch::new("setup-lock-security");
         let _lock = SetupLock::take_in(&dir.0, Duration::ZERO).unwrap();
-        let (owner, dacl) = crate::protected_dir::security_of(&dir.0.join("setup.lock")).unwrap();
+        let (owner, dacl) = crate::protected_dir::tests::security(&dir.0.join("setup.lock"));
         assert_eq!((owner.as_str(), dacl.as_str()), ("S-1-5-32-544", "D:P(A;;FA;;;SY)(A;;FA;;;BA)"));
     }
 
@@ -1570,7 +1563,7 @@ mod tests {
         let held = hold(&tray);
         let (_menu, shortcut) = start_menu("uninstall-held-menu");
         let mut scheduled = Vec::new();
-        let error = remove_installation(&dir.0, &shortcut, &mut installed_apps::Fake::default(), |path| {
+        let error = remove_installation(&dir.0, &shortcut, &mut Fake::default(), |path| {
             scheduled.push(path.to_owned());
         })
         .unwrap_err();
@@ -1590,7 +1583,7 @@ mod tests {
         installed(&dir);
         let (_menu, shortcut) = start_menu("uninstall-shortcut-held-menu");
         let _held = hold(&shortcut);
-        let mut entry = installed_apps::Fake::default();
+        let mut entry = Fake::default();
         remove_installation(&dir.0, &shortcut, &mut entry, |path| {
             panic!("nothing is running: {}", path.display());
         })

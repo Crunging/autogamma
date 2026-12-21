@@ -133,39 +133,37 @@ impl Store for Registry {
     }
 }
 
-/// The entry kept in memory, with the names of the values written, in order.
 #[cfg(test)]
-#[derive(Debug, Default)]
-pub(super) struct Fake {
-    pub(super) values: std::collections::BTreeMap<String, Value>,
-    pub(super) written: Vec<String>,
-}
-
-#[cfg(test)]
-impl Store for Fake {
-    fn get(&self, name: &str) -> Option<Value> {
-        self.values.get(name).cloned()
-    }
-
-    fn set(&mut self, name: &str, value: &Value) -> io::Result<()> {
-        self.written.push(name.to_owned());
-        self.values.insert(name.to_owned(), value.clone());
-        Ok(())
-    }
-
-    fn remove(&mut self) -> io::Result<()> {
-        self.values.clear();
-        Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use windows::Win32::System::Registry::HKEY_CURRENT_USER;
 
     use super::*;
 
     const DIR: &str = r"C:\Program Files\autogamma";
+
+    /// The entry kept in memory, with the names of the values written, in order.
+    #[derive(Debug, Default)]
+    pub(in crate::install) struct Fake {
+        pub(in crate::install) values: std::collections::BTreeMap<String, Value>,
+        pub(in crate::install) written: Vec<String>,
+    }
+
+    impl Store for Fake {
+        fn get(&self, name: &str) -> Option<Value> {
+            self.values.get(name).cloned()
+        }
+
+        fn set(&mut self, name: &str, value: &Value) -> io::Result<()> {
+            self.written.push(name.to_owned());
+            self.values.insert(name.to_owned(), value.clone());
+            Ok(())
+        }
+
+        fn remove(&mut self) -> io::Result<()> {
+            self.values.clear();
+            Ok(())
+        }
+    }
 
     /// A key of this user's own that is gone again when the test ends, to put the registry calls
     /// themselves through. The real entry is machine-wide and takes administrator rights.

@@ -236,12 +236,6 @@ impl Entry {
     }
 }
 
-/// The owner and DACL of what is at `path`, for tests of what other modules make.
-#[cfg(test)]
-pub(crate) fn security_of(path: &Path) -> io::Result<(String, String)> {
-    Entry::open(path).map_err(io::Error::other)?.security()
-}
-
 fn sid_string(sid: PSID) -> io::Result<String> {
     let mut text = PWSTR::null();
     // SAFETY: `sid` is a valid SID; `text` receives a LocalAlloc'd string.
@@ -274,7 +268,7 @@ fn take_local_string(text: PWSTR) -> io::Result<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::fs;
     use std::os::windows::fs::OpenOptionsExt as _;
 
@@ -326,7 +320,8 @@ mod tests {
         sid_string(user.User.Sid).unwrap()
     }
 
-    fn security(path: &Path) -> (String, String) {
+    /// The owner and DACL of what is at `path`, also for tests of what other modules make.
+    pub(crate) fn security(path: &Path) -> (String, String) {
         Entry::open(path).unwrap().security().unwrap()
     }
 

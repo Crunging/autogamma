@@ -92,7 +92,7 @@ impl Entry {
 #[derive(Clone, Debug)]
 #[allow(clippy::struct_excessive_bools)] // a flat view model of independent toggles
 pub(super) struct MenuState {
-    /// One line per managed display (`AW3425DW: game.exe · HDR10 · not correcting`), or a status line.
+    /// One line per managed display (`Monitor 1: game.exe · HDR10 · not correcting`), or a status line.
     pub(super) status_lines: Vec<String>,
     /// Executables currently owning a managed display, with their override.
     pub(super) apps: Vec<(String, Option<Correction>)>,
@@ -318,7 +318,7 @@ mod tests {
 
     fn state() -> MenuState {
         MenuState {
-            status_lines: vec!["AW3425DW: game.exe · HDR10 · not correcting".into()],
+            status_lines: vec!["Monitor 1: game.exe · HDR10 · not correcting".into()],
             apps: vec![("game.exe".into(), Some(Correction::Off))],
             paused: false,
             gamma: Gamma::G22,
@@ -526,12 +526,12 @@ mod tests {
     fn an_ampersand_in_an_apps_name_shows_as_written() {
         // A menu takes `&` to underline the letter after it, so `R&D` alone would show as "RD".
         let mut s = state();
-        s.status_lines = vec!["AW3425DW: R&D Tool.exe · HDR10 · correcting".into()];
+        s.status_lines = vec!["Monitor 1: R&D Tool.exe · HDR10 · correcting".into()];
         s.apps = vec![("R&D Tool.exe".into(), None)];
         let mut commands = Vec::new();
         let menu = render(&build(&s), &mut commands).unwrap();
         let texts = menu_texts(*menu);
-        for shown in ["AW3425DW: R&&D Tool.exe · HDR10 · correcting", "R&&D Tool.exe"] {
+        for shown in ["Monitor 1: R&&D Tool.exe · HDR10 · correcting", "R&&D Tool.exe"] {
             assert!(texts.iter().any(|text| text == shown), "{shown}: {texts:?}");
         }
         // Our own labels are as they were, and the override names the app as it is.

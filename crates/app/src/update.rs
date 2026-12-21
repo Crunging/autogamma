@@ -47,16 +47,6 @@ impl Offer {
     pub fn notes_url(&self) -> String {
         format!("{RELEASES_URL}/tag/v{}", self.version())
     }
-
-    /// An offer of `version` without files, for tests of what the tray does with one.
-    #[cfg(test)]
-    pub(crate) fn of(version: Version) -> Self {
-        Self {
-            manifest: Manifest::describe(version, []),
-            manifest_bytes: Vec::new(),
-            signature: String::new(),
-        }
-    }
 }
 
 /// Fetches the latest release's signed manifest. `Some` if it is newer than this build; `None` if
@@ -185,6 +175,17 @@ fn read_capped(path: &Path, limit: u64) -> anyhow::Result<Vec<u8>> {
 mod tests {
     use super::*;
     use crate::scratch::Scratch;
+
+    impl Offer {
+        /// An offer of `version` without files, for tests of what the tray does with one.
+        pub(crate) fn of(version: Version) -> Self {
+            Self {
+                manifest: Manifest::describe(version, []),
+                manifest_bytes: Vec::new(),
+                signature: String::new(),
+            }
+        }
+    }
 
     #[test]
     fn this_build_has_a_release_version() {
