@@ -1,14 +1,17 @@
-//! Installing the service, elevation, the tray's Start-with-Windows entry, and the entry in Settings >
-//! Apps > Installed apps.
+//! Installing the service, elevation, the tray's Start-with-Windows entry, its Start menu shortcut, and
+//! the entry in Settings > Apps > Installed apps.
 //!
 //! `install` (elevated) copies the binaries to `%ProgramFiles%\autogamma`, registers the service as
 //! auto-start `LocalSystem` with only the privileges it needs, starts it, and from then on restarts it
-//! on failure. The service, once running, lists the installation in Installed apps
-//! ([`list_in_installed_apps`]). `uninstall` (elevated) reverses all of that. Nothing else on the system
-//! is changed. Each holds the [`SetupLock`] throughout, so two never change the installation at once.
+//! on failure, and adds the tray to the Start menu. The service, once running, lists the installation in
+//! Installed apps ([`list_in_installed_apps`]). `uninstall` (elevated) reverses all of that. Nothing else
+//! on the system is changed. Each holds the [`SetupLock`] throughout, so two never change the
+//! installation at once.
 
 mod installed_apps;
+mod start_menu;
 
+use std::cmp::Ordering;
 use std::ffi::OsString;
 use std::io::{self, Read as _};
 use std::os::windows::ffi::OsStrExt;
@@ -89,19 +92,43 @@ pub fn running_installed() -> bool {
 
 /// Whether this copy is there to replace the installation: it is not the installed copy, and the
 /// installed copy is an older version. Running a newer download is how its user asks for the upgrade,
-/// as running one with nothing installed asks for the install. Running a copy of the same or an older
-/// version asks for nothing.
+/// as running one with nothing installed asks for the install.
 #[must_use]
 pub fn replaces_installation() -> bool {
-    let (Ok(exe), Ok(target)) = (std::env::current_exe(), install_dir()) else { return false };
-    match other_installed(&exe, &target) {
-        Ok(installed) => installed.is_some_and(|installed| installed < crate::update::current_version()),
-        Err(e) => {
-            // Not known to be older, so left alone: replacing a newer copy would be a downgrade.
-            tracing::warn!("reading the installed copy's version: {e}");
-            false
-        }
-    }
+    installed_compared() == Some(Ordering::Less)
+}
+
+/// The installed tray, if this copy is another of the same or an older version: running it asks for
+/// nothing more than starting the installed copy would (a download run again to bring autogamma back
+/// after Exit, say), which is then what it does.
+#[must_use]
+pub fn installed_instead() -> Option<PathBuf> {
+    let installed = install_dir().ok()?.join("autogamma.exe");
+    instead(&std::env::current_exe().ok()?, installed, installed_compared())
+}
+
+/// `installed`, if this copy (`exe`) stands back for it, the installed copy's version comparing with
+/// this copy's as `compared`. Never for itself, should the paths fail to resolve for [`same_path`]:
+/// the installed copy would start itself, over and over.
+fn instead(exe: &Path, installed: PathBuf, compared: Option<Ordering>) -> Option<PathBuf> {
+    let itself = exe.as_os_str().eq_ignore_ascii_case(&installed);
+    (!itself && matches!(compared, Some(Ordering::Equal | Ordering::Greater))).then_some(installed)
+}
+
+/// How the installed copy's version compares with this copy's, if this copy is not it.
+fn installed_compared() -> Option<Ordering> {
+    let (Ok(exe), Ok(target)) = (std::env::current_exe(), install_dir()) else { return None };
+    compared(other_installed(&exe, &target), crate::update::current_version())
+}
+
+/// How `installed`, the installed copy's version, compares with `this`. `None` if nothing (else) is
+/// installed, or its version cannot be read: not known to be older, it is not replaced, which could go
+/// back a version, and not known to be as new, it is not run in this copy's place.
+fn compared(installed: io::Result<Option<Version>>, this: Version) -> Option<Ordering> {
+    installed
+        .inspect_err(|e| tracing::warn!("reading the installed copy's version: {e}"))
+        .ok()?
+        .map(|installed| installed.cmp(&this))
 }
 
 /// What a release up to 0.2.2 counts as: those carry no version, and every build that can ask is newer.
@@ -238,7 +265,14 @@ pub fn deploy(payload: Option<&Payload>, _lock: &SetupLock) -> anyhow::Result<Pa
     let mut scm = Scm::open(&target)?;
     transact(payload, &target, &mut scm, rename_patiently)?;
     tracing::info!(dir = %target.display(), "installed and started the service");
-    Ok(target.join("autogamma.exe"))
+    let tray = target.join("autogamma.exe");
+    // Made again by every repair and update, should it have been deleted. Without it the installation
+    // works as well, only autogamma is harder to find after Exit.
+    let shortcut = || -> anyhow::Result<()> { Ok(start_menu::create(&start_menu::path()?, &tray)?) };
+    if let Err(e) = shortcut() {
+        tracing::warn!("adding autogamma to the Start menu: {e:#}");
+    }
+    Ok(tray)
 }
 
 /// The service manager steps [`transact`] takes, so tests can fail each one.
@@ -443,19 +477,28 @@ pub fn uninstall() -> anyhow::Result<()> {
         service.delete()?;
         tracing::info!("service removed");
     }
-    remove_installation(&install_dir()?, &mut installed_apps::Registry::installed_apps(), delete_at_reboot)
+    remove_installation(
+        &install_dir()?,
+        &start_menu::path()?,
+        &mut installed_apps::Registry::installed_apps(),
+        delete_at_reboot,
+    )
 }
 
 /// Removes what is left of an installation in `dir` once its service is gone: its Installed apps entry,
-/// then its files. While the entry cannot be removed, the files stay too, so that the entry's Uninstall
-/// button still has `autogamma.exe uninstall` to run again. Fails naming any file left behind.
+/// then its Start menu `shortcut` and its files. While the entry cannot be removed, the rest stays too,
+/// so that the entry's Uninstall button still has `autogamma.exe uninstall` to run again. Fails naming
+/// anything left behind.
 fn remove_installation(
     dir: &Path,
+    shortcut: &Path,
     entry: &mut impl installed_apps::Store,
     at_reboot: impl FnMut(&Path),
 ) -> anyhow::Result<()> {
     entry.remove().context("removing autogamma from Installed apps")?;
-    remove_files(dir, at_reboot)
+    let unlinked = start_menu::remove(shortcut).with_context(|| format!("removing {}", shortcut.display()));
+    remove_files(dir, at_reboot)?;
+    unlinked
 }
 
 /// Removes the installed binaries from `dir`, and `dir`. One still running (the helper itself, or the
@@ -932,6 +975,28 @@ mod tests {
     use crate::scratch::Scratch;
 
     #[test]
+    fn a_download_replaces_an_older_installation_and_stands_back_for_any_other() {
+        let version = |s: &str| s.parse::<Version>().unwrap();
+        let tray = Path::new(r"C:\Program Files\autogamma\autogamma.exe");
+        // What a 0.4.0 download does with the version installed: replace it, or start it instead.
+        let run = |installed: io::Result<Option<&str>>| {
+            let compared = compared(installed.map(|v| v.map(version)), version("0.4.0"));
+            let download = Path::new(r"C:\Downloads\autogamma.exe");
+            (compared == Some(Ordering::Less), instead(download, tray.to_owned(), compared).is_some())
+        };
+        assert_eq!(run(Ok(Some("0.3.0"))), (true, false), "upgraded");
+        // Rather than a second tray, from Downloads, beside the installed copy's service.
+        assert_eq!(run(Ok(Some("0.4.0"))), (false, true), "the same version");
+        assert_eq!(run(Ok(Some("0.5.0"))), (false, true), "a newer one");
+        // Nothing to stand back for, or nothing known about it: the download is the tray, as before.
+        assert_eq!(run(Ok(None)), (false, false));
+        assert_eq!(run(Err(io::ErrorKind::InvalidData.into())), (false, false));
+        // The installed copy never stands back for itself, however its path is written.
+        let itself = Path::new(r"c:\program files\AUTOGAMMA\autogamma.exe");
+        assert_eq!(instead(itself, tray.to_owned(), Some(Ordering::Equal)), None);
+    }
+
+    #[test]
     fn a_release_without_a_version_is_older_than_any_that_has_one() {
         let version = |s: &str| s.parse::<Version>().unwrap();
         assert!(UNSTAMPED < version("0.0.1"));
@@ -1260,15 +1325,27 @@ mod tests {
         assert_eq!(dir.names(), ["autogamma-cli.exe", "autogamma.exe"]);
     }
 
+    /// The Start menu folder of a scratch installation, with the shortcut in it.
+    fn start_menu(name: &str) -> (Scratch, PathBuf) {
+        let menu = Scratch::new(name);
+        let shortcut = menu.0.join("autogamma.lnk");
+        std::fs::write(&shortcut, b"shortcut").unwrap();
+        (menu, shortcut)
+    }
+
     #[test]
-    fn an_uninstall_removes_the_installed_apps_entry_and_the_files() {
+    fn an_uninstall_removes_the_installed_apps_entry_the_shortcut_and_the_files() {
         let dir = Scratch::new("uninstall-entry");
         installed(&dir);
+        let (_menu, shortcut) = start_menu("uninstall-entry-menu");
         let mut entry = installed_apps::Fake::default();
         installed_apps::sync(&mut entry, &installed_apps::values(&dir.0, "1.2.3", 6)).unwrap();
-        remove_installation(&dir.0, &mut entry, |path| panic!("nothing is running: {}", path.display()))
-            .unwrap();
+        remove_installation(&dir.0, &shortcut, &mut entry, |path| {
+            panic!("nothing is running: {}", path.display());
+        })
+        .unwrap();
         assert!(entry.values.is_empty(), "{entry:?}");
+        assert!(!shortcut.exists());
         assert!(!dir.0.exists());
     }
 
@@ -1456,8 +1533,9 @@ mod tests {
         installed(&dir);
         let tray = dir.0.join("autogamma.exe");
         let held = hold(&tray);
+        let (_menu, shortcut) = start_menu("uninstall-held-menu");
         let mut scheduled = Vec::new();
-        let error = remove_installation(&dir.0, &mut installed_apps::Fake::default(), |path| {
+        let error = remove_installation(&dir.0, &shortcut, &mut installed_apps::Fake::default(), |path| {
             scheduled.push(path.to_owned());
         })
         .unwrap_err();
@@ -1487,9 +1565,13 @@ mod tests {
         }
         let dir = Scratch::new("uninstall-unlist");
         installed(&dir);
-        remove_installation(&dir.0, &mut CannotUnlist, |path| panic!("scheduled {}", path.display()))
-            .unwrap_err();
+        let (_menu, shortcut) = start_menu("uninstall-unlist-menu");
+        remove_installation(&dir.0, &shortcut, &mut CannotUnlist, |path| {
+            panic!("scheduled {}", path.display())
+        })
+        .unwrap_err();
         // What the entry's Uninstall button runs, to try again.
         assert_eq!(versions(&dir), ["old", "old"]);
+        assert!(shortcut.exists(), "nor is the installation any less there");
     }
 }

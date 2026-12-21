@@ -170,6 +170,13 @@ impl ConfigFile {
         &self.path
     }
 
+    /// Whether the last [`load`](Self::load) succeeded, so the settings in effect started from the
+    /// file's, not from a fallback.
+    #[must_use]
+    pub const fn loaded(&self) -> bool {
+        !self.failed
+    }
+
     /// Reads the file; a missing file is the default config.
     pub fn load(&mut self) -> Result<Config, ConfigError> {
         self.seen = modified(&self.path);
@@ -585,11 +592,13 @@ mod tests {
         fs::File::options().write(true).open(&path).unwrap().set_modified(SystemTime::UNIX_EPOCH).unwrap();
         let mut file = ConfigFile::at(path.clone());
         assert!(file.load().is_err());
+        assert!(!file.loaded());
         assert!(!file.changed_on_disk());
 
         fs::write(&path, TYPO.replace("\"of\"", "\"off\"")).unwrap();
         assert!(file.changed_on_disk());
         let mut config = file.load().unwrap();
+        assert!(file.loaded());
         assert_eq!(
             (config.gamma, config.policy.app_override("video.exe")),
             (Gamma::G24, Some(Correction::Off))
