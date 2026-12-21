@@ -1,5 +1,9 @@
 [alias]
 xtask = "run --quiet --package xtask --"
+# What only the built executables show (imports from System32 only, icon, version, manifest), read
+# back from release builds, which link with LTO. Run by release.yml before it builds what ships, and by
+# CI on pushes to main.
+test-release-executables = "test --release --locked --package autogamma --test dll_search --test resources"
 
 # The "hybrid" CRT: the VC runtime linked in statically, so no VC++ redistributable is needed, and the
 # Universal CRT (ucrtbase.dll, part of Windows) linked dynamically. The static UCRT's math functions

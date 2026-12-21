@@ -36,11 +36,10 @@ jobs:
       - name: Test
         run: cargo test --workspace --locked
 
-      # What only the built executables show (imports from System32 only, icon, version, manifest),
-      # read back from release builds, which link with LTO. Before Build: the test build has the
-      # dev-dependencies' features too, and overwrites target/release.
+      # The alias in .cargo/config.toml. Before Build: the test build has the dev-dependencies' features
+      # too, and overwrites target/release.
       - name: Test the release executables
-        run: cargo test --release --locked --package autogamma --test dll_search --test resources
+        run: cargo test-release-executables
 
       - name: Build
         run: cargo build --release --locked --package autogamma
@@ -57,6 +56,17 @@ jobs:
           mkdir dist
           cp target/release/autogamma.exe target/release/autogamma-cli.exe dist/
           target/debug/xtask.exe sign-release --dir dist --tag "$GITHUB_REF_NAME"
+
+      # Published only once 0.3.0, as people have it, updates itself to it: staged where its tray puts a
+      # download, and installed by its own helper, which checks the signature against the key built into
+      # it. See .github/test-installation.ps1.
+      - name: Download autogamma 0.3.0
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download v0.3.0 --repo $env:GITHUB_REPOSITORY --dir v0.3.0
+
+      - name: Update 0.3.0 to this release
+        run: .github/test-installation.ps1 -Update dist -Previous v0.3.0
 
       - name: Publish
         shell: bash

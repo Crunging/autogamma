@@ -68,3 +68,16 @@ jobs:
 
       - name: Install, repair, uninstall, and upgrade 0.3.0 by hand
         run: .github/test-installation.ps1 -Build target/debug -Previous v0.3.0
+
+  # On pushes to main only, so PR checks stay fast: release.yml's test of the release executables, so a
+  # problem with the LTO builds shows before the release tag.
+  release:
+    if: github.event_name == 'push'
+    runs-on: windows-2025
+    steps:
+      - *checkout
+      - *toolchain
+      - *cache
+
+      - name: Test the release executables
+        run: cargo test-release-executables
