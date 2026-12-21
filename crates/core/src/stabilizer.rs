@@ -2,13 +2,16 @@
 //!
 //! - A new owner (alt-tab) applies after a short settle, so switching feels instant.
 //! - The same owner starting native HDR (a video starting to play, a game turning HDR on) applies
-//!   almost as fast: until it does, the correction darkens the HDR picture. The wait is for native HDR
-//!   in any encoding, so an owner that changes encoding on the way in (HDR10 to scRGB) does not start it
-//!   over.
+//!   almost as fast: until it does, the correction darkens the HDR picture.
 //! - So does a browser page turning HDR from SDR: browser HDR is HDR video, left uncorrected like native
-//!   HDR, and until the change applies the correction sits on top of it. A page turning wide color does
-//!   too, which changes nothing by default (both are corrected) and keeps the `wide_color = "off"` escape
-//!   hatch as quick as browser HDR.
+//!   HDR, and until the change applies the correction sits on top of it. The wait runs on across native
+//!   HDR in any encoding and browser HDR, so an owner that changes encoding on the way in (HDR10 to
+//!   scRGB), or a page whose video moves between the browser's surface and its own, does not start it
+//!   over.
+//! - So does an app turning Auto HDR, or a page turning wide color, from SDR. Both are corrected by
+//!   default, so entering them changes nothing on screen then (leaving them for HDR video is a change of
+//!   kind, which waits the full hold); it keeps the `auto_hdr = "off"` and `wide_color = "off"` escape
+//!   hatches as quick as HDR.
 //! - Any other change by the same owner must hold for longer: rides out swapchain re-creation, loading
 //!   screens that briefly drop to SDR, and Chromium rebuilding a video's swapchain on play, seek or a
 //!   player resize (0.3 to 0.8 s of SDR in recordings).
@@ -20,11 +23,10 @@ use crate::{MonoTime, PresentationMode};
 
 /// A different owner's mode applies after this.
 const SETTLE_NEW_OWNER: Duration = Duration::from_millis(250);
-/// The same owner moving into native HDR applies after this, counted across its HDR encodings.
-const ENTER_NATIVE_HDR: Duration = Duration::from_millis(500);
-/// The same owner moving from a non-HDR mode into browser HDR, or into wide color from SDR, applies after
-/// this. From any kind of HDR it is a change of kind, which waits the full same-owner hold.
-const ENTER_BROWSER_HDR: Duration = Duration::from_millis(500);
+/// The same owner moving into native HDR from any other mode, or from a mode that is not HDR into browser
+/// HDR, Auto HDR or wide color, applies after this. Between other kinds of HDR it is a change of kind,
+/// which waits the full same-owner hold.
+const ENTER_HDR: Duration = Duration::from_millis(500);
 /// Any other change by the same owner applies after this.
 const HOLD_SAME_OWNER: Duration = Duration::from_secs(2);
 
@@ -56,13 +58,13 @@ impl<K: Copy + Eq> Stabilizer<K> {
         let mode = if raw == PresentationMode::Unknown { PresentationMode::Sdr } else { raw };
         let since = match self.pending {
             Some((k, m, since)) if k == owner && m == mode => since,
-            // Still on the way into native HDR, in another encoding: both leave the correction off, so
-            // the wait runs on. Once native HDR is stable, a change of encoding is any other change.
+            // Still on the way into HDR content, in another encoding or on another surface: both leave
+            // the correction off, so the wait runs on. Once it is stable, such a change is any other.
             Some((k, m, since))
                 if k == owner
-                    && m.is_native_hdr()
-                    && mode.is_native_hdr()
-                    && self.stable.is_none_or(|(who, was)| who != owner || !was.is_native_hdr()) =>
+                    && shows_hdr_content(m)
+                    && shows_hdr_content(mode)
+                    && self.stable.is_none_or(|(who, was)| who != owner || !shows_hdr_content(was)) =>
             {
                 self.pending = Some((owner, mode, since));
                 since
@@ -92,19 +94,27 @@ impl<K: Copy + Eq> Stabilizer<K> {
     fn required_hold(&self, owner: K, mode: PresentationMode) -> Duration {
         match self.stable {
             Some((k, stable)) if k == owner => {
-                if mode.is_native_hdr() && !stable.is_native_hdr() {
-                    ENTER_NATIVE_HDR
-                } else if matches!(mode, PresentationMode::BrowserHdr | PresentationMode::WideColor)
-                    && !stable.is_hdr()
-                {
-                    ENTER_BROWSER_HDR
+                let entering = if mode.is_native_hdr() {
+                    !stable.is_native_hdr()
                 } else {
-                    HOLD_SAME_OWNER
-                }
+                    matches!(
+                        mode,
+                        PresentationMode::BrowserHdr
+                            | PresentationMode::AutoHdr
+                            | PresentationMode::WideColor
+                    ) && !stable.is_hdr()
+                };
+                if entering { ENTER_HDR } else { HOLD_SAME_OWNER }
             }
             _ => SETTLE_NEW_OWNER,
         }
     }
+}
+
+/// HDR the app shows itself, native or a page's HDR video: left uncorrected by default either way.
+/// Not Auto HDR, which is SDR content that Windows converts (and corrected by default).
+const fn shows_hdr_content(mode: PresentationMode) -> bool {
+    mode.is_native_hdr() || matches!(mode, PresentationMode::BrowserHdr)
 }
 
 #[cfg(test)]
@@ -157,8 +167,8 @@ mod tests {
     }
 
     #[test]
-    fn starting_native_or_browser_hdr_applies_sooner_than_leaving_it() {
-        for hdr in [Hdr10, BrowserHdr] {
+    fn starting_hdr_applies_sooner_than_leaving_it() {
+        for hdr in [Hdr10, BrowserHdr, AutoHdr, WideColor] {
             let mut s = new();
             s.update(2, Sdr, T0);
             s.update(2, Sdr, at(1.0));
@@ -173,8 +183,8 @@ mod tests {
     }
 
     #[test]
-    fn a_shorter_native_or_browser_hdr_blip_is_ignored() {
-        for hdr in [Hdr10, BrowserHdr] {
+    fn a_shorter_hdr_blip_is_ignored() {
+        for hdr in [Hdr10, BrowserHdr, AutoHdr, WideColor] {
             let mut s = new();
             s.update(2, Sdr, T0);
             s.update(2, Sdr, at(1.0));
@@ -252,6 +262,19 @@ mod tests {
             assert_eq!(s.update(2, to, at(2.0)), None);
             assert_eq!(s.deadline(), Some(at(4.0)), "{from} to {to}");
         }
+        // Nor does the wait run on across encodings or surfaces once HDR content is stable.
+        for (from, a, b, due) in [
+            (BrowserHdr, Hdr10, ScRgb, 2.8),
+            (ScRgb, BrowserHdr, Hdr10, 4.3),
+            (Hdr10, ScRgb, BrowserHdr, 4.3),
+        ] {
+            let mut s = new();
+            s.update(2, from, T0);
+            s.update(2, from, at(1.0));
+            assert_eq!(s.update(2, a, at(2.0)), None);
+            assert_eq!(s.update(2, b, at(2.3)), None);
+            assert_eq!(s.deadline(), Some(at(due)), "{from}: {a} then {b}");
+        }
     }
 
     #[test]
@@ -269,9 +292,28 @@ mod tests {
         assert_eq!(s.deadline(), None);
     }
 
+    /// A page's HDR video moves between the browser's surface (browser HDR) and its own (HDR10) on the
+    /// way in, as Chromium promotes it to an overlay or takes it back.
     #[test]
-    fn another_owner_or_non_native_evidence_breaks_the_native_run() {
-        for gap in [AutoHdr, BrowserHdr, Sdr, Unknown] {
+    fn hdr_video_moving_between_surfaces_on_the_way_in_counts_as_one_run() {
+        for from in [Sdr, WideColor] {
+            for (a, b) in [(BrowserHdr, Hdr10), (Hdr10, BrowserHdr)] {
+                let mut s = new();
+                s.update(2, from, T0);
+                s.update(2, from, at(1.0));
+                assert_eq!(s.update(2, a, at(2.0)), None);
+                assert_eq!(s.update(2, b, at(2.2)), None);
+                assert_eq!(s.deadline(), Some(at(2.5)), "{from}: {a} then {b}");
+                assert_eq!(s.update(2, a, at(2.4)), None);
+                assert_eq!(s.update(2, b, at(2.49)), None);
+                assert_eq!(s.update(2, b, at(2.5)), Some((2, b)), "{from}: {a} then {b}");
+            }
+        }
+    }
+
+    #[test]
+    fn another_owner_or_other_evidence_breaks_the_hdr_run() {
+        for gap in [AutoHdr, WideColor, Sdr, Unknown] {
             let mut s = new();
             s.update(1, Sdr, T0);
             s.update(1, Sdr, at(1.));
@@ -283,6 +325,14 @@ mod tests {
             assert_eq!(s.update(2, Hdr10, at(2.6)), None);
             assert_eq!(s.deadline(), Some(at(2.85)));
         }
+        // Browser HDR in between does not break it.
+        let mut s = new();
+        s.update(1, Sdr, T0);
+        s.update(1, Sdr, at(1.));
+        s.update(1, Hdr10, at(2.));
+        s.update(1, BrowserHdr, at(2.3));
+        s.update(1, ScRgb, at(2.4));
+        assert_eq!(s.deadline(), Some(at(2.5)));
     }
 
     #[test]
