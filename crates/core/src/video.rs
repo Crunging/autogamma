@@ -232,13 +232,10 @@ impl VideoActivity {
             | Observation::ColorSpaceSet { key, .. }
             | Observation::BuffersResized { key, .. }
             | Observation::Presented { key } => key.pid,
-            Observation::ProcessExited { pid } => {
-                self.processes.remove(&pid);
-                return;
-            }
-            // A new process under a known ID: what the old one decoded says nothing about it. Reports can
-            // race the start event, so a process reported since stays.
-            Observation::ProcessStarted { pid, .. } => {
+            // The process exited, or a new one took its ID: what the old one decoded says nothing about
+            // the new one. Reports can race the start event, and an exit can be delivered after the new
+            // one's, so a process reported since stays.
+            Observation::ProcessStarted { pid, .. } | Observation::ProcessExited { pid } => {
                 let older = |p: &ProcessVideo| p.possibly_hdr < t;
                 if self.processes.get(&pid).is_some_and(older) {
                     self.processes.remove(&pid);
@@ -628,6 +625,12 @@ mod tests {
         assert!(tray.video.process(OTHER).is_some());
         tray.observe(at(20.0), Observation::ProcessStarted { pid: OTHER });
         assert!(tray.video.process(OTHER).is_none());
+
+        // The exit of the process before under an ID, delivered after the new one decoded.
+        tray.page(GPU, 2, true, at(30.0));
+        tray.decoding(GPU, 30.0..31.0);
+        tray.observe(at(29.0), Observation::ProcessExited { pid: GPU });
+        assert!(tray.hdr_video(GPU, at(31.0)));
     }
 
     #[test]

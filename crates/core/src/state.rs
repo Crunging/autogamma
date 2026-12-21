@@ -36,6 +36,9 @@ pub struct SwapChain {
     /// When the start event was logged, if it has been seen: the newest one's, where an address was used
     /// again. A rundown is not one.
     pub started: Option<MonoTime>,
+    /// The earliest time its start, a rundown or a present shows it existed. Not a color space: one can
+    /// be set inside `CreateSwapChain`, before the start event is logged (see [`Self::predates`]).
+    pub existed_at: Option<MonoTime>,
     pub history: History,
     pub first_seen: MonoTime,
     pub last_present: Option<MonoTime>,
@@ -50,6 +53,7 @@ impl SwapChain {
             color_space: None,
             color_space_at: None,
             started: None,
+            existed_at: None,
             history: History::PreSession,
             first_seen: t,
             last_present: None,
@@ -64,14 +68,22 @@ impl SwapChain {
 
     /// Whether this holds evidence of a swapchain gone before one created at `t`, so a start at `t`
     /// with the same key is a new swapchain at a recycled address, and the old one's destroy event
-    /// was lost: a start or rundown stamped before `t`, or a present stamped before `t`.
+    /// was lost: a start, rundown or present stamped before `t` ([`Self::existed_at`]).
     ///
     /// Anything stamped at `t` or later is the new swapchain's, delivered ahead of its start: an
-    /// address is only reused once the swapchain at it is gone. So is a placeholder that an early
-    /// `SetColorSpace1` made with no present before `t`: Auto HDR sets one inside `CreateSwapChain`,
-    /// just before the start event is logged.
+    /// address is only reused once the swapchain at it is gone. So is a color space with nothing else
+    /// before `t`: Auto HDR sets one inside `CreateSwapChain`, just before the start event is logged.
     fn predates(&self, t: MonoTime) -> bool {
-        (!self.is_placeholder() && self.first_seen < t) || self.last_present.is_some_and(|p| p < t)
+        self.existed_at.is_some_and(|existed| existed < t)
+    }
+
+    /// Notes that it existed at `t`. Returns whether that is earlier than anything held showed.
+    fn existed(&mut self, t: MonoTime) -> bool {
+        let earlier = self.existed_at.is_none_or(|existed| t < existed);
+        if earlier {
+            self.existed_at = Some(t);
+        }
+        earlier
     }
 
     /// The mode DXGI is certain of, or `None` when the color space may have been set before we watched.
@@ -119,21 +131,26 @@ impl SwapChain {
                 color_space,
                 color_space_at,
                 started: Some(t),
+                existed_at: Some(t),
                 history: History::Complete,
                 ..Self::placeholder(self.key, t)
             };
             return Effect::Changed;
         }
         let before = (self.desc, self.history, self.own_color_space());
-        if !rundown {
-            // A placeholder made by an earlier SetColorSpace1 or Present (Auto HDR sets its color space
-            // inside CreateSwapChain, before the start event): a real start means we saw the whole life.
+        self.existed(t);
+        if rundown {
+            self.desc = desc;
+        } else {
+            // Its start: the whole life was seen, whatever of it arrived first (a SetColorSpace1, a
+            // present, the rundown of a session that started just then). A rundown that did was logged
+            // after the start, so its description, and any resize since, are the newer.
             if self.is_placeholder() {
-                self.history = History::Complete;
+                self.desc = desc;
             }
+            self.history = History::Complete;
             self.started = Some(t);
         }
-        self.desc = desc;
         Effect::changed_if((self.desc, self.history, self.own_color_space()) != before)
     }
 
@@ -253,6 +270,10 @@ impl Effect {
     }
 }
 
+/// How long a destroy is remembered. ETW delivers what was logged across a few flushes out of order;
+/// this is far longer.
+const DESTROY_MEMORY: Duration = Duration::from_secs(10);
+
 /// Everything the detector knows. Single-owner: wrap it in a lock if several threads need it.
 #[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 #[serde(from = "Snapshot", into = "Snapshot")]
@@ -260,6 +281,10 @@ pub struct PresentationState {
     swapchains: HashMap<SwapChainKey, SwapChain>,
     surfaces: HashMap<SurfaceLuid, DwmSurface>,
     windows: HashMap<Hwnd, DwmWindowLink>,
+    /// When the newest destroy seen at each address was logged, for [`DESTROY_MEMORY`]: whatever was
+    /// logged there before it is of a swapchain known to be gone, however late it arrives. Not sent to
+    /// clients: what it turns away is never forwarded.
+    destroyed: HashMap<SwapChainKey, MonoTime>,
 }
 
 impl PresentationState {
@@ -270,32 +295,18 @@ impl PresentationState {
 
     pub fn apply(&mut self, stamped: &Stamped) -> Effect {
         let t = stamped.time;
+        if let Some(key) = stamped.observation.swapchain()
+            && self.destroyed.get(&key).is_some_and(|&gone| t <= gone)
+        {
+            return Effect::Ignored;
+        }
         match stamped.observation {
             Observation::SwapChainCreated { key, desc, rundown } => {
                 let (sc, inserted) = self.swapchain_or_placeholder(key, t);
                 let effect = sc.describe(desc, rundown, t);
                 if inserted { Effect::Changed } else { effect }
             }
-            Observation::SwapChainDestroyed { key } => {
-                let Entry::Occupied(mut held) = self.swapchains.entry(key) else {
-                    return Effect::Ignored;
-                };
-                let sc = held.get_mut();
-                if sc.is_of_one_before(t) {
-                    return Effect::Ignored;
-                }
-                match sc.color_space_after(t) {
-                    Some((color_space, set)) => {
-                        *sc = SwapChain {
-                            color_space: Some(color_space),
-                            color_space_at: Some(set),
-                            ..SwapChain::placeholder(key, set)
-                        };
-                    }
-                    None => drop(held.remove()),
-                }
-                Effect::Changed
-            }
+            Observation::SwapChainDestroyed { key } => self.destroy(key, t),
             Observation::ColorSpaceSet { key, color_space } => {
                 let (sc, inserted) = self.swapchain_or_placeholder(key, t);
                 // One set before the one held, delivered after it.
@@ -308,8 +319,13 @@ impl PresentationState {
                 Effect::changed_if(inserted || (sc.color_space, sc.own_color_space()) != before)
             }
             Observation::BuffersResized { key, format, width, height, auto_hdr } => {
-                // One delivered ahead of its swapchain's start is lost: the start's description replaces it.
-                let Some(sc) = self.swapchains.get_mut(&key).filter(|sc| !sc.is_of_one_before(t)) else {
+                // One delivered ahead of its swapchain's start or rundown is lost: their description
+                // replaces it.
+                let Some(sc) = self
+                    .swapchains
+                    .get_mut(&key)
+                    .filter(|sc| !sc.is_placeholder() && !sc.is_of_one_before(t))
+                else {
                     return Effect::Ignored;
                 };
                 let before = sc.desc;
@@ -330,11 +346,14 @@ impl PresentationState {
             Observation::Presented { key } => {
                 let (sc, inserted) = self.swapchain_or_placeholder(key, t);
                 // Going from idle to presenting changes which swapchains count as on screen: the first
-                // present, and the first after a gap the resolver already counted as idle.
+                // present, and the first after a gap the resolver already counted as idle. One that shows
+                // it existed earlier than anything held is a change too: clients, which hear of only
+                // about one present a second, decide by it whether a start is of a new swapchain.
                 let was_presenting = sc.presenting_at(t);
-                sc.last_present = Some(t);
+                let earlier = sc.existed(t);
+                sc.last_present = sc.last_present.max(Some(t));
                 sc.presents += 1;
-                Effect::changed_if(inserted || !was_presenting)
+                Effect::changed_if(inserted || !was_presenting || earlier)
             }
             Observation::DwmSurface { surface, format, color_space } => {
                 let fresh = DwmSurface { luid: surface, format, color_space, last_seen: t };
@@ -357,10 +376,40 @@ impl PresentationState {
                 }
             },
             // A start with leftover state means the PID was recycled and we missed the exit. Events
-            // from the new process can race its start event across ETW buffers, so keep anything newer.
-            Observation::ProcessStarted { pid, .. } => self.forget_process(pid, |sc| sc.first_seen < t),
-            Observation::ProcessExited { pid } => self.forget_process(pid, |_| true),
+            // from the new process can race its start event across ETW buffers, so keep anything newer;
+            // and so can an exit delivered late, after a new process took the PID.
+            Observation::ProcessStarted { pid, .. } | Observation::ProcessExited { pid } => {
+                self.forget_process(pid, |sc| sc.first_seen < t)
+            }
         }
+    }
+
+    fn destroy(&mut self, key: SwapChainKey, t: MonoTime) -> Effect {
+        self.destroyed.insert(key, t);
+        let Entry::Occupied(mut held) = self.swapchains.entry(key) else {
+            return Effect::Ignored;
+        };
+        let sc = held.get_mut();
+        // The end of the one before, delivered after the next one's start: a color space set before it
+        // was the one before's, though it arrived when the next one was held.
+        if sc.is_of_one_before(t) {
+            if sc.color_space_at.is_some_and(|set| set <= t) {
+                (sc.color_space, sc.color_space_at) = (None, None);
+                return Effect::Changed;
+            }
+            return Effect::Ignored;
+        }
+        match sc.color_space_after(t) {
+            Some((color_space, set)) => {
+                *sc = SwapChain {
+                    color_space: Some(color_space),
+                    color_space_at: Some(set),
+                    ..SwapChain::placeholder(key, set)
+                };
+            }
+            None => drop(held.remove()),
+        }
+        Effect::Changed
     }
 
     fn swapchain_or_placeholder(&mut self, key: SwapChainKey, t: MonoTime) -> (&mut SwapChain, bool) {
@@ -383,8 +432,13 @@ impl PresentationState {
         }
     }
 
+    /// Drops the DWM link of `hwnd`, a window that is gone.
+    pub fn forget_window(&mut self, hwnd: Hwnd) {
+        self.windows.remove(&hwnd);
+    }
+
     /// Drops window links `keep_window` rejects, then surfaces no link references that DWM has not
-    /// reported for `surface_max_age`.
+    /// reported for `surface_max_age`, and destroys older than [`DESTROY_MEMORY`].
     ///
     /// Window links are deliberately not age-limited by default: DWM only reports a window while it
     /// composes it (launch, alt-tab), and goes quiet for exactly the fullscreen games we care about.
@@ -394,6 +448,7 @@ impl PresentationState {
         surface_max_age: Duration,
         mut keep_window: impl FnMut(&DwmWindowLink) -> bool,
     ) {
+        self.destroyed.retain(|_, &mut gone| now.saturating_since(gone) <= DESTROY_MEMORY);
         self.windows.retain(|_, link| keep_window(link));
         let windows = &self.windows;
         self.surfaces.retain(|luid, s| {
@@ -450,6 +505,7 @@ impl From<Snapshot> for PresentationState {
             swapchains: s.swapchains.into_iter().map(|sc| (sc.key, sc)).collect(),
             surfaces: s.surfaces.into_iter().map(|d| (d.luid, d)).collect(),
             windows: s.windows.into_iter().map(|w| (w.hwnd, w)).collect(),
+            destroyed: HashMap::new(),
         }
     }
 }
@@ -457,6 +513,7 @@ impl From<Snapshot> for PresentationState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compact::Compactor;
 
     const T0: MonoTime = MonoTime::from_ticks(1_000_000_000);
     const KEY: SwapChainKey = SwapChainKey::new(100, 0xA);
@@ -495,6 +552,15 @@ mod tests {
     /// The mode after `events` arrive in each possible order: ETW delivers what was logged within one
     /// flush in any order.
     fn modes_in_every_order(events: &[(MonoTime, Observation)]) -> Vec<Option<PresentationMode>> {
+        in_every_order(events, mode)
+    }
+
+    /// What `f` reads from the state after `events` arrive in each possible order.
+    ///
+    /// Each order also reaches a client that was connected throughout, through the service's stream
+    /// compaction, and the client must end up holding the swapchains a snapshot taken at the end holds:
+    /// what a client connecting then would get. Present counts and times are thinned on the way.
+    fn in_every_order<T>(events: &[(MonoTime, Observation)], f: impl Fn(&PresentationState) -> T) -> Vec<T> {
         fn orders(n: usize) -> Vec<Vec<usize>> {
             if n == 0 {
                 return vec![Vec::new()];
@@ -510,14 +576,29 @@ mod tests {
                 })
                 .collect()
         }
+        fn swapchains(s: &PresentationState) -> Vec<SwapChain> {
+            let mut all: Vec<SwapChain> = s
+                .swapchains()
+                .map(|sc| SwapChain { last_present: None, presents: 0, ..sc.clone() })
+                .collect();
+            all.sort_unstable_by_key(|sc| sc.key);
+            all
+        }
         orders(events.len())
             .iter()
             .map(|order| {
-                let mut s = PresentationState::new();
+                let (mut service, mut client, mut compactor) =
+                    (PresentationState::new(), PresentationState::new(), Compactor::new());
                 for &i in order {
-                    apply(&mut s, events[i].0, events[i].1);
+                    let stamped = Stamped::new(events[i].0, events[i].1);
+                    if compactor.admit(&stamped, service.apply(&stamped)) {
+                        client.apply(&stamped);
+                    }
                 }
-                mode(&s)
+                let snapshot: PresentationState =
+                    postcard::from_bytes(&postcard::to_stdvec(&service).unwrap()).unwrap();
+                assert_eq!(swapchains(&client), swapchains(&snapshot), "delivered in the order {order:?}");
+                f(&service)
             })
             .collect()
     }
@@ -777,14 +858,150 @@ mod tests {
 
     #[test]
     fn evidence_stamped_after_the_start_is_the_new_swapchains() {
-        // A present and a rundown of the new swapchain, delivered ahead of its start.
+        // A present and a rundown of the new swapchain, delivered ahead of its start. The start says only
+        // that its whole life was seen.
         let mut s = PresentationState::new();
         apply(&mut s, at(2), Observation::Presented { key: KEY });
         apply(&mut s, at(2), created(Format::R10G10B10A2_UNORM, true));
         apply(&mut s, at(2), Observation::ColorSpaceSet { key: KEY, color_space: ColorSpace(12) });
-        assert_eq!(apply(&mut s, at(1), created(Format::R10G10B10A2_UNORM, false)), Effect::Refreshed);
+        assert_eq!(apply(&mut s, at(1), created(Format::R10G10B10A2_UNORM, false)), Effect::Changed);
         let sc = s.swapchain(KEY).unwrap();
         assert_eq!((sc.color_space, sc.last_present, sc.presents), (Some(ColorSpace(12)), Some(at(2)), 1));
+        assert_eq!(sc.history, History::Complete);
+    }
+
+    #[test]
+    fn a_start_seen_completes_the_history_of_a_swapchain_first_known_from_a_rundown() {
+        // A session that starts as a game is created sees its start and its rundown, in either order.
+        // Auto HDR is attached, and the event with the color space it set was lost.
+        let start = (ms(1), started(TEN_BIT, true));
+        let Observation::SwapChainCreated { desc, .. } = start.1 else { unreachable!() };
+        let rundown = (ms(5), Observation::SwapChainCreated { key: KEY, desc, rundown: true });
+        assert_eq!(modes_in_every_order(&[start, rundown]), [Some(PresentationMode::AutoHdr); 2]);
+        let history = |s: &PresentationState| s.swapchain(KEY).unwrap().history;
+        assert_eq!(in_every_order(&[start, rundown], history), [History::Complete; 2]);
+
+        // A Windows whose start event does not say Auto HDR is attached: the color space set inside
+        // CreateSwapChain says, and stays, in any order.
+        let dxgis = (ms(0), color_space(1));
+        let start = (ms(1), started(Format::B8G8R8A8_UNORM, false));
+        let Observation::SwapChainCreated { desc, .. } = start.1 else { unreachable!() };
+        let rundown = (ms(5), Observation::SwapChainCreated { key: KEY, desc, rundown: true });
+        assert_eq!(modes_in_every_order(&[dxgis, start, rundown]), [Some(PresentationMode::AutoHdr); 6]);
+    }
+
+    #[test]
+    fn a_start_delivered_late_leaves_a_newer_description() {
+        // Resized to scRGB after its start, and seen by a rundown before or after that.
+        let start = (ms(1), started(TEN_BIT, false));
+        let resized = (
+            ms(8),
+            Observation::BuffersResized {
+                key: KEY,
+                format: Format::R16G16B16A16_FLOAT,
+                width: 0,
+                height: 0,
+                auto_hdr: None,
+            },
+        );
+        let rundown = |t, format| (t, created(format, true));
+        let after = rundown(ms(10), Format::R16G16B16A16_FLOAT);
+        assert_eq!(modes_in_every_order(&[start, resized, after]), [Some(PresentationMode::ScRgb); 6]);
+        // A resize that arrives before the swapchain's start or rundown is lost, and one that arrives
+        // before an older rundown is undone (as by an older resize), so those orders are not here.
+        let before = rundown(ms(5), TEN_BIT);
+        for order in [[before, resized, start], [before, start, resized], [start, before, resized]] {
+            let mut s = PresentationState::new();
+            for (t, o) in order {
+                apply(&mut s, t, o);
+            }
+            assert_eq!(mode(&s), Some(PresentationMode::ScRgb), "{order:?}");
+        }
+        // Ahead of the start, after a present: the start still says which window it presents to.
+        let mut s = PresentationState::new();
+        apply(&mut s, ms(5), Observation::Presented { key: KEY });
+        apply(&mut s, resized.0, resized.1);
+        let desc = SwapChainDesc { hwnd: Some(Hwnd(0x55)), format: TEN_BIT, ..SwapChainDesc::UNKNOWN };
+        apply(&mut s, start.0, Observation::SwapChainCreated { key: KEY, desc, rundown: false });
+        assert_eq!(s.swapchain(KEY).unwrap().desc.hwnd, Some(Hwnd(0x55)));
+    }
+
+    #[test]
+    fn a_start_and_rundown_of_a_new_swapchain_at_a_recycled_address_describe_it_afresh() {
+        // The first one's destroy event was lost. The second is seen by its start and by a rundown.
+        let first = (ms(0), started(TEN_BIT, false));
+        let second = (ms(60), started(Format::R16G16B16A16_FLOAT, false));
+        let rundown = (ms(65), created(Format::R16G16B16A16_FLOAT, true));
+        let presented = (ms(70), Observation::Presented { key: KEY });
+        let seen = in_every_order(&[first, second, rundown, presented], |s| {
+            let sc = s.swapchain(KEY).unwrap();
+            (sc.definitive_mode(), sc.history, sc.started)
+        });
+        assert_eq!(seen, [(Some(PresentationMode::ScRgb), History::Complete, Some(ms(60))); 24]);
+    }
+
+    #[test]
+    fn a_swapchain_whose_destroy_arrived_first_stays_gone() {
+        // A video swapchain, its end delivered ahead of the rest of its life.
+        let events = [
+            (ms(10), started(TEN_BIT, false)),
+            (ms(20), color_space(12)),
+            (ms(30), Observation::Presented { key: KEY }),
+            (ms(130), Observation::SwapChainDestroyed { key: KEY }),
+        ];
+        assert_eq!(in_every_order(&events, |s| s.swapchain(KEY).is_none()), [true; 24]);
+        let mut s = PresentationState::new();
+        apply(&mut s, ms(130), Observation::SwapChainDestroyed { key: KEY });
+        s.prune(ms(130) + DESTROY_MEMORY, Duration::ZERO, |_| true);
+        assert_eq!(apply(&mut s, ms(10), started(TEN_BIT, false)), Effect::Ignored, "still remembered");
+        s.prune(ms(131) + DESTROY_MEMORY, Duration::ZERO, |_| true);
+        assert_eq!(apply(&mut s, ms(10), started(TEN_BIT, false)), Effect::Changed, "forgotten");
+    }
+
+    #[test]
+    fn what_was_logged_before_a_destroy_seen_is_of_the_swapchain_it_ended() {
+        let first = (ms(0), started(TEN_BIT, false));
+        let firsts = (ms(10), color_space(12));
+        let destroyed = (ms(25), Observation::SwapChainDestroyed { key: KEY });
+        // The address is used again, by an SDR swapchain.
+        let second = (ms(40), started(Format::B8G8R8A8_UNORM, false));
+        let presented = (ms(55), Observation::Presented { key: KEY });
+        let sdr = Some(PresentationMode::Sdr);
+        assert_eq!(modes_in_every_order(&[first, firsts, destroyed, second, presented]), [sdr; 120]);
+        // A color space stamped at the destroy itself is the ended one's too.
+        let at_the_end = (ms(25), color_space(12));
+        assert_eq!(modes_in_every_order(&[first, at_the_end, destroyed, second]), [sdr; 24]);
+        // Auto HDR's, set inside the next one's CreateSwapChain, is after the destroy and before the start.
+        let dxgis = (ms(38), color_space(12));
+        let second = (ms(40), started(TEN_BIT, true));
+        let auto_hdr = Some(PresentationMode::AutoHdr);
+        assert_eq!(modes_in_every_order(&[first, firsts, destroyed, dxgis, second]), [auto_hdr; 120]);
+    }
+
+    #[test]
+    fn an_exit_delivered_after_its_id_went_to_a_new_process_leaves_that_one() {
+        // The process before under this ID exited at 30 ms; the new one started at 40 ms.
+        let events = [
+            (ms(30), Observation::ProcessExited { pid: KEY.pid }),
+            (ms(40), Observation::ProcessStarted { pid: KEY.pid }),
+            (ms(50), started(TEN_BIT, false)),
+            (ms(51), color_space(12)),
+        ];
+        let mode = |s: &PresentationState| s.swapchain(KEY).and_then(SwapChain::definitive_mode);
+        assert_eq!(in_every_order(&events, mode), [Some(PresentationMode::Hdr10); 24]);
+
+        // The one before's swapchains go with its exit, and an exit after everything the new one did
+        // ends that too.
+        let old = SwapChainKey::new(100, 0xB);
+        let mut s = PresentationState::new();
+        let desc = SwapChainDesc::UNKNOWN;
+        apply(&mut s, ms(10), Observation::SwapChainCreated { key: old, desc, rundown: false });
+        for (t, o) in events {
+            apply(&mut s, t, o);
+        }
+        assert!(s.swapchain(old).is_none() && s.swapchain(KEY).is_some());
+        assert_eq!(apply(&mut s, ms(60), Observation::ProcessExited { pid: KEY.pid }), Effect::Changed);
+        assert_eq!(s.swapchains().count(), 0);
     }
 
     #[test]

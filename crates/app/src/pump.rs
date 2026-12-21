@@ -13,9 +13,10 @@ use std::time::Duration;
 use autogamma_core::compact::Compactor;
 use autogamma_core::decode::{Decoded, Provider, RawEvent, VideoEvent, decode};
 use autogamma_core::protocol::ServerMessage;
+use autogamma_core::state::Effect;
 use autogamma_core::video::VideoDecoders;
-use autogamma_core::{MonoTime, Observation, PresentationState, Stamped};
-use autogamma_etw::{Consumer, EtwError, EventRecord, Session};
+use autogamma_core::{MonoTime, Observation, PresentationState, Stamped, SwapChainKey};
+use autogamma_etw::{Consumer, EtwError, EventRecord, Session, SessionStats};
 
 /// Session name used by the service.
 pub const SERVICE_SESSION: &str = "autogamma";
@@ -48,6 +49,8 @@ struct HubInner {
     subscribers: Vec<SyncSender<ServerMessage>>,
     /// `(provider, id, version)` layouts that failed to decode, each logged once.
     bad_layouts: HashSet<(Provider, u16, u8)>,
+    /// After ETW lost events: since when a rundown was asked for, and the swapchains heard of since.
+    catching_up: Option<(MonoTime, HashSet<SwapChainKey>)>,
 }
 
 impl Default for Hub {
@@ -59,6 +62,7 @@ impl Default for Hub {
                 video: VideoDecoders::new(),
                 subscribers: Vec::new(),
                 bad_layouts: HashSet::new(),
+                catching_up: None,
             }),
         }
     }
@@ -104,9 +108,30 @@ impl Hub {
         rx
     }
 
+    /// ETW lost events at about `now`, a destroy among them maybe: the caller asks for a rundown, and
+    /// the first maintenance after `now` forgets the swapchains nothing was heard of since.
+    fn lost_events(&self, now: MonoTime) {
+        self.lock().catching_up = Some((now, HashSet::new()));
+    }
+
     /// Prunes the compactor and the state, then tells every subscriber the service is alive.
     fn maintain(&self, now: MonoTime) {
         let mut inner = self.lock();
+        // The rundown described every swapchain there is: one not heard of since is gone, its destroy
+        // among what was lost. Its end goes to subscribers like any other.
+        if let Some((_, heard)) = inner.catching_up.take_if(|(since, _)| *since < now) {
+            let gone: Vec<SwapChainKey> =
+                inner.state.swapchains().map(|s| s.key).filter(|key| !heard.contains(key)).collect();
+            if !gone.is_empty() {
+                tracing::info!(
+                    count = gone.len(),
+                    "forgetting swapchains the rundown after lost events left out"
+                );
+            }
+            for key in gone {
+                inner.ingest(Stamped::new(now, Observation::SwapChainDestroyed { key }));
+            }
+        }
         inner.compactor.prune(now, COMPACTOR_MAX_AGE);
         inner.state.prune(now, SURFACE_MAX_AGE, |link| now.saturating_since(link.last_seen) <= LINK_MAX_AGE);
         inner.video.prune(now);
@@ -122,6 +147,13 @@ impl HubInner {
             self.video.forget_process(pid, stamped.time);
         }
         let effect = self.state.apply(&stamped);
+        if let Some((since, heard)) = &mut self.catching_up
+            && stamped.time >= *since
+            && effect != Effect::Ignored
+            && let Some(key) = stamped.observation.swapchain()
+        {
+            heard.insert(key);
+        }
         if self.compactor.admit(&stamped, effect) {
             self.broadcast(&ServerMessage::Event(stamped));
         }
@@ -176,12 +208,7 @@ impl Pump {
         if !consumer.wait_attached(Duration::from_secs(5)) {
             tracing::warn!("ETW consumer not attached after 5 s; requesting rundown anyway");
         }
-        for provider in Provider::ALL {
-            let sub = provider.subscription();
-            if let Some(keywords) = sub.rundown_keywords {
-                session.capture_state(provider.guid(), sub.level, keywords)?;
-            }
-        }
+        request_rundown(&session)?;
         tracing::info!(session = name, "ETW pump running");
 
         let stop = Arc::new((Mutex::new(false), Condvar::new()));
@@ -227,7 +254,19 @@ impl Drop for Pump {
     }
 }
 
-/// Wakes every [`HEALTH_INTERVAL`] to prune, log lost events and send health, and at once on a stop.
+/// Asks the providers that can for what already exists: the swapchains, as rundown events.
+fn request_rundown(session: &Session) -> Result<(), EtwError> {
+    for provider in Provider::ALL {
+        let sub = provider.subscription();
+        if let Some(keywords) = sub.rundown_keywords {
+            session.capture_state(provider.guid(), sub.level, keywords)?;
+        }
+    }
+    Ok(())
+}
+
+/// Wakes every [`HEALTH_INTERVAL`] to prune, catch up on lost events and send health, and at once on a
+/// stop.
 fn maintenance_loop(hub: &Hub, session: &Session, stop: &(Mutex<bool>, Condvar)) {
     let (flag, wake) = stop;
     let mut lost = (0u64, 0u64);
@@ -240,24 +279,44 @@ fn maintenance_loop(hub: &Hub, session: &Session, stop: &(Mutex<bool>, Condvar))
         if *stopped {
             return;
         }
-        let stats = session.stats().unwrap_or_else(|e| {
-            tracing::warn!("querying ETW session: {e}");
-            autogamma_etw::SessionStats::default()
-        });
-        let now_lost = (u64::from(stats.events_lost), u64::from(stats.realtime_buffers_lost));
-        if now_lost != lost {
-            tracing::warn!(events_lost = now_lost.0, buffers_lost = now_lost.1, "ETW is dropping events");
-            lost = now_lost;
+        let now = autogamma_etw::now();
+        if newly_lost(&mut lost, session.stats()) {
+            hub.lost_events(now);
+            if let Err(e) = request_rundown(session) {
+                tracing::warn!("requesting a rundown after lost events: {e}");
+            }
         }
-        hub.maintain(autogamma_etw::now());
+        hub.maintain(now);
     }
+}
+
+/// Whether the session's counts of lost events and buffers went up since `lost`, which follows them.
+fn newly_lost(lost: &mut (u64, u64), stats: Result<SessionStats, EtwError>) -> bool {
+    let stats = match stats {
+        Ok(stats) => stats,
+        Err(e) => {
+            tracing::warn!("querying ETW session: {e}");
+            return false;
+        }
+    };
+    let now_lost = (u64::from(stats.events_lost), u64::from(stats.realtime_buffers_lost));
+    if now_lost == *lost {
+        return false;
+    }
+    *lost = now_lost;
+    tracing::warn!(
+        events_lost = lost.0,
+        buffers_lost = lost.1,
+        "ETW is dropping events; asking for a rundown"
+    );
+    true
 }
 
 #[cfg(test)]
 mod tests {
     use autogamma_core::decode::{OPCODE_START, OPCODE_STOP, PointerSize, d3d11, dwm};
     use autogamma_core::video::VideoDecoded;
-    use autogamma_core::{Format, Hwnd, Pid, SurfaceLuid, SwapChainDesc, SwapChainKey};
+    use autogamma_core::{ColorSpace, Format, Hwnd, Pid, SurfaceLuid, SwapChainDesc};
 
     use super::*;
 
@@ -399,6 +458,69 @@ mod tests {
         let sent = reports(&rx);
         assert!(sent.is_empty(), "{sent:?}");
         assert_eq!(hub.lock().video.decoder_count(), 1);
+    }
+
+    /// The swapchains `state` holds, but for present times and counts (thinned on the way to clients).
+    fn swapchains(state: &PresentationState) -> Vec<autogamma_core::state::SwapChain> {
+        let mut all: Vec<_> = state
+            .swapchains()
+            .map(|s| autogamma_core::state::SwapChain { last_present: None, presents: 0, ..s.clone() })
+            .collect();
+        all.sort_unstable_by_key(|s| s.key);
+        all
+    }
+
+    #[test]
+    fn after_lost_events_what_the_rundown_left_out_is_forgotten_by_every_client() {
+        let hub = Hub::default();
+        let mut client = crate::replica::Replica::new();
+        let rx = hub.subscribe();
+        let created = |ptr, flags, rundown, ms| {
+            let desc = SwapChainDesc { format: Format::R10G10B10A2_UNORM, flags, ..SwapChainDesc::UNKNOWN };
+            Stamped::new(
+                at(ms),
+                Observation::SwapChainCreated { key: SwapChainKey::new(20, ptr), desc, rundown },
+            )
+        };
+        // An HDR10 video and its page. The video's destroy event is among those lost.
+        let video = SwapChainKey::new(20, 0xA);
+        hub.lock().ingest(created(0xA, SwapChainDesc::FULLSCREEN_VIDEO, false, 0));
+        hub.lock().ingest(Stamped::new(
+            at(1),
+            Observation::ColorSpaceSet { key: video, color_space: ColorSpace(12) },
+        ));
+        hub.lock().ingest(created(0xB, 0, false, 0));
+
+        hub.lost_events(at(1_000));
+        hub.maintain(at(1_000));
+        // The rundown describes the page; a swapchain created since presents.
+        hub.lock().ingest(created(0xB, 0, true, 1_010));
+        let new = SwapChainKey::new(20, 0xC);
+        hub.lock().ingest(Stamped::new(at(1_020), Observation::Presented { key: new }));
+        assert!(hub.lock().state.swapchain(video).is_some(), "not before the rundown has had its time");
+        hub.maintain(at(6_000));
+
+        let held: Vec<SwapChainKey> = swapchains(&hub.lock().state).iter().map(|s| s.key).collect();
+        assert_eq!(held, [SwapChainKey::new(20, 0xB), new]);
+        for message in rx.try_iter() {
+            client.apply(message, |_| None);
+        }
+        let ServerMessage::Snapshot(snapshot) = hub.subscribe().try_recv().unwrap() else { panic!() };
+        assert_eq!(swapchains(client.state()), swapchains(&snapshot));
+    }
+
+    #[test]
+    fn a_failed_query_is_no_news_of_lost_events() {
+        let mut lost = (0, 0);
+        let stats = |events_lost, realtime_buffers_lost| {
+            Ok(SessionStats { events_lost, realtime_buffers_lost, ..SessionStats::default() })
+        };
+        assert!(!newly_lost(&mut lost, stats(0, 0)));
+        assert!(newly_lost(&mut lost, stats(3, 1)));
+        assert!(!newly_lost(&mut lost, stats(3, 1)));
+        assert!(!newly_lost(&mut lost, Err(EtwError::AccessDenied)));
+        assert!(!newly_lost(&mut lost, stats(3, 1)), "the counts are where they were");
+        assert!(newly_lost(&mut lost, stats(4, 1)));
     }
 
     #[test]
