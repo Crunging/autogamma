@@ -13,6 +13,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MB_TOPMOST, MB_YESNO, MESSAGEBOX_RESULT, MESSAGEBOX_STYLE,
 };
 
+use autogamma_release::Version;
+
 use super::menu::Activation;
 
 /// For how long after the menu closes a click on the icon is the click that closed it. A click outside
@@ -36,7 +38,8 @@ pub(super) enum Dialog {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FollowUp {
     Uninstall,
-    InstallUpdate,
+    /// The release the dialog offered.
+    InstallUpdate(Version),
     SetupService,
 }
 
@@ -145,6 +148,7 @@ mod tests {
     use super::*;
 
     const CLICK: Activation = Activation::Pointer;
+    const NEWER: Version = Version { major: 9, minor: 0, patch: 0 };
 
     fn error(text: &str) -> Dialog {
         Dialog::Error(text.into())
@@ -252,7 +256,7 @@ mod tests {
         // The buttons and the icon are still each dialog's own.
         assert!(error("failed").style().contains(MB_ICONERROR));
         assert_eq!(error("failed").style().0 & 0xF, MB_OK.0);
-        let ask = Dialog::Ask { text: "Update now?".into(), then: FollowUp::InstallUpdate };
+        let ask = Dialog::Ask { text: "Update now?".into(), then: FollowUp::InstallUpdate(NEWER) };
         assert_eq!(ask.style().0 & 0xF, MB_YESNO.0);
     }
 
@@ -263,8 +267,8 @@ mod tests {
         assert_eq!(confirm.follow_up(IDCANCEL), None);
         assert_eq!(confirm.follow_up(MESSAGEBOX_RESULT(0)), None, "closed with the window");
 
-        let ask = Dialog::Ask { text: "Update now?".into(), then: FollowUp::InstallUpdate };
-        assert_eq!(ask.follow_up(IDYES), Some(FollowUp::InstallUpdate));
+        let ask = Dialog::Ask { text: "Update now?".into(), then: FollowUp::InstallUpdate(NEWER) };
+        assert_eq!(ask.follow_up(IDYES), Some(FollowUp::InstallUpdate(NEWER)));
         assert_eq!(ask.follow_up(IDNO), None);
         assert_eq!(ask.follow_up(IDOK), None);
 
