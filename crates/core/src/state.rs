@@ -37,7 +37,7 @@ pub struct SwapChain {
     /// again. A rundown is not one.
     pub started: Option<MonoTime>,
     /// The earliest time its start, a rundown or a present shows it existed. Not a color space: one can
-    /// be set inside `CreateSwapChain`, before the start event is logged (see [`Self::predates`]).
+    /// be set inside `CreateSwapChain`, before the start event is logged (see `predates`).
     pub existed_at: Option<MonoTime>,
     pub first_seen: MonoTime,
     pub last_present: Option<MonoTime>,
@@ -203,7 +203,7 @@ impl SwapChain {
         (self.desc.width, self.desc.height)
     }
 
-    /// Whether it counts as on screen at `now`: it presented within [`ACTIVITY_WINDOW`].
+    /// Whether it counts as on screen at `now`: it presented within `ACTIVITY_WINDOW`.
     #[must_use]
     pub fn presenting_at(&self, now: MonoTime) -> bool {
         self.last_present.is_some_and(|t| now.saturating_since(t) <= ACTIVITY_WINDOW)
@@ -440,7 +440,7 @@ impl PresentationState {
     }
 
     /// Drops window links `keep_window` rejects, then surfaces no link references that DWM has not
-    /// reported for `surface_max_age`, and destroys older than [`DESTROY_MEMORY`].
+    /// reported for `surface_max_age`, and destroys older than `DESTROY_MEMORY`.
     ///
     /// Window links are deliberately not age-limited by default: DWM only reports a window while it
     /// composes it (launch, alt-tab), and goes quiet for exactly the fullscreen games we care about.

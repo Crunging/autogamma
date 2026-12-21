@@ -589,9 +589,9 @@ impl<D: RampDevice> GammaController<D> {
     ///   see is not worth fighting.
     /// - If read-back after a rewrite still shows what the display held before, the write was
     ///   dropped (a busy driver, a display still waking up). It is written again after
-    ///   [`RETRY_FIRST`], doubling with each further miss up to [`RETRY_MAX`], and stays verified.
+    ///   `RETRY_FIRST`, doubling with each further miss up to `RETRY_MAX`, and stays verified.
     /// - If read-back shows another ramp again, and a write of the same ramp at least
-    ///   [`TRANSFORM_SPAN`] later reads back the same, the driver transforms ramps. The display
+    ///   `TRANSFORM_SPAN` later reads back the same, the driver transforms ramps. The display
     ///   stays guarded against `set` changes but is no longer verified. One odd read-back is not
     ///   enough, nor a few in a row: a mode or HDR switch can reset the ramp just after a write
     ///   lands and ignore the retries for a moment.
@@ -693,8 +693,8 @@ impl<D: RampDevice> GammaController<D> {
     }
 
     /// Starts the pacing of every guarded display's pending rewrite, and of every leftover look,
-    /// over: the next check tries again, and a miss waits [`RETRY_FIRST`] again rather than up to
-    /// [`RETRY_MAX`]. Call this once display events settle, when a display that ignored writes or
+    /// over: the next check tries again, and a miss waits `RETRY_FIRST` again rather than up to
+    /// `RETRY_MAX`. Call this once display events settle, when a display that ignored writes or
     /// reads may take them again.
     pub fn restart_retries(&mut self) {
         let guards = self.guarded.values_mut().filter_map(|guard| guard.retry.as_mut());

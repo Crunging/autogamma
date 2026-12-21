@@ -83,9 +83,9 @@ impl<D: RampDevice> Corrector<D> {
         self.finish(display, correction)
     }
 
-    /// Makes `display` show `correction` gradually over [`FADE`], if the display does not show it
+    /// Makes `display` show `correction` gradually over `FADE`, if the display does not show it
     /// already: [`step`](Self::step) then carries it there, and this returns `true`.
-    /// Otherwise this is [`apply`](Self::apply). A fade already running there carries on from
+    /// Otherwise this is `apply`. A fade already running there carries on from
     /// where it is, turned round if need be.
     ///
     /// Off where a correction is still coming off writes nothing: the guard writes identity there
@@ -152,7 +152,7 @@ impl<D: RampDevice> Corrector<D> {
     }
 
     /// Carries every fade on to where it should be at `now`. Returns the displays whose fade could
-    /// not be finished, each with why (as when [`apply`](Self::apply) fails), and whether another
+    /// not be finished, each with why (as when `apply` fails), and whether another
     /// step is due in [`FADE_STEP`]: not once no fade is left.
     ///
     /// A fade whose step fails is not carried on through more failing writes: it is finished at
@@ -335,7 +335,7 @@ impl<D: RampDevice> Corrector<D> {
         !self.fades.is_empty()
     }
 
-    /// What `id` was last asked to show, by [`apply`](Self::apply) or [`fade_to`](Self::fade_to),
+    /// What `id` was last asked to show, by `apply` or [`fade_to`](Self::fade_to),
     /// whether or not it shows it yet: a fade may be on its way there, or a write that did not
     /// show being retried. `None` once the display is handed back, and after a correction could
     /// not be written at all: whoever asked is told, and asks again.

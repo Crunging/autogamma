@@ -123,7 +123,7 @@ pub fn stands_back(compared: Option<Ordering>) -> bool {
     matches!(compared, Some(Ordering::Equal | Ordering::Greater))
 }
 
-/// Whether `exe` is `installed`, as written, without resolving either path as [`same_path`] must, which
+/// Whether `exe` is `installed`, as written, without resolving either path as `same_path` must, which
 /// can fail. A copy that starts the installed one in its place checks this too: the installed copy
 /// would otherwise start itself, over and over.
 #[must_use]

@@ -188,7 +188,7 @@ impl ConfigFile {
         Ok(read?.unwrap_or_default())
     }
 
-    /// Writes atomically (see [`write_atomically`]), so a crash never leaves a truncated config.
+    /// Writes atomically (see `write_atomically`), so a crash never leaves a truncated config.
     ///
     /// Writes nothing while the file there does not load, and fails with the error loading it gives:
     /// it holds the user's settings, typo and all, and every one of them comes back once they fix it.

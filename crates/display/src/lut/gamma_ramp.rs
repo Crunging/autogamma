@@ -99,7 +99,7 @@ impl GammaRamp {
     /// fade writes at each step, and what a fade that is cut short leaves on the display.
     ///
     /// The [`blend`](Self::blend) of identity and this ramp that fits `shown` best must be at
-    /// least [`FAINTEST_PART`] from identity, and `shown` within [`RAMP_MATCH_TOLERANCE`] of it and
+    /// least `FAINTEST_PART` from identity, and `shown` within [`RAMP_MATCH_TOLERANCE`] of it and
     /// within a quarter of its depth. A quarter, because a shallow blend is within a fixed
     /// tolerance of identity itself: `shown` only counts as part of this ramp if this ramp's shape
     /// accounts for most of what sets it apart from identity. That keeps identity as a driver
